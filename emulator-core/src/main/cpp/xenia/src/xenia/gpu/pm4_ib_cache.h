@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "xenia/gpu/page_watch_refcount.h"
+
 namespace xe {
 namespace gpu {
 namespace pm4_ib {
@@ -665,23 +667,44 @@ struct IbCacheStats {
 
 class Pm4IndirectBufferCache {
  public:
-  Pm4IndirectBufferCache()
+  explicit Pm4IndirectBufferCache(
+      SharedPageWatchRefcount* shared_watch_refs = nullptr)
       : page_epochs_(
             std::make_unique<std::atomic<uint32_t>[]>(kIbCachePageCount)),
-        armed_pages_(std::make_unique<std::atomic<uint64_t>[]>(
-            kIbCachePageCount / 64u)) {
+        owned_watch_refs_(shared_watch_refs
+                              ? nullptr
+                              : std::make_unique<SharedPageWatchRefcount>()),
+        watch_refs_(shared_watch_refs ? shared_watch_refs
+                                      : owned_watch_refs_.get()) {
     for (uint32_t i = 0; i < kIbCachePageCount; ++i) {
       page_epochs_[i].store(0u, std::memory_order_relaxed);
     }
-    for (uint32_t i = 0; i < kIbCachePageCount / 64u; ++i) {
-      armed_pages_[i].store(0u, std::memory_order_relaxed);
+  }
+
+  ~Pm4IndirectBufferCache() {
+    if (watch_refs_) {
+      watch_refs_->ReleaseAll(PageWatchOwner::kPm4Ib);
     }
   }
+
+  void SetSharedPageWatchRefcount(SharedPageWatchRefcount* shared_watch_refs) {
+    InvalidateAll();
+    if (shared_watch_refs) {
+      watch_refs_ = shared_watch_refs;
+      owned_watch_refs_.reset();
+    } else {
+      owned_watch_refs_ = std::make_unique<SharedPageWatchRefcount>();
+      watch_refs_ = owned_watch_refs_.get();
+    }
+  }
+
+  SharedPageWatchRefcount* watch_refs() const { return watch_refs_; }
 
   // Wait-free, lock-free, allocation-free physical memory invalidation hook
   // (runs on Guest CPU fault handler thread or trace playback).
   // Clamps Memory's unwatch range to (physical_address, length) if any OTHER
-  // armed IB page lives within the 4 MiB max unwatch excess window.
+  // armed page (IB or shader watch) lives within the 4 MiB max unwatch excess
+  // window.
   std::pair<uint32_t, uint32_t> OnMemoryInvalidatedForUnwatch(
       uint32_t physical_address, uint32_t length, bool exact_range) {
     if (!length) {
@@ -700,9 +723,7 @@ class Pm4IndirectBufferCache {
     const uint32_t last_page =
         static_cast<uint32_t>((end_excl - 1u) >> kIbCachePageShift);
     for (uint32_t page = first_page; page <= last_page; ++page) {
-      const uint64_t word =
-          armed_pages_[page >> 6].load(std::memory_order_acquire);
-      if (word & (UINT64_C(1) << (page & 63u))) {
+      if (watch_refs_->IsPageArmedForOwner(PageWatchOwner::kPm4Ib, page)) {
         page_epochs_[page].fetch_add(1u, std::memory_order_acq_rel);
       }
     }
@@ -717,27 +738,9 @@ class Pm4IndirectBufferCache {
     const uint32_t win_first_word =
         (win_first_addr >> kIbCachePageShift) >> 6;
     const uint32_t win_last_word = (win_last_addr >> kIbCachePageShift) >> 6;
-    for (uint32_t w = win_first_word; w <= win_last_word; ++w) {
-      uint64_t armed = armed_pages_[w].load(std::memory_order_acquire);
-      if (!armed) {
-        continue;
-      }
-      const uint32_t word_base_page = w << 6;
-      const uint32_t word_end_page = word_base_page + 63u;
-      if (first_page <= word_end_page && last_page >= word_base_page) {
-        const uint32_t lo_bit =
-            first_page > word_base_page ? first_page - word_base_page : 0u;
-        const uint32_t hi_bit =
-            last_page < word_end_page ? last_page - word_base_page : 63u;
-        const uint32_t span = hi_bit - lo_bit + 1u;
-        const uint64_t invalidated_mask =
-            span >= 64u ? ~UINT64_C(0)
-                        : (((UINT64_C(1) << span) - 1u) << lo_bit);
-        armed &= ~invalidated_mask;
-      }
-      if (armed != 0u) {
-        return {physical_address, length};
-      }
+    if (watch_refs_->AnyOtherArmedInWindow(win_first_word, win_last_word,
+                                           first_page, last_page)) {
+      return {physical_address, length};
     }
     return {0u, UINT32_MAX};
   }
@@ -750,24 +753,23 @@ class Pm4IndirectBufferCache {
   void AdvanceFrame() { ++current_frame_; }
   uint64_t current_frame() const { return current_frame_; }
 
-  // GPU thread only: invalidates all cached entries, clears armed page bits
-  // (so Memory stops clamping unwatches while disabled/cleared), and resets
+  // GPU thread only: invalidates all cached entries, releases all kPm4Ib
+  // refcounts (preserving kShader refs in SharedPageWatchRefcount), and resets
   // hysteresis/cooldown tables.
   void InvalidateAll() {
     global_epoch_.fetch_add(1u, std::memory_order_acq_rel);
     entries_.clear();
     fifo_keys_.clear();
-    for (uint32_t i = 0; i < kIbCachePageCount / 64u; ++i) {
-      armed_pages_[i].store(0u, std::memory_order_release);
-    }
+    watch_refs_->ReleaseAll(PageWatchOwner::kPm4Ib);
     candidates_.fill(CandidateSlot{});
     page_cooldowns_.fill(PageCooldownSlot{});
   }
 
   // GPU thread only: returns a shared_ptr to the compiled host-endian IB if
   // present and every watched page epoch still matches its snapshot.
-  // If a write-watch invalidation is observed on a cached entry, erases it and
-  // places the modified page(s) into 64-frame anti-thrash cooldown.
+  // If a write-watch invalidation is observed on a cached entry, erases it,
+  // releases its kPm4Ib page refcounts, and places the modified page(s) into
+  // 64-frame anti-thrash cooldown.
   std::shared_ptr<const CompiledIndirectBuffer> Lookup(uint32_t guest_address,
                                                        uint32_t dword_count) {
     if (!dword_count || dword_count > kIbCacheMaxDwords) {
@@ -799,6 +801,8 @@ class Pm4IndirectBufferCache {
       ++stats_.watch_invalidations;
       ++stats_.misses;
       ResetCandidateFor(phys, dword_count);
+      watch_refs_->ReleaseRange(PageWatchOwner::kPm4Ib, e.first_page,
+                                e.page_count);
       entries_.erase(it);
       return nullptr;
     }
@@ -873,8 +877,8 @@ class Pm4IndirectBufferCache {
     return IsPageRangeInCooldown(first_page, page_count);
   }
 
-  // GPU thread only: marks pages armed and snapshots epochs BEFORE enabling OS
-  // write-watch and decoding the IB payload.
+  // GPU thread only: acquires kPm4Ib refcounts and snapshots epochs BEFORE
+  // enabling OS write-watch and decoding the IB payload.
   bool BeginArmAndSnapshot(uint32_t guest_address, uint32_t dword_count,
                            IbWatchSnapshot& out) {
     uint32_t phys = 0, first_page = 0, page_count = 0;
@@ -889,13 +893,9 @@ class Pm4IndirectBufferCache {
     out.byte_length = dword_count * uint32_t(sizeof(uint32_t));
     out.first_page = first_page;
     out.page_count = page_count;
-    // Mark pages armed BEFORE reading epochs so any concurrent CPU fault
-    // observes the armed bit and bumps the page epoch.
-    for (uint32_t i = 0; i < page_count; ++i) {
-      const uint32_t p = first_page + i;
-      armed_pages_[p >> 6].fetch_or(UINT64_C(1) << (p & 63u),
-                                    std::memory_order_acq_rel);
-    }
+    // Acquire refcounts (setting armed bits) BEFORE reading epochs so any
+    // concurrent CPU fault observes the armed bit and bumps the page epoch.
+    watch_refs_->AcquireRange(PageWatchOwner::kPm4Ib, first_page, page_count);
     out.global_epoch = global_epoch_.load(std::memory_order_acquire);
     for (uint32_t i = 0; i < page_count; ++i) {
       out.page_epochs[i] =
@@ -904,16 +904,36 @@ class Pm4IndirectBufferCache {
     return true;
   }
 
+  // GPU thread only: rolls back the temporary refcounts acquired by
+  // BeginArmAndSnapshot() when decoding fails before CommitIfUnchanged().
+  void AbortArm(const IbWatchSnapshot& snap) {
+    if (!snap.page_count) {
+      return;
+    }
+    if (global_epoch_.load(std::memory_order_acquire) != snap.global_epoch) {
+      return;
+    }
+    watch_refs_->ReleaseRange(PageWatchOwner::kPm4Ib, snap.first_page,
+                              snap.page_count);
+  }
+
   // GPU thread only: commits `compiled` ONLY if zero invalidations happened
-  // across [BeginArmAndSnapshot .. now]. On page-epoch mismatch (TOCTOU race),
-  // enters 64-frame cooldown on the modified page(s) and rejects the commit.
+  // across [BeginArmAndSnapshot .. now]. On rejection, releases the temporary
+  // refcounts acquired by BeginArmAndSnapshot() (unless InvalidateAll already
+  // released all kPm4Ib refs for an earlier global_epoch). On page-epoch
+  // mismatch (TOCTOU race), enters 64-frame cooldown on the modified page(s).
   bool CommitIfUnchanged(
       uint32_t guest_address, uint32_t dword_count, const IbWatchSnapshot& snap,
       std::shared_ptr<const CompiledIndirectBuffer> compiled) {
-    if (!compiled || !snap.page_count) {
+    if (!snap.page_count) {
       return false;
     }
     if (global_epoch_.load(std::memory_order_acquire) != snap.global_epoch) {
+      return false;
+    }
+    if (!compiled) {
+      watch_refs_->ReleaseRange(PageWatchOwner::kPm4Ib, snap.first_page,
+                                snap.page_count);
       return false;
     }
     bool page_changed = false;
@@ -929,6 +949,8 @@ class Pm4IndirectBufferCache {
       ++stats_.watch_invalidations;
       ResetCandidateFor(guest_address & kIbCachePhysicalMemoryMask,
                         dword_count);
+      watch_refs_->ReleaseRange(PageWatchOwner::kPm4Ib, snap.first_page,
+                                snap.page_count);
       return false;
     }
 
@@ -937,6 +959,12 @@ class Pm4IndirectBufferCache {
     auto existing = entries_.find(key);
     if (existing == entries_.end()) {
       EvictFifoIfFull();
+    } else if (existing->second.global_epoch == snap.global_epoch) {
+      // Replacing an existing entry: release the old entry's refcounts so the
+      // new entry cleanly takes ownership of snap's refcounts.
+      watch_refs_->ReleaseRange(PageWatchOwner::kPm4Ib,
+                                existing->second.first_page,
+                                existing->second.page_count);
     }
     const uint64_t seq = ++next_insert_seq_;
     Entry& e = entries_[key];
@@ -1071,6 +1099,11 @@ class Pm4IndirectBufferCache {
   void EvictFifoIfFull() {
     while (entries_.size() >= kIbCacheMaxEntries) {
       if (fifo_keys_.empty()) {
+        for (const auto& kv : entries_) {
+          watch_refs_->ReleaseRange(PageWatchOwner::kPm4Ib,
+                                    kv.second.first_page,
+                                    kv.second.page_count);
+        }
         entries_.clear();
         ++stats_.evictions;
         return;
@@ -1079,6 +1112,8 @@ class Pm4IndirectBufferCache {
       fifo_keys_.pop_front();
       auto it = entries_.find(oldest.first);
       if (it != entries_.end() && it->second.insert_seq == oldest.second) {
+        watch_refs_->ReleaseRange(PageWatchOwner::kPm4Ib, it->second.first_page,
+                                  it->second.page_count);
         entries_.erase(it);
         ++stats_.evictions;
       }
@@ -1086,7 +1121,8 @@ class Pm4IndirectBufferCache {
   }
 
   std::unique_ptr<std::atomic<uint32_t>[]> page_epochs_;
-  std::unique_ptr<std::atomic<uint64_t>[]> armed_pages_;
+  std::unique_ptr<SharedPageWatchRefcount> owned_watch_refs_;
+  SharedPageWatchRefcount* watch_refs_ = nullptr;
   std::atomic<uint64_t> global_epoch_{1};
   std::unordered_map<uint64_t, Entry> entries_;
   std::deque<std::pair<uint64_t, uint64_t>> fifo_keys_;

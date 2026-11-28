@@ -126,6 +126,7 @@ bool SharedMemory::InitializeCommon() {
   dirty_score_.assign(size_t(num_system_page_flags_) * 64, 0);
   unwatched_page_count_ = 0;
   unwatch_decay_counter_ = 0;
+  gpu_write_seq_log_.Reset();
 
   if (cvars::shared_memory_page_history) {
     page_history_.resize(kBufferSize >> page_size_log2_);
@@ -232,6 +233,7 @@ void SharedMemory::ShutdownCommon() {
   dirty_score_.clear();
   unwatched_page_count_ = 0;
   unwatch_decay_counter_ = 0;
+  gpu_write_seq_log_.Reset();
   num_system_page_flags_ = 0;
   subpage_tracker_.Reset();
   dirty_subpage_ranges_.clear();
@@ -771,6 +773,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
       }
     }
     if (written_by_gpu) {
+      gpu_write_seq_log_.RecordWrite(start, length);
       NotePages<&PageHistory::gpu_write>(start, length);
       if (!page_history_.empty()) {
         for (uint32_t page = valid_page_first; page <= valid_page_last;
@@ -1000,8 +1003,9 @@ void SharedMemory::VerifyUnwatchedSubpages(uint32_t start, uint32_t length) {
       uint8_t hash_valid = 0;
       {
         auto global_lock = global_critical_region_.Acquire();
-        valid_req = uint8_t(subpage_tracker_.valid_mask(hp) & req_mask);
-        hash_valid = subpage_tracker_.hash_valid_mask(hp);
+        const uint32_t state = subpage_tracker_.page_state(hp);
+        valid_req = uint8_t(SubpageTracker::UnpackValid(state) & req_mask);
+        hash_valid = SubpageTracker::UnpackHashValid(state);
       }
       if (!valid_req) {
         continue;
@@ -1449,6 +1453,88 @@ bool SharedMemory::IsRangeGpuWritten(uint32_t start, uint32_t length) const {
       return false;
     }
   }
+  return true;
+}
+
+bool SharedMemory::IsAnyPageGpuWritten(uint32_t start, uint32_t length) const {
+  if (!length || start >= kBufferSize) {
+    return false;
+  }
+  length = std::min(length, kBufferSize - start);
+  if (subpage_tracker_.active()) {
+    const uint32_t sp_first = start >> SubpageTracker::kSubpageSizeLog2;
+    const uint32_t sp_last =
+        (start + length - 1) >> SubpageTracker::kSubpageSizeLog2;
+    const uint32_t shift = subpage_tracker_.subpages_per_host_page_log2();
+    const uint32_t hp_first = sp_first >> shift;
+    const uint32_t hp_last = sp_last >> shift;
+    for (uint32_t hp = hp_first; hp <= hp_last; ++hp) {
+      const uint8_t req_mask =
+          subpage_tracker_.SubpageMaskForHostPage(hp, sp_first, sp_last);
+      const uint32_t state = subpage_tracker_.page_state(hp);
+      if ((SubpageTracker::UnpackValid(state) &
+           SubpageTracker::UnpackGpuWritten(state) & req_mask) != 0u) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!system_page_flags_valid_and_gpu_written_) {
+    return false;
+  }
+  const uint32_t page_first = start >> page_size_log2_;
+  const uint32_t page_last = (start + length - 1) >> page_size_log2_;
+  const uint32_t block_first = page_first >> 6;
+  const uint32_t block_last = page_last >> 6;
+  for (uint32_t i = block_first; i <= block_last; ++i) {
+    uint64_t valid_mask = UINT64_MAX;
+    if (i == block_first) {
+      valid_mask &= ~((uint64_t(1) << (page_first & 63)) - 1);
+    }
+    if (i == block_last && (page_last & 63) != 63) {
+      valid_mask &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+    }
+    if ((system_page_flags_valid_and_gpu_written_[i] & valid_mask) != 0u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint64_t SharedMemory::gpu_write_seq() const {
+  auto global_lock = global_critical_region_.Acquire();
+  return gpu_write_seq_log_.seq();
+}
+
+bool SharedMemory::DidGpuWriteRangeSince(uint32_t start, uint32_t length,
+                                         uint64_t after_seq) const {
+  auto global_lock = global_critical_region_.Acquire();
+  return gpu_write_seq_log_.DidWriteRangeSince(start, length, after_seq);
+}
+
+bool SharedMemory::HashGuestPhysicalRange(uint32_t start, uint32_t length,
+                                          uint64_t& hash_out) const {
+  if (!length || start >= kBufferSize || (kBufferSize - start) < length) {
+    return false;
+  }
+  auto* phys_heap = memory().GetPhysicalHeap();
+  if (!phys_heap) {
+    return false;
+  }
+  const uint32_t page_start = start & ~UINT32_C(4095);
+  const uint32_t page_end = (start + length - 1u) & ~UINT32_C(4095);
+  for (uint32_t addr = page_start; addr <= page_end; addr += 4096u) {
+    uint32_t protect = 0;
+    if (!phys_heap->QueryProtectUnlocked(addr, &protect) ||
+        !(protect & kMemoryProtectRead)) {
+      return false;
+    }
+  }
+  const uint8_t* ptr = memory().TranslatePhysical<const uint8_t*>(start);
+  if (!ptr) {
+    return false;
+  }
+  hash_out = XXH3_64bits(ptr, size_t(length));
   return true;
 }
 

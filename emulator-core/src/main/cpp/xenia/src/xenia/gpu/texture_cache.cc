@@ -26,6 +26,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 DEFINE_int32(
     draw_resolution_scale_x, 1,
     "Integer pixel width scale used for scaling the rendering resolution "
@@ -119,6 +123,21 @@ DEFINE_int32(
     "Maximum mip level linked directly from EDRAM 1x color resolves into "
     "resident mipmapped textures (0 disables mip-chain resolve linking).",
     "Vulkan");
+
+DEFINE_bool(
+    gpu_skip_unchanged_texture_reloads, false,
+    "Hash guest physical memory with XXH3 before reloading a CPU-invalidated "
+    "texture and skip host texture untiling/upload when bytes are unchanged "
+    "(re-arming write-watches before hashing). Disabled for scaled resolves, "
+    "subresource-watched textures, and GPU-invalidated ranges. Read per frame "
+    "(debug.xendroid.skip_unchanged_tex_reloads on Android).",
+    "GPU");
+
+DEFINE_uint32(
+    gpu_skip_unchanged_texture_max_bytes, 2097152,
+    "Maximum guest byte size eligible for XXH3 unchanged-texture reload skip "
+    "(default 2 MiB).",
+    "GPU");
 
 namespace {
 uint32_t QueryHostRamMegabytes() {
@@ -276,6 +295,11 @@ void TextureCache::ClearCache() { DestroyAllTextures(); }
 
 void TextureCache::CompletedSubmissionUpdated(
     uint64_t completed_submission_index) {
+  while (!submission_gpu_write_seqs_.empty() &&
+         submission_gpu_write_seqs_.front().first <=
+             completed_submission_index) {
+    submission_gpu_write_seqs_.pop_front();
+  }
   // If memory usage is too high, destroy unused textures.
   uint64_t current_time = xe::Clock::QueryHostUptimeMillis();
   // texture_cache_memory_limit_render_to_texture is assumed to be included in
@@ -368,9 +392,28 @@ void TextureCache::BeginSubmission(uint64_t new_submission_index) {
   assert_true(new_submission_index > current_submission_index_);
   current_submission_index_ = new_submission_index;
   current_submission_time_ = xe::Clock::QueryHostUptimeMillis();
+  submission_gpu_write_seqs_.emplace_back(new_submission_index,
+                                          shared_memory().gpu_write_seq());
 }
 
 void TextureCache::BeginFrame() {
+#if defined(__ANDROID__)
+  {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.skip_unchanged_tex_reloads",
+                              value) > 0 &&
+        (value[0] == '0' || value[0] == '1') && value[1] == '\0') {
+      const bool enabled = value[0] == '1';
+      if (cvars::gpu_skip_unchanged_texture_reloads != enabled) {
+        cvars::gpu_skip_unchanged_texture_reloads = enabled;
+        XELOGI(
+            "debug.xendroid.skip_unchanged_tex_reloads: "
+            "gpu_skip_unchanged_texture_reloads = {}",
+            enabled);
+      }
+    }
+  }
+#endif
   // In case there was a failure to create something in the previous frame, make
   // sure bindings are reset so a new attempt will surely be made if the texture
   // is requested again.
@@ -896,6 +939,12 @@ bool TextureCache::Texture::CompleteResolveLinkLevel(
     const global_unique_lock_type& global_lock, uint32_t level,
     uint32_t layer) {
   assert_true(global_lock.owns_lock());
+  gpu_invalidated_since_load_ = true;
+  if (level == 0) {
+    has_base_hash_ = false;
+  } else {
+    has_mips_hash_ = false;
+  }
   SharedMemory& shared_memory = texture_cache().shared_memory();
   if (subresource_count_) {
     const uint32_t index = level * subresource_layers_ + layer;
@@ -960,9 +1009,77 @@ void TextureCache::Texture::MarkAsUsed() {
   texture_cache_.texture_used_last_ = this;
 }
 
+void TextureCache::Texture::MarkOutdated(
+    [[maybe_unused]] const global_unique_lock_type& global_lock, bool mark_base,
+    bool mark_mips) {
+  assert_true(global_lock.owns_lock());
+  SharedMemory& shared_memory = texture_cache().shared_memory();
+  if (mark_base && GetGuestBaseSize() != 0) {
+    base_outdated_ = true;
+    if (base_watch_handle_) {
+      shared_memory.UnwatchMemoryRange(base_watch_handle_);
+      base_watch_handle_ = nullptr;
+    }
+  }
+  if (mark_mips && GetGuestMipsSize() != 0) {
+    mips_outdated_ = true;
+    if (mips_watch_handle_) {
+      shared_memory.UnwatchMemoryRange(mips_watch_handle_);
+      mips_watch_handle_ = nullptr;
+    }
+  }
+}
+
+void TextureCache::Texture::SetLoadedHashes(
+    [[maybe_unused]] const global_unique_lock_type& global_lock, bool set_base,
+    uint64_t base_hash, bool set_mips, uint64_t mips_hash,
+    uint64_t gpu_write_seq, bool clear_gpu_invalidated) {
+  assert_true(global_lock.owns_lock());
+  if (set_base) {
+    base_hash_ = base_hash;
+    has_base_hash_ = true;
+  }
+  if (set_mips) {
+    mips_hash_ = mips_hash;
+    has_mips_hash_ = true;
+  }
+  if (set_base || set_mips) {
+    load_gpu_write_seq_ = gpu_write_seq;
+  }
+  if (clear_gpu_invalidated) {
+    gpu_invalidated_since_load_ = false;
+  }
+}
+
+void TextureCache::Texture::ClearLoadedHashes(
+    [[maybe_unused]] const global_unique_lock_type& global_lock,
+    bool clear_base, bool clear_mips, bool mark_gpu_invalidated) {
+  assert_true(global_lock.owns_lock());
+  if (clear_base) {
+    has_base_hash_ = false;
+  }
+  if (clear_mips) {
+    has_mips_hash_ = false;
+  }
+  if (mark_gpu_invalidated) {
+    gpu_invalidated_since_load_ = true;
+  }
+}
+
 void TextureCache::Texture::WatchCallback(
     [[maybe_unused]] const global_unique_lock_type& global_lock,
-    uint64_t argument) {
+    uint64_t argument, bool invalidated_by_gpu) {
+  if (invalidated_by_gpu) {
+    gpu_invalidated_since_load_ = true;
+    if (argument == 0) {
+      has_base_hash_ = false;
+    } else if (argument == 1) {
+      has_mips_hash_ = false;
+    } else {
+      has_base_hash_ = false;
+      has_mips_hash_ = false;
+    }
+  }
   if (argument >= 2) {
     const uint32_t index = uint32_t(argument - 2);
     outdated_subresources_ |= uint64_t(1) << index;
@@ -989,13 +1106,14 @@ void TextureCache::WatchCallback(const global_unique_lock_type& global_lock,
                                  void* context, void* data, uint64_t argument,
                                  bool invalidated_by_gpu) {
   Texture& texture = *static_cast<Texture*>(context);
-  texture.WatchCallback(global_lock, argument);
+  texture.WatchCallback(global_lock, argument, invalidated_by_gpu);
   texture.texture_cache().texture_became_outdated_.store(
       true, std::memory_order_release);
 }
 
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
+  submission_gpu_write_seqs_.clear();
   for (TextureFindMemoEntry& entry : texture_find_memo_) {
     entry.texture = nullptr;
   }
@@ -1355,6 +1473,227 @@ uint32_t TextureCache::GetIntegerScaleBits(xenos::TextureFormat guest_format,
   return scale_bits;
 }
 
+bool TextureCache::TryReuseUnchangedTexture(
+    Texture& texture, bool base_outdated, bool mips_outdated,
+    bool& watched_in_reuse_attempt_out,
+    PrecomputedTextureHashes* precomputed_out) {
+  watched_in_reuse_attempt_out = false;
+  if (precomputed_out) {
+    *precomputed_out = PrecomputedTextureHashes{};
+  }
+  if (!cvars::gpu_skip_unchanged_texture_reloads) {
+    return false;
+  }
+  const TextureKey& key = texture.key();
+  const uint32_t base_addr = key.base_page << 12;
+  const uint32_t base_size = texture.GetGuestBaseSize();
+  const uint32_t mip_addr = key.mip_page << 12;
+  const uint32_t mips_size = texture.GetGuestMipsSize();
+
+  uint64_t expected_base_hash = 0;
+  uint64_t expected_mips_hash = 0;
+  uint64_t load_gpu_write_seq = 0;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    TextureReloadSkipPolicyInput policy{};
+    policy.cvar_enabled = cvars::gpu_skip_unchanged_texture_reloads;
+    policy.scaled_resolve = key.scaled_resolve != 0;
+    policy.has_subresource_watches = texture.has_subresource_watches();
+    policy.ever_loaded = texture.ever_loaded();
+    policy.gpu_invalidated_since_load = texture.gpu_invalidated_since_load();
+    policy.base_outdated = base_outdated;
+    policy.mips_outdated = mips_outdated;
+    policy.has_base_hash = texture.has_base_hash();
+    policy.has_mips_hash = texture.has_mips_hash();
+    policy.base_size = base_size;
+    policy.mips_size = mips_size;
+    policy.max_bytes = cvars::gpu_skip_unchanged_texture_max_bytes;
+    if (!CanAttemptUnchangedTextureReloadSkip(policy)) {
+      return false;
+    }
+    expected_base_hash = texture.base_hash();
+    expected_mips_hash = texture.mips_hash();
+    load_gpu_write_seq = texture.load_gpu_write_seq();
+    if (base_outdated &&
+        (shared_memory().DidGpuWriteRangeSince(base_addr, base_size,
+                                               load_gpu_write_seq) ||
+         shared_memory().IsAnyPageGpuWritten(base_addr, base_size))) {
+      return false;
+    }
+    if (mips_outdated &&
+        (shared_memory().DidGpuWriteRangeSince(mip_addr, mips_size,
+                                               load_gpu_write_seq) ||
+         shared_memory().IsAnyPageGpuWritten(mip_addr, mips_size))) {
+      return false;
+    }
+    // CRITICAL: Re-arm write-watches BEFORE hashing guest physical memory via
+    // XXH3_64bits so any concurrent CPU store during hashing traps and re-marks
+    // the texture outdated!
+    if (!texture.MakeUpToDateAndWatch(global_lock, base_outdated,
+                                      mips_outdated)) {
+      return false;
+    }
+    watched_in_reuse_attempt_out = true;
+  }
+
+  const uint64_t seq_before_hash = shared_memory().gpu_write_seq();
+  uint64_t current_base_hash = 0;
+  uint64_t current_mips_hash = 0;
+  bool base_hashed = false;
+  bool mips_hashed = false;
+  if (base_outdated) {
+    base_hashed = shared_memory().HashGuestPhysicalRange(base_addr, base_size,
+                                                         current_base_hash);
+    if (!base_hashed) {
+      return false;
+    }
+  }
+  if (mips_outdated) {
+    mips_hashed = shared_memory().HashGuestPhysicalRange(mip_addr, mips_size,
+                                                         current_mips_hash);
+    if (!mips_hashed) {
+      return false;
+    }
+  }
+
+  auto global_lock = global_critical_region_.Acquire();
+  const bool invalidated_during_hash =
+      texture.gpu_invalidated_since_load() ||
+      (base_outdated &&
+       (texture.base_outdated(global_lock) ||
+        shared_memory().DidGpuWriteRangeSince(base_addr, base_size,
+                                              load_gpu_write_seq) ||
+        shared_memory().IsAnyPageGpuWritten(base_addr, base_size))) ||
+      (mips_outdated &&
+       (texture.mips_outdated(global_lock) ||
+        shared_memory().DidGpuWriteRangeSince(mip_addr, mips_size,
+                                              load_gpu_write_seq) ||
+        shared_memory().IsAnyPageGpuWritten(mip_addr, mips_size)));
+  if (invalidated_during_hash) {
+    return false;
+  }
+
+  const bool base_match =
+      !base_outdated || current_base_hash == expected_base_hash;
+  const bool mips_match =
+      !mips_outdated || current_mips_hash == expected_mips_hash;
+  if (base_match && mips_match) {
+    texture.LogAction("Reused unchanged");
+    return true;
+  }
+
+  if (precomputed_out) {
+    precomputed_out->base_hash = current_base_hash;
+    precomputed_out->mips_hash = current_mips_hash;
+    precomputed_out->gpu_write_seq = seq_before_hash;
+    precomputed_out->has_base = base_hashed;
+    precomputed_out->has_mips = mips_hashed;
+  }
+  return false;
+}
+
+void TextureCache::RecordLoadedTextureHashes(
+    Texture& texture, bool loaded_base, bool loaded_mips,
+    const PrecomputedTextureHashes* precomputed) {
+  if (!cvars::gpu_skip_unchanged_texture_reloads) {
+    return;
+  }
+  const TextureKey& key = texture.key();
+  if (key.scaled_resolve || texture.has_subresource_watches()) {
+    return;
+  }
+  const uint32_t max_bytes = cvars::gpu_skip_unchanged_texture_max_bytes;
+  if (!max_bytes || (!loaded_base && !loaded_mips)) {
+    return;
+  }
+
+  const uint32_t base_addr = key.base_page << 12;
+  const uint32_t base_size = texture.GetGuestBaseSize();
+  const uint32_t mip_addr = key.mip_page << 12;
+  const uint32_t mips_size = texture.GetGuestMipsSize();
+
+  const uint64_t seq_snapshot =
+      (precomputed && (precomputed->has_base || precomputed->has_mips))
+          ? precomputed->gpu_write_seq
+          : shared_memory().gpu_write_seq();
+
+  bool set_base = false;
+  bool clear_base = false;
+  uint64_t base_hash = 0;
+  bool any_gpu_written = false;
+  if (loaded_base) {
+    const bool base_gpu_written =
+        base_size != 0u &&
+        shared_memory().IsAnyPageGpuWritten(base_addr, base_size);
+    if (base_size == 0u || base_size > max_bytes || base_gpu_written) {
+      clear_base = true;
+      any_gpu_written = any_gpu_written || base_gpu_written;
+    } else if (precomputed && precomputed->has_base) {
+      base_hash = precomputed->base_hash;
+      set_base = true;
+    } else if (shared_memory().HashGuestPhysicalRange(base_addr, base_size,
+                                                      base_hash)) {
+      set_base = true;
+    } else {
+      clear_base = true;
+    }
+  }
+
+  bool set_mips = false;
+  bool clear_mips = false;
+  uint64_t mips_hash = 0;
+  if (loaded_mips) {
+    const bool mips_gpu_written =
+        mips_size != 0u &&
+        shared_memory().IsAnyPageGpuWritten(mip_addr, mips_size);
+    if (mips_size == 0u || mips_size > max_bytes || mips_gpu_written) {
+      clear_mips = true;
+      any_gpu_written = any_gpu_written || mips_gpu_written;
+    } else if (precomputed && precomputed->has_mips) {
+      mips_hash = precomputed->mips_hash;
+      set_mips = true;
+    } else if (shared_memory().HashGuestPhysicalRange(mip_addr, mips_size,
+                                                      mips_hash)) {
+      set_mips = true;
+    } else {
+      clear_mips = true;
+    }
+  }
+
+  auto global_lock = global_critical_region_.Acquire();
+  if (set_base &&
+      (texture.base_outdated(global_lock) ||
+       shared_memory().DidGpuWriteRangeSince(base_addr, base_size,
+                                             seq_snapshot) ||
+       shared_memory().IsAnyPageGpuWritten(base_addr, base_size))) {
+    set_base = false;
+    clear_base = true;
+  }
+  if (set_mips &&
+      (texture.mips_outdated(global_lock) ||
+       shared_memory().DidGpuWriteRangeSince(mip_addr, mips_size,
+                                             seq_snapshot) ||
+       shared_memory().IsAnyPageGpuWritten(mip_addr, mips_size))) {
+    set_mips = false;
+    clear_mips = true;
+  }
+  if (clear_base || clear_mips) {
+    texture.ClearLoadedHashes(global_lock, clear_base, clear_mips,
+                              any_gpu_written);
+  }
+  const bool clear_gpu_invalidated =
+      !any_gpu_written && !texture.base_outdated(global_lock) &&
+      !texture.mips_outdated(global_lock) &&
+      (!base_size ||
+       !shared_memory().IsAnyPageGpuWritten(base_addr, base_size)) &&
+      (!mips_size ||
+       !shared_memory().IsAnyPageGpuWritten(mip_addr, mips_size));
+  if (set_base || set_mips || clear_gpu_invalidated) {
+    texture.SetLoadedHashes(global_lock, set_base, base_hash, set_mips,
+                            mips_hash, seq_snapshot, clear_gpu_invalidated);
+  }
+}
+
 void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
   assert_true(n_textures <= 64);
   if (n_textures < 2) {
@@ -1408,6 +1747,7 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     return;
   }
 
+  PrecomputedTextureHashes precomputed_hashes[64];
   for (uint32_t i = 0; i < n_textures; ++i) {
     Texture* p_texture = textures[i];
     if (!p_texture) {
@@ -1417,6 +1757,8 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     Texture& texture = *p_texture;
 
     TextureKey texture_key = texture.key();
+    const bool base_outdated = (index_base_outdated & (1ULL << i)) != 0;
+    const bool mips_outdated = (index_mips_outdated & (1ULL << i)) != 0;
     // Implementation may load multiple blocks at once via accesses of up to 128
     // bits (R32G32B32A32_UINT), so aligning the size to this value to make sure
     // if the texture is small (especially if it's linear), the last blocks
@@ -1431,9 +1773,14 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     // portion of its pages is invalidated, in this case we'll need the texture
     // from the shared memory to load the unscaled parts.
     // TODO(Triang3l): Load unscaled parts.
-    if (!RequestOutdatedTextureRanges(
-            texture, (index_base_outdated & (1ULL << i)) != 0,
-            (index_mips_outdated & (1ULL << i)) != 0)) {
+    if (!RequestOutdatedTextureRanges(texture, base_outdated, mips_outdated)) {
+      continue;
+    }
+    bool watched_in_reuse_attempt = false;
+    if (!texture_key.scaled_resolve &&
+        TryReuseUnchangedTexture(texture, base_outdated, mips_outdated,
+                                 watched_in_reuse_attempt,
+                                 &precomputed_hashes[i])) {
       continue;
     }
     if (texture_key.scaled_resolve) {
@@ -1452,9 +1799,12 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     }
 
     // Actually load the texture data.
-    if (!LoadTextureDataFromResidentMemoryImpl(
-            texture, (index_base_outdated & (1ULL << i)) != 0,
-            (index_mips_outdated & (1ULL << i)) != 0)) {
+    if (!LoadTextureDataFromResidentMemoryImpl(texture, base_outdated,
+                                               mips_outdated)) {
+      if (watched_in_reuse_attempt) {
+        auto global_lock = global_critical_region_.Acquire();
+        texture.MarkOutdated(global_lock, base_outdated, mips_outdated);
+      }
       continue;
     }
 
@@ -1474,10 +1824,22 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
       // regular texture or a vertex buffer, and thus the scaled resolve version
       // is not up to date anymore.
       if (!texture->MakeUpToDateAndWatch(crit)) {
+        textures[i] = nullptr;
         continue;
       }
 
       texture->LogAction("Loaded");
+    }
+  }
+  if (cvars::gpu_skip_unchanged_texture_reloads) {
+    for (uint32_t i = 0; i < n_textures; ++i) {
+      auto texture = textures[i];
+      if (!texture) {
+        continue;
+      }
+      RecordLoadedTextureHashes(
+          *texture, (index_base_outdated & (1ULL << i)) != 0,
+          (index_mips_outdated & (1ULL << i)) != 0, &precomputed_hashes[i]);
     }
   }
 }
@@ -1551,6 +1913,13 @@ bool TextureCache::LoadTextureData(Texture& texture) {
   if (!RequestOutdatedTextureRanges(texture, base_outdated, mips_outdated)) {
     return false;
   }
+  bool watched_in_reuse_attempt = false;
+  PrecomputedTextureHashes precomputed_hashes{};
+  if (!texture_key.scaled_resolve &&
+      TryReuseUnchangedTexture(texture, base_outdated, mips_outdated,
+                               watched_in_reuse_attempt, &precomputed_hashes)) {
+    return true;
+  }
   if (texture_key.scaled_resolve) {
     // Make sure all the scaled resolve memory is resident and accessible from
     // the shader, including any possible padding that hasn't yet been touched
@@ -1569,6 +1938,10 @@ bool TextureCache::LoadTextureData(Texture& texture) {
   // Actually load the texture data.
   if (!LoadTextureDataFromResidentMemoryImpl(texture, base_outdated,
                                              mips_outdated)) {
+    if (watched_in_reuse_attempt) {
+      auto global_lock = global_critical_region_.Acquire();
+      texture.MarkOutdated(global_lock, base_outdated, mips_outdated);
+    }
     return false;
   }
 
@@ -1579,6 +1952,9 @@ bool TextureCache::LoadTextureData(Texture& texture) {
   if (!texture.MakeUpToDateAndWatch(global_critical_region_.Acquire())) {
     return false;
   }
+
+  RecordLoadedTextureHashes(texture, base_outdated, mips_outdated,
+                            &precomputed_hashes);
 
   texture.LogAction("Loaded");
 

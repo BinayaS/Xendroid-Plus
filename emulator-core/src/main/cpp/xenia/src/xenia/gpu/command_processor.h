@@ -29,6 +29,7 @@
 #include "xenia/base/guest_gpu_progress.h"
 #include "xenia/base/math.h"
 #include "xenia/base/ring_buffer.h"
+#include "xenia/gpu/page_watch_refcount.h"
 #include "xenia/gpu/pm4_ib_cache.h"
 #include "xenia/gpu/pm4_noop_filter.h"
 #include "xenia/gpu/register_file.h"
@@ -281,6 +282,13 @@ class CommandProcessor {
   virtual void WaitUntilGpuIdleForBench() {}
 
   TraceWriter& trace_writer() { return trace_writer_; }
+
+  SharedPageWatchRefcount* shared_page_watch_refcount() {
+    return &shared_page_watch_refcount_;
+  }
+  const SharedPageWatchRefcount* shared_page_watch_refcount() const {
+    return &shared_page_watch_refcount_;
+  }
 
   // Get cached readback resolve mode (avoids string parsing every frame; uses
   // the shared atomic cache invalidated by InvalidateConfigModeCaches so
@@ -1127,6 +1135,7 @@ class CommandProcessor {
   VblankProbe vblank_probe_;
   std::atomic<uint64_t> vblank_probe_last_vblank_ns_{0};
 
+  SharedPageWatchRefcount shared_page_watch_refcount_;
   pm4_ib::Pm4IndirectBufferCache pm4_ib_cache_;
   void* pm4_ib_watch_callback_handle_ = nullptr;
   bool pm4_ib_cache_was_enabled_ = false;

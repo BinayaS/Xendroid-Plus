@@ -171,18 +171,9 @@ DEFINE_bool(
 DEFINE_bool(
     vulkan_use_push_descriptors, false,
     "Use VK_KHR_push_descriptor for guest constant buffer set 1 on allowed "
-    "drivers (Turnip, PanVK/malisx2, desktop; strictly blacklisted on "
-    "Qualcomm proprietary and Arm proprietary Mali blobs) with clamped "
+    "drivers (PanVK/malisx2, desktop; strictly blacklisted on Qualcomm "
+    "proprietary, Arm proprietary Mali blobs, and Mesa Turnip) with clamped "
     "maxPushDescriptors. Default false for ABBA validation.",
-    "Vulkan");
-
-DEFINE_bool(
-    vulkan_small_readback_async_ring, false,
-    "Route small UMA resolve readbacks (<= 4 KiB) through an asynchronous "
-    "64-slot host-visible staging ring buffer drained on submission completion "
-    "to eliminate first_use and kMaxFramesInFlight stalls while preserving "
-    "per-frame exposure readbacks. Default false for ABBA validation "
-    "(debug.xendroid.small_readback_ring on Android).",
     "Vulkan");
 
 DEFINE_bool(
@@ -911,9 +902,6 @@ void PollDebugPropertyOverrides(CommandProcessor& command_processor) {
   PollDebugPropertyOverride("debug.xendroid.hold_guest_time_pipeline_wait",
                             "vulkan_hold_guest_time_on_pipeline_wait",
                             cvars::vulkan_hold_guest_time_on_pipeline_wait);
-  PollDebugPropertyOverride("debug.xendroid.small_readback_ring",
-                            "vulkan_small_readback_async_ring",
-                            cvars::vulkan_small_readback_async_ring);
   // Draws per mid-frame submission (0 = one submission per frame), read per
   // draw.
   char submit_value[PROP_VALUE_MAX] = {};
@@ -1202,7 +1190,6 @@ void VulkanCommandProcessor::WaitUntilGpuIdleForBench() {
 void VulkanCommandProcessor::InvalidateGpuMemory() {
   CommandProcessor::InvalidateGpuMemory();
   shared_memory_->InvalidateAllPages();
-  small_readback_ring_.InvalidatePending();
   sysconst_dirty_tracker_.InvalidateAll();
   sysconst_memo_.valid = false;
   if (pipeline_cache_) {
@@ -1307,13 +1294,9 @@ void VulkanCommandProcessor::PrepareForWait() {
   // nothing makes, while the guest may be waiting for it to go on.
   AwaitMemexportReadbacks("idle or register wait");
 
-  // Non-memexport host writes (small resolve readbacks, ZPD/VIZ queries) can
-  // also be stranded in an open submission or queued in the Submit Worker ring
-  // while the guest waits on their results.
-  const bool has_pending_small_readbacks = !small_readback_ring_.empty();
-  const uint64_t newest_small_readback_submission =
-      has_pending_small_readbacks ? small_readback_ring_.NewestSubmission()
-                                  : 0u;
+  // Non-memexport host writes (ZPD/VIZ queries) can also be stranded in an open
+  // submission or queued in the Submit Worker ring while the guest waits on
+  // their results.
   const bool has_pending_zpd_batch =
       zpd_host_query_pool_ &&
       zpd_host_query_pool_->has_pending_resolve_batch();
@@ -1325,9 +1308,7 @@ void VulkanCommandProcessor::PrepareForWait() {
       draw_cuts::EvaluatePrepareForWaitFlush(
           device_lost_, submission_open_, async_submit_worker_active_,
           GetCurrentSubmission(),
-          completion_timeline_.GetSubmittedSubmission(),
-          GetCompletedSubmission(), has_pending_small_readbacks,
-          newest_small_readback_submission, has_pending_zpd_batch,
+          completion_timeline_.GetSubmittedSubmission(), has_pending_zpd_batch,
           has_in_flight_zpd_resolves, newest_zpd_resolve_submission,
           zpd_pending_retire_handle_ != kInvalidReportHandle,
           viz_pending_resolves_ != 0);
@@ -1337,9 +1318,7 @@ void VulkanCommandProcessor::PrepareForWait() {
   if (flush_action.drain_submit_worker && !device_lost_) {
     DrainSubmitWorker();
   }
-  if (flush_action.await_submission != 0 && !device_lost_) {
-    CheckSubmissionCompletionAndDeviceLoss(flush_action.await_submission);
-  } else if (flush_action.poll_completion && !device_lost_) {
+  if (flush_action.poll_completion && !device_lost_) {
     CheckSubmissionCompletionAndDeviceLoss(0);
   }
 
@@ -2974,7 +2953,6 @@ void VulkanCommandProcessor::ShutdownContext() {
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout,
                                          device, descriptor_set_layout_empty_);
 
-  DestroySmallReadbackRing();
   use_push_descriptors_ = false;
   max_push_descriptors_ = 0;
   sysconst_dirty_tracker_.InvalidateAll();
@@ -7076,6 +7054,7 @@ void VulkanCommandProcessor::BindExternalGraphicsPipeline(
   current_external_graphics_pipeline_ = pipeline;
   current_guest_graphics_pipeline_ = nullptr;
   current_guest_graphics_pipeline_handle_ = VK_NULL_HANDLE;
+  current_guest_graphics_pipeline_replay_wait_ms_ = 0;
   current_guest_graphics_pipeline_layout_ = VK_NULL_HANDLE;
   current_shader_objects_bound_ = false;
 }
@@ -8411,6 +8390,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       deferred_command_buffer().CmdVkSetDepthBoundsTestEnable(VK_FALSE);
       current_guest_graphics_pipeline_ = nullptr;
       current_guest_graphics_pipeline_handle_ = VK_NULL_HANDLE;
+      current_guest_graphics_pipeline_replay_wait_ms_ = 0;
       current_external_graphics_pipeline_ = VK_NULL_HANDLE;
       current_shader_objects_bound_ = true;
       dynamic_viewport_update_needed_ = true;
@@ -8437,12 +8417,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     }
     const bool defer_bind_to_replay =
         bind_on_replay && current_pipeline == VK_NULL_HANDLE;
-    if (current_shader_objects_bound_ ||
-        current_guest_graphics_pipeline_ != &pipeline->pipeline ||
-        (defer_bind_to_replay && replay_expedite_pipeline) ||
-        ((!bind_on_replay ||
-          current_guest_graphics_pipeline_handle_ != VK_NULL_HANDLE) &&
-         current_guest_graphics_pipeline_handle_ != current_pipeline)) {
+    if (draw_cuts::ShouldEmitDeferredPipelineBind(
+            current_shader_objects_bound_,
+            current_guest_graphics_pipeline_ != &pipeline->pipeline,
+            bind_on_replay, defer_bind_to_replay, replay_expedite_pipeline,
+            replay_wait_ms, current_guest_graphics_pipeline_replay_wait_ms_,
+            current_guest_graphics_pipeline_handle_ != VK_NULL_HANDLE,
+            current_guest_graphics_pipeline_handle_ != current_pipeline)) {
       deferred_command_buffer().CmdVkBindPipelineDeferred(
           VK_PIPELINE_BIND_POINT_GRAPHICS, current_pipeline,
           defer_bind_to_replay ? pipeline : nullptr,
@@ -8453,6 +8434,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       }
       current_guest_graphics_pipeline_ = &pipeline->pipeline;
       current_guest_graphics_pipeline_handle_ = current_pipeline;
+      current_guest_graphics_pipeline_replay_wait_ms_ =
+          defer_bind_to_replay ? replay_wait_ms : 0;
       current_external_graphics_pipeline_ = VK_NULL_HANDLE;
       current_shader_objects_bound_ = false;
     }
@@ -9888,204 +9871,6 @@ bool VulkanCommandProcessor::RewriteMsaa4xSurfaceInfoForDraw(
   return true;
 }
 
-bool VulkanCommandProcessor::EnsureSmallReadbackRing() {
-  if (small_readback_ring_mapping_) {
-    return true;
-  }
-  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  const VkDevice device = vulkan_device->device();
-  const VkDeviceSize ring_size =
-      VkDeviceSize(draw_cuts::kSmallReadbackRingSlotCount) *
-      draw_cuts::kSmallReadbackMaxBytes;
-  uint32_t memory_type = UINT32_MAX;
-  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
-          vulkan_device, ring_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-          ui::vulkan::util::MemoryPurpose::kReadback,
-          small_readback_ring_buffer_, small_readback_ring_memory_,
-          &memory_type)) {
-    XELOGE("Small readback ring: failed to create {} KiB staging buffer",
-           ring_size >> 10);
-    return false;
-  }
-  void* mapping = nullptr;
-  if (dfn.vkMapMemory(device, small_readback_ring_memory_, 0, VK_WHOLE_SIZE, 0,
-                      &mapping) != VK_SUCCESS) {
-    XELOGE("Small readback ring: failed to map staging buffer");
-    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
-                                           small_readback_ring_buffer_);
-    ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
-                                           small_readback_ring_memory_);
-    return false;
-  }
-  small_readback_ring_mapping_ = static_cast<const uint8_t*>(mapping);
-  small_readback_ring_coherent_ =
-      memory_type < 32 &&
-      ((vulkan_device->memory_types().host_coherent >> memory_type) & 1);
-  return true;
-}
-
-void VulkanCommandProcessor::DestroySmallReadbackRing() {
-  if (small_readback_ring_buffer_ != VK_NULL_HANDLE ||
-      small_readback_ring_memory_ != VK_NULL_HANDLE) {
-    const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-    if (vulkan_device) {
-      const ui::vulkan::VulkanDevice::Functions& dfn =
-          vulkan_device->functions();
-      const VkDevice device = vulkan_device->device();
-      if (small_readback_ring_mapping_) {
-        dfn.vkUnmapMemory(device, small_readback_ring_memory_);
-        small_readback_ring_mapping_ = nullptr;
-      }
-      ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
-                                             small_readback_ring_buffer_);
-      ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
-                                             small_readback_ring_memory_);
-    }
-  }
-  small_readback_ring_mapping_ = nullptr;
-  small_readback_ring_coherent_ = false;
-  small_readback_ring_.Reset();
-}
-
-bool VulkanCommandProcessor::TryEnqueueSmallReadback(uint32_t written_address,
-                                                     uint32_t written_length) {
-  if (!draw_cuts::IsSmallReadbackRingEligible(written_length) ||
-      !EnsureSmallReadbackRing()) {
-    return false;
-  }
-  DrainCompletedSmallReadbacks(GetCompletedSubmission());
-  if (small_readback_ring_.full()) {
-    const uint64_t oldest_submission = small_readback_ring_.OldestSubmission();
-    if (oldest_submission < GetCurrentSubmission()) {
-      CheckSubmissionCompletionAndDeviceLoss(oldest_submission);
-    } else if (!AwaitAllQueueOperationsCompletion() || !BeginSubmission(true)) {
-      return false;
-    }
-    if (device_lost_ || small_readback_ring_.full()) {
-      return false;
-    }
-  }
-  uint32_t slot_index = 0;
-  const uint64_t current_submission = GetCurrentSubmission();
-  if (!small_readback_ring_.TryEnqueue(current_submission, written_address,
-                                       written_length, slot_index)) {
-    return false;
-  }
-  const VkDeviceSize dst_offset =
-      VkDeviceSize(slot_index) * draw_cuts::kSmallReadbackMaxBytes;
-  // Transition shared_memory_->last_usage_ to kRead (TRANSFER_READ) so any
-  // subsequent write/resolve in this submission emits a WAR TRANSFER_READ ->
-  // SHADER_WRITE/TRANSFER_WRITE barrier before overwriting the source region.
-  shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
-  // Keep an explicit write -> transfer-read barrier too so in-pass resolve
-  // writes (MarkInPassWrite when last_usage_ was already kRead) are ordered.
-  PushBufferMemoryBarrier(
-      shared_memory_->buffer(), written_address, written_length,
-      guest_shader_pipeline_stages_ | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-          VK_PIPELINE_STAGE_TRANSFER_BIT,
-      VK_PIPELINE_STAGE_TRANSFER_BIT,
-      VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-      VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED,
-      VK_QUEUE_FAMILY_IGNORED, false);
-  PushBufferMemoryBarrier(
-      small_readback_ring_buffer_, dst_offset, written_length,
-      VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-      VK_PIPELINE_STAGE_TRANSFER_BIT,
-      VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-      VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
-      VK_QUEUE_FAMILY_IGNORED, false);
-  SubmitBarriers(true);
-  VkBufferCopy copy_region;
-  copy_region.srcOffset = written_address;
-  copy_region.dstOffset = dst_offset;
-  copy_region.size = written_length;
-  deferred_command_buffer().CmdVkCopyBuffer(
-      shared_memory_->buffer(), small_readback_ring_buffer_, 1, &copy_region);
-  PushBufferMemoryBarrier(
-      small_readback_ring_buffer_, dst_offset, written_length,
-      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
-  return true;
-}
-
-void VulkanCommandProcessor::DrainCompletedSmallReadbacks(
-    uint64_t completed_submission) {
-  if (small_readback_ring_.empty() ||
-      small_readback_ring_.OldestSubmission() > completed_submission ||
-      !small_readback_ring_mapping_) {
-    return;
-  }
-  bool memory_invalidated = small_readback_ring_coherent_;
-  small_readback_ring_.DrainCompleted(
-      completed_submission,
-      [this, &memory_invalidated](
-          const draw_cuts::SmallReadbackRingSlot& slot) {
-        if (!IsResolveDestinationResident(slot.guest_address, slot.length)) {
-          return;
-        }
-        if (!memory_invalidated) {
-          const ui::vulkan::VulkanDevice* const vulkan_device =
-              GetVulkanDevice();
-          VkMappedMemoryRange range;
-          range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-          range.pNext = nullptr;
-          range.memory = small_readback_ring_memory_;
-          range.offset = 0;
-          range.size = VK_WHOLE_SIZE;
-          vulkan_device->functions().vkInvalidateMappedMemoryRanges(
-              vulkan_device->device(), 1, &range);
-          memory_invalidated = true;
-        }
-        const uint8_t* src =
-            small_readback_ring_mapping_ +
-            size_t(slot.slot_index) * draw_cuts::kSmallReadbackMaxBytes;
-        if (cvars::readback_resolve_uma_skip_cpu_written) {
-          constexpr uint32_t kPageBytes = 4096;
-          uint32_t pos = slot.guest_address;
-          const uint32_t end = slot.guest_address + slot.length;
-          uint32_t run_start = 0;
-          uint32_t run_length = 0;
-          while (pos < end) {
-            const uint32_t page_end =
-                std::min(end, (pos + kPageBytes) & ~(kPageBytes - 1));
-            const uint32_t chunk_len = page_end - pos;
-            if (shared_memory_->IsRangeGpuWritten(pos, chunk_len)) {
-              if (!run_length) {
-                run_start = pos;
-              }
-              run_length += chunk_len;
-            } else if (run_length) {
-              vk_frame_sync_stats_.rb_uma_bytes += run_length;
-              std::memcpy(memory_->TranslatePhysical(run_start),
-                          src + (run_start - slot.guest_address), run_length);
-              shared_memory_->NoteGuestCopy(
-                  run_start, run_length,
-                  SharedMemory::GuestCopySource::kResolveReadback);
-              run_length = 0;
-            }
-            pos = page_end;
-          }
-          if (run_length) {
-            vk_frame_sync_stats_.rb_uma_bytes += run_length;
-            std::memcpy(memory_->TranslatePhysical(run_start),
-                        src + (run_start - slot.guest_address), run_length);
-            shared_memory_->NoteGuestCopy(
-                run_start, run_length,
-                SharedMemory::GuestCopySource::kResolveReadback);
-          }
-        } else {
-          vk_frame_sync_stats_.rb_uma_bytes += slot.length;
-          std::memcpy(memory_->TranslatePhysical(slot.guest_address), src,
-                      slot.length);
-          shared_memory_->NoteGuestCopy(
-              slot.guest_address, slot.length,
-              SharedMemory::GuestCopySource::kResolveReadback);
-        }
-      });
-}
-
 bool VulkanCommandProcessor::IssueCopy() {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
@@ -10245,17 +10030,6 @@ bool VulkanCommandProcessor::IssueCopy() {
                                            uma_unread_traffic_buffer_.data());
           }
           last_write = resolve_submission;
-          PopDebugMarker();
-          return true;
-        }
-      }
-      if (!mapped_sync_readback && cvars::vulkan_small_readback_async_ring &&
-          draw_cuts::IsSmallReadbackRingEligible(written_length)) {
-        if (TryEnqueueSmallReadback(written_address, written_length)) {
-          uma_readback_last_write_[resolve_key] = GetCurrentSubmission();
-          if (ui::vulkan::VulkanGPUCompletionTimeline::bounded_collection()) {
-            uma_readback_last_read_frame_[resolve_key] = frame_current_;
-          }
           PopDebugMarker();
           return true;
         }
@@ -11636,8 +11410,6 @@ void VulkanCommandProcessor::CheckSubmissionCompletionAndDeviceLoss(
 
   ApplyCompletedMemexportReadbacks(completed_submission);
 
-  DrainCompletedSmallReadbacks(completed_submission);
-
   primitive_processor_->CompletedSubmissionUpdated();
 
   render_target_cache_->CompletedSubmissionUpdated();
@@ -11820,6 +11592,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     pass_ts_open_pair_ = UINT32_MAX;
     current_guest_graphics_pipeline_ = nullptr;
     current_guest_graphics_pipeline_handle_ = VK_NULL_HANDLE;
+    current_guest_graphics_pipeline_replay_wait_ms_ = 0;
     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
     current_external_compute_pipeline_ = VK_NULL_HANDLE;
     current_guest_graphics_pipeline_layout_ = nullptr;

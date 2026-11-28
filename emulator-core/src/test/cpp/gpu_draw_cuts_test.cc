@@ -351,14 +351,20 @@ void TestPushDescriptorDriverGateAndClamp() {
       true, true, true, kVendorArm, 0, 32, 5);
   DRAW_CUTS_CHECK(!arm_legacy.enabled);
 
-  // Allowed: Mesa Turnip (driverID == 18) with Eden clamp on huge maxPushDescriptors!
+  // Refuted fence: Mesa Turnip (driverID == 18) is strictly blacklisted for
+  // VK_KHR_push_descriptor.
   auto turnip = dc::EvaluatePushDescriptorPolicy(
       true, true, true, kVendorQualcomm, kDriverMesaTurnip, 1024, 5);
-  DRAW_CUTS_CHECK(turnip.enabled);
-  DRAW_CUTS_CHECK(turnip.clamped_max_push_descriptors ==
+  DRAW_CUTS_CHECK(!turnip.enabled);
+
+  // Allowed: Mesa PanVK / malisx2 (vendorID == 0x13B5, driverID == 20) with
+  // Eden clamp on huge maxPushDescriptors!
+  auto panvk_clamped = dc::EvaluatePushDescriptorPolicy(
+      true, true, true, kVendorArm, kDriverMesaPanvk, 1024, 5);
+  DRAW_CUTS_CHECK(panvk_clamped.enabled);
+  DRAW_CUTS_CHECK(panvk_clamped.clamped_max_push_descriptors ==
                   dc::kMaxPushDescriptorsClamp);
 
-  // Allowed: Mesa PanVK / malisx2 (vendorID == 0x13B5, driverID == 20).
   auto panvk = dc::EvaluatePushDescriptorPolicy(
       true, true, true, kVendorArm, kDriverMesaPanvk, 24, 5);
   DRAW_CUTS_CHECK(panvk.enabled);
@@ -372,126 +378,13 @@ void TestPushDescriptorDriverGateAndClamp() {
 
   // Too-small reported maxPushDescriptors (< required bindings) -> disabled!
   auto too_small = dc::EvaluatePushDescriptorPolicy(
-      true, true, true, kVendorQualcomm, kDriverMesaTurnip, 4, 5);
+      true, true, true, kVendorArm, kDriverMesaPanvk, 4, 5);
   DRAW_CUTS_CHECK(!too_small.enabled);
 
   // Missing function pointer -> disabled!
   auto no_fn = dc::EvaluatePushDescriptorPolicy(
-      true, true, false, kVendorQualcomm, kDriverMesaTurnip, 32, 5);
+      true, true, false, kVendorArm, kDriverMesaPanvk, 32, 5);
   DRAW_CUTS_CHECK(!no_fn.enabled);
-}
-
-void TestSmallReadbackAsyncRing() {
-  // Size threshold check (<= 4 KiB).
-  DRAW_CUTS_CHECK(!dc::IsSmallReadbackRingEligible(0));
-  DRAW_CUTS_CHECK(dc::IsSmallReadbackRingEligible(4));
-  DRAW_CUTS_CHECK(dc::IsSmallReadbackRingEligible(4096));
-  DRAW_CUTS_CHECK(!dc::IsSmallReadbackRingEligible(4097));
-
-  dc::SmallReadbackRingState ring;
-  DRAW_CUTS_CHECK(ring.empty());
-  DRAW_CUTS_CHECK(!ring.full());
-
-  // Enqueue two resolves to the SAME exposure address across submissions 1 and 2.
-  uint32_t slot0 = UINT32_MAX;
-  uint32_t slot1 = UINT32_MAX;
-  DRAW_CUTS_CHECK(ring.TryEnqueue(1, 0x01000000u, 64, slot0));
-  DRAW_CUTS_CHECK(ring.TryEnqueue(2, 0x01000000u, 64, slot1));
-  DRAW_CUTS_CHECK(slot0 != slot1);
-  DRAW_CUTS_CHECK(ring.pending_count() == 2);
-  DRAW_CUTS_CHECK(ring.OldestSubmission() == 1);
-
-  // Nothing drains before submission 1 completes.
-  std::vector<uint64_t> drained_subs;
-  ring.DrainCompleted(0, [&](const dc::SmallReadbackRingSlot& s) {
-    drained_subs.push_back(s.submission);
-  });
-  DRAW_CUTS_CHECK(drained_subs.empty());
-  DRAW_CUTS_CHECK(ring.pending_count() == 2);
-
-  // Submission 1 completes -> drains slot 0 ONLY (FIFO).
-  ring.DrainCompleted(1, [&](const dc::SmallReadbackRingSlot& s) {
-    DRAW_CUTS_CHECK(s.slot_index == slot0);
-    DRAW_CUTS_CHECK(s.guest_address == 0x01000000u);
-    DRAW_CUTS_CHECK(s.length == 64);
-    drained_subs.push_back(s.submission);
-  });
-  DRAW_CUTS_CHECK(drained_subs.size() == 1 && drained_subs[0] == 1);
-  DRAW_CUTS_CHECK(ring.pending_count() == 1);
-  DRAW_CUTS_CHECK(ring.OldestSubmission() == 2);
-
-  // Submission 2 completes -> drains slot 1.
-  ring.DrainCompleted(2, [&](const dc::SmallReadbackRingSlot& s) {
-    DRAW_CUTS_CHECK(s.slot_index == slot1);
-    drained_subs.push_back(s.submission);
-  });
-  DRAW_CUTS_CHECK(drained_subs.size() == 2 && drained_subs[1] == 2);
-  DRAW_CUTS_CHECK(ring.empty());
-
-  // Fill entire ring (kSmallReadbackRingSlotCount entries) -> backpressure on next enqueue.
-  for (uint32_t i = 0; i < dc::kSmallReadbackRingSlotCount; ++i) {
-    uint32_t slot = UINT32_MAX;
-    DRAW_CUTS_CHECK(ring.TryEnqueue(10 + i, 0x02000000u + i * 64, 32, slot));
-  }
-  DRAW_CUTS_CHECK(ring.full());
-  uint32_t overflow_slot = UINT32_MAX;
-  DRAW_CUTS_CHECK(!ring.TryEnqueue(999, 0x03000000u, 32, overflow_slot));
-  DRAW_CUTS_CHECK(ring.OldestSubmission() == 10);
-
-  // Drain first 10 slots and wrap around past capacity.
-  uint32_t drained_count = 0;
-  ring.DrainCompleted(19, [&](const dc::SmallReadbackRingSlot&) {
-    ++drained_count;
-  });
-  DRAW_CUTS_CHECK(drained_count == 10);
-  DRAW_CUTS_CHECK(ring.pending_count() == dc::kSmallReadbackRingSlotCount - 10);
-  for (uint32_t i = 0; i < 10; ++i) {
-    uint32_t slot = UINT32_MAX;
-    DRAW_CUTS_CHECK(ring.TryEnqueue(200 + i, 0x04000000u, 16, slot));
-  }
-  DRAW_CUTS_CHECK(ring.full());
-  ring.Reset();
-  DRAW_CUTS_CHECK(ring.empty());
-
-  // Safe generation-based discard on InvalidateGpuMemory:
-  // In-flight slots MUST stay occupied until their submission retires (no WAW
-  // slot reuse), while DrainCompleted skips invoking the memcpy callback on
-  // discarded pre-invalidation slots and delivers post-invalidation slots.
-  uint32_t pre0 = UINT32_MAX;
-  uint32_t pre1 = UINT32_MAX;
-  uint32_t post0 = UINT32_MAX;
-  DRAW_CUTS_CHECK(ring.TryEnqueue(50, 0x05000000u, 64, pre0));
-  DRAW_CUTS_CHECK(ring.TryEnqueue(51, 0x05001000u, 64, pre1));
-  const uint64_t gen_before = ring.current_generation();
-  ring.InvalidatePending();
-  DRAW_CUTS_CHECK(ring.current_generation() == gen_before + 1);
-  // Pre-invalidation slots remain occupied until GPU retires them.
-  DRAW_CUTS_CHECK(ring.pending_count() == 2);
-  DRAW_CUTS_CHECK(ring.OldestSubmission() == 50);
-  // Post-invalidation enqueue gets a distinct slot (no WAW with in-flight pre0/pre1).
-  DRAW_CUTS_CHECK(ring.TryEnqueue(52, 0x05002000u, 128, post0));
-  DRAW_CUTS_CHECK(post0 != pre0 && post0 != pre1);
-  DRAW_CUTS_CHECK(ring.pending_count() == 3);
-  // Retire pre0 & pre1: ring releases both slots, but skips copying stale bytes.
-  std::vector<uint32_t> copied_addrs;
-  const uint32_t retired_pre =
-      ring.DrainCompleted(51, [&](const dc::SmallReadbackRingSlot& s) {
-        copied_addrs.push_back(s.guest_address);
-      });
-  DRAW_CUTS_CHECK(retired_pre == 2);
-  DRAW_CUTS_CHECK(copied_addrs.empty());
-  DRAW_CUTS_CHECK(ring.pending_count() == 1);
-  DRAW_CUTS_CHECK(ring.OldestSubmission() == 52);
-  // Retire post0: ring releases it AND invokes callback to copy fresh bytes.
-  const uint32_t retired_post =
-      ring.DrainCompleted(52, [&](const dc::SmallReadbackRingSlot& s) {
-        DRAW_CUTS_CHECK(s.slot_index == post0);
-        DRAW_CUTS_CHECK(s.length == 128);
-        copied_addrs.push_back(s.guest_address);
-      });
-  DRAW_CUTS_CHECK(retired_post == 1);
-  DRAW_CUTS_CHECK(copied_addrs.size() == 1 && copied_addrs[0] == 0x05002000u);
-  DRAW_CUTS_CHECK(ring.empty());
 }
 
 void TestGuestTimeHoldRefCount() {
@@ -590,7 +483,7 @@ void TestSourceInvariants(const fs::path& cpp_root) {
                   std::string::npos);
   DRAW_CUTS_CHECK(cp_cc.find("vulkan_use_push_descriptors, false") !=
                   std::string::npos);
-  DRAW_CUTS_CHECK(cp_cc.find("vulkan_small_readback_async_ring, false") !=
+  DRAW_CUTS_CHECK(cp_cc.find("vulkan_small_readback_async_ring") ==
                   std::string::npos);
   DRAW_CUTS_CHECK(pcache_cc.find("vulkan_shader_load_watch_cache, false") !=
                   std::string::npos);
@@ -607,9 +500,6 @@ void TestSourceInvariants(const fs::path& cpp_root) {
   DRAW_CUTS_CHECK(cp_cc.find("UPDATE_from_bool(vulkan_use_push_descriptors") ==
                   std::string::npos);
   DRAW_CUTS_CHECK(
-      cp_cc.find("UPDATE_from_bool(vulkan_small_readback_async_ring") ==
-      std::string::npos);
-  DRAW_CUTS_CHECK(
       pcache_cc.find("UPDATE_from_bool(vulkan_shader_load_watch_cache") ==
       std::string::npos);
   DRAW_CUTS_CHECK(
@@ -622,7 +512,7 @@ void TestSourceInvariants(const fs::path& cpp_root) {
                   std::string::npos);
   DRAW_CUTS_CHECK(cp_cc.find("debug.xendroid.shader_load_watch_cache") !=
                   std::string::npos);
-  DRAW_CUTS_CHECK(cp_cc.find("debug.xendroid.small_readback_ring") !=
+  DRAW_CUTS_CHECK(cp_cc.find("debug.xendroid.small_readback_ring") ==
                   std::string::npos);
 
   // Feature 1: WriteShaderConstantsFromMem value compare.
@@ -663,27 +553,10 @@ void TestSourceInvariants(const fs::path& cpp_root) {
       cp_cc.find("VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR") !=
       std::string::npos);
 
-  // Feature 5: Small readback async ring + WAR Use(kRead) + InvalidatePending.
-  DRAW_CUTS_CHECK(cp_cc.find("DrainCompletedSmallReadbacks(") !=
+  // Feature 5: small_readback_async_ring cleanly retired (refuted in UMA).
+  DRAW_CUTS_CHECK(cp_cc.find("DrainCompletedSmallReadbacks(") ==
                   std::string::npos);
-  DRAW_CUTS_CHECK(cp_cc.find("TryEnqueueSmallReadback(") != std::string::npos);
-  const size_t try_enqueue_pos =
-      cp_cc.find("bool VulkanCommandProcessor::TryEnqueueSmallReadback(");
-  const size_t drain_pos =
-      cp_cc.find("void VulkanCommandProcessor::DrainCompletedSmallReadbacks(");
-  DRAW_CUTS_CHECK(try_enqueue_pos != std::string::npos &&
-                  drain_pos != std::string::npos && try_enqueue_pos < drain_pos);
-  const std::string try_enqueue_body =
-      cp_cc.substr(try_enqueue_pos, drain_pos - try_enqueue_pos);
-  DRAW_CUTS_CHECK(
-      try_enqueue_body.find("shared_memory_->Use(VulkanSharedMemory::Usage::kRead);") !=
-      std::string::npos);
-  const size_t inv_gpu_mem_pos =
-      cp_cc.find("void VulkanCommandProcessor::InvalidateGpuMemory()");
-  DRAW_CUTS_CHECK(inv_gpu_mem_pos != std::string::npos);
-  const std::string inv_gpu_mem_head = cp_cc.substr(inv_gpu_mem_pos, 512);
-  DRAW_CUTS_CHECK(inv_gpu_mem_head.find("small_readback_ring_.InvalidatePending();") !=
-                  std::string::npos);
+  DRAW_CUTS_CHECK(cp_cc.find("TryEnqueueSmallReadback(") == std::string::npos);
 
   // Feature 6: Clock::HoldGuestTime refcounted + pipeline waits.
   DRAW_CUTS_CHECK(clock_h.find("GuestTimeHoldRefCounter") != std::string::npos);
@@ -764,7 +637,6 @@ int main(int argc, char** argv) {
   TestSystemConstantsDirtyMask();
   TestShaderLoadWatchCacheEpoch();
   TestPushDescriptorDriverGateAndClamp();
-  TestSmallReadbackAsyncRing();
   TestGuestTimeHoldRefCount();
   TestPm4LoadShaderHookDispatch();
   if (argc >= 2) {

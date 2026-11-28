@@ -323,97 +323,54 @@ void TestWorkerNiceReapplyAndAwaitQueryResolve(const fs::path& xenia_gpu) {
            std::string::npos);
 }
 
-void TestPrepareForWaitFlushAndSmallReadbackNewest(const fs::path& xenia_gpu) {
-  // Verify SmallReadbackRingState::NewestSubmission() including wraparound.
-  dc::SmallReadbackRingState ring;
-  W7_CHECK(ring.NewestSubmission() == 0u);
-  uint32_t slot = 0;
-  for (uint64_t i = 1; i <= 64; ++i) {
-    W7_CHECK(ring.TryEnqueue(i, 0x1000u, 256u, slot));
-    W7_CHECK(ring.NewestSubmission() == i);
-  }
-  W7_CHECK(ring.full());
-  W7_CHECK(ring.DrainCompleted(10, [](const dc::SmallReadbackRingSlot&) {}) ==
-           10u);
-  // Push across wrap boundary (tail wraps from 0 to 1..3).
-  W7_CHECK(ring.TryEnqueue(65, 0x2000u, 256u, slot));
-  W7_CHECK(slot == 0u);
-  W7_CHECK(ring.NewestSubmission() == 65u);
-  W7_CHECK(ring.TryEnqueue(66, 0x3000u, 256u, slot));
-  W7_CHECK(slot == 1u);
-  W7_CHECK(ring.NewestSubmission() == 66u);
-
+void TestPrepareForWaitFlushAndSmallReadbackRetirement(
+    const fs::path& xenia_gpu) {
   // Case 1: Nothing pending -> no-op.
   auto a0 = dc::EvaluatePrepareForWaitFlush(
       /*device_lost=*/false, /*submission_open=*/true, /*async=*/true,
-      /*cur=*/5, /*submitted=*/4, /*completed=*/3, false, 0, false, false, 0,
-      false, false);
+      /*cur=*/5, /*submitted=*/4, false, false, 0, false, false);
   W7_CHECK(!a0.close_open_submission && !a0.drain_submit_worker &&
-           !a0.poll_completion && a0.await_submission == 0);
+           !a0.poll_completion);
 
   // Case 2: Device lost -> never stall/close/drain.
   auto a_lost = dc::EvaluatePrepareForWaitFlush(
       /*device_lost=*/true, /*submission_open=*/true, /*async=*/true,
-      /*cur=*/5, /*submitted=*/4, /*completed=*/3, true, 5, true, true, 5, true,
-      true);
+      /*cur=*/5, /*submitted=*/4, true, true, 5, true, true);
   W7_CHECK(!a_lost.close_open_submission && !a_lost.drain_submit_worker &&
-           !a_lost.poll_completion && a_lost.await_submission == 0);
+           !a_lost.poll_completion);
 
-  // Case 3: Small readback recorded in open submission (sub 5) -> MUST close
-  // submission, drain async worker, and await sub 5!
-  auto a_sr_open = dc::EvaluatePrepareForWaitFlush(
-      false, /*submission_open=*/true, /*async=*/true, /*cur=*/5,
-      /*submitted=*/4, /*completed=*/3, /*has_sr=*/true, /*sr_newest=*/5, false,
-      false, 0, false, false);
-  W7_CHECK(a_sr_open.close_open_submission);
-  W7_CHECK(a_sr_open.drain_submit_worker);
-  W7_CHECK(a_sr_open.await_submission == 5);
-  W7_CHECK(!a_sr_open.poll_completion);
-
-  // Case 4: Small readback in closed submission 4 still queued in async worker
-  // (submitted=3) -> don't close open sub 5, DO drain worker, DO await sub 4.
-  auto a_sr_queued = dc::EvaluatePrepareForWaitFlush(
-      false, /*submission_open=*/true, /*async=*/true, /*cur=*/5,
-      /*submitted=*/3, /*completed=*/2, /*has_sr=*/true, /*sr_newest=*/4, false,
-      false, 0, false, false);
-  W7_CHECK(!a_sr_queued.close_open_submission);
-  W7_CHECK(a_sr_queued.drain_submit_worker);
-  W7_CHECK(a_sr_queued.await_submission == 4);
-
-  // Case 5: Small readback already completed (sub 3 <= completed 3) -> poll
-  // only (drains to guest RAM without closing open sub 5 or draining worker).
-  auto a_sr_done = dc::EvaluatePrepareForWaitFlush(
-      false, /*submission_open=*/true, /*async=*/true, /*cur=*/5,
-      /*submitted=*/4, /*completed=*/3, /*has_sr=*/true, /*sr_newest=*/3, false,
-      false, 0, false, false);
-  W7_CHECK(!a_sr_done.close_open_submission);
-  W7_CHECK(!a_sr_done.drain_submit_worker);
-  W7_CHECK(a_sr_done.await_submission == 0);
-  W7_CHECK(a_sr_done.poll_completion);
-
-  // Case 6: Pending ZPD resolve batch in open submission -> close + drain + poll.
+  // Case 3: Pending ZPD resolve batch in open submission -> close + drain + poll.
   auto a_zpd_batch = dc::EvaluatePrepareForWaitFlush(
       false, /*submission_open=*/true, /*async=*/true, /*cur=*/7,
-      /*submitted=*/6, /*completed=*/5, false, 0, /*zpd_batch=*/true,
-      /*zpd_in_flight=*/true, /*zpd_newest=*/7, false, false);
+      /*submitted=*/6, /*zpd_batch=*/true, /*zpd_in_flight=*/true,
+      /*zpd_newest=*/7, false, false);
   W7_CHECK(a_zpd_batch.close_open_submission);
   W7_CHECK(a_zpd_batch.drain_submit_worker);
-  W7_CHECK(a_zpd_batch.await_submission == 0);
   W7_CHECK(a_zpd_batch.poll_completion);
 
-  // Case 7: Pending strict ZPD retire with unsubmitted prior submission -> drain
+  // Case 4: Pending strict ZPD retire with unsubmitted prior submission -> drain
   // worker + poll without closing unrelated open submission.
   auto a_zpd_retire = dc::EvaluatePrepareForWaitFlush(
       false, /*submission_open=*/false, /*async=*/true, /*cur=*/8,
-      /*submitted=*/6, /*completed=*/5, false, 0, false, false, 0,
-      /*zpd_retire=*/true, false);
+      /*submitted=*/6, false, false, 0, /*zpd_retire=*/true, false);
   W7_CHECK(!a_zpd_retire.close_open_submission);
   W7_CHECK(a_zpd_retire.drain_submit_worker);
   W7_CHECK(a_zpd_retire.poll_completion);
 
-  // Source contract on PrepareForWait().
+  // Case 5: Pending VIZ resolves with unsubmitted prior submission -> drain + poll.
+  auto a_viz = dc::EvaluatePrepareForWaitFlush(
+      false, /*submission_open=*/true, /*async=*/true, /*cur=*/9,
+      /*submitted=*/7, false, false, 0, false, /*viz=*/true);
+  W7_CHECK(!a_viz.close_open_submission);
+  W7_CHECK(a_viz.drain_submit_worker);
+  W7_CHECK(a_viz.poll_completion);
+
+  // Source contract on PrepareForWait() + negative check ensuring retired
+  // vulkan_small_readback_async_ring never returns.
   const std::string vcp_cc =
       ReadSourceText(xenia_gpu / "vulkan" / "vulkan_command_processor.cc");
+  W7_CHECK(vcp_cc.find("vulkan_small_readback_async_ring") ==
+           std::string::npos);
   const std::string pfw_body =
       ExtractFunctionBody(vcp_cc, "void VulkanCommandProcessor::PrepareForWait()");
   W7_CHECK(pfw_body.find("AwaitMemexportReadbacks(") != std::string::npos);
@@ -763,7 +720,7 @@ int main(int argc, char** argv) {
   TestPauseDrainConcurrencyAndDeadlockFreedom(xenia_gpu);
   TestTimestampSlotRingGuardWraparound(xenia_gpu);
   TestWorkerNiceReapplyAndAwaitQueryResolve(xenia_gpu);
-  TestPrepareForWaitFlushAndSmallReadbackNewest(xenia_gpu);
+  TestPrepareForWaitFlushAndSmallReadbackRetirement(xenia_gpu);
   TestRtRowsOnDemandAndGrowBarriers(xenia_gpu);
   TestLateSwapSysconstAndSharedMemory(xenia_gpu);
   TestThreeUpstreamPortsContracts(xenia_gpu);

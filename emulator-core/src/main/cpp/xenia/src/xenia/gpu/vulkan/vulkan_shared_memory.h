@@ -403,6 +403,10 @@ class VulkanSharedMemory : public SharedMemory {
   // true on success (buffer_/buffer_memory_ populated, zero_copy_ set); false
   // to fall back to the normal device-local path.
   bool TryInitializeZeroCopy();
+  // Clean-room PoC: imports Memory's external OPAQUE_FD physical RAM allocation
+  // via VK_KHR_external_memory_fd (VkImportMemoryFdInfoKHR). Always closes the
+  // duplicated fd on any error path before returning false.
+  bool TryInitializeOpaqueFdZeroCopy();
   // Attempts to create host_buffer_ for the hybrid two-buffer path. No-op on
   // failure (host_buffer_ stays null).
   void TryInitializeHostBuffer();

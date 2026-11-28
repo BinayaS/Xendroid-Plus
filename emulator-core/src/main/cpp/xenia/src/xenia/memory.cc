@@ -34,6 +34,10 @@
 // TODO(benvanik): move xbox.h out
 #include "xenia/xbox.h"
 
+#if XE_PLATFORM_xendroid || XE_PLATFORM_ANDROID
+DECLARE_string(vulkan_lib_path);
+#endif
+
 DEFINE_bool(protect_zero, true, "Protect the zero page from reads and writes.",
             "Memory");
 DEFINE_bool(emit_inline_mmio_checks, false,
@@ -219,6 +223,12 @@ Memory::~Memory() {
     mapping_ = xe::memory::kFileMappingHandleInvalid;
   }
 
+  if (guest_ram_opaque_fd_) {
+    guest_ram_opaque_fd_->Shutdown();
+    guest_ram_opaque_fd_.reset();
+  }
+  physical_mapping_ = xe::memory::kFileMappingHandleInvalid;
+
   virtual_membase_ = nullptr;
   physical_membase_ = nullptr;
 }
@@ -241,6 +251,31 @@ bool Memory::Initialize() {
     return false;
   }
 
+#if !XE_PLATFORM_WIN32
+  if (IsGuestRamOpaqueFdEnabled()) {
+    const size_t phys_alloc_size = ComputeOpaqueFdPhysicalAllocationSize(
+        0x20000000ull, system_allocation_granularity_);
+    std::string custom_icd_path;
+#if XE_PLATFORM_xendroid || XE_PLATFORM_ANDROID
+    custom_icd_path = cvars::vulkan_lib_path;
+#endif
+    auto opaque_fd = std::make_unique<GuestRamOpaqueFd>();
+    if (opaque_fd->TryAllocateAndProbe(custom_icd_path, phys_alloc_size)) {
+      physical_mapping_ =
+          static_cast<xe::memory::FileMappingHandle>(opaque_fd->fd());
+      guest_ram_opaque_fd_ = std::move(opaque_fd);
+      XELOGI(
+          "Memory: physical views (>= 0x100000000) backed by OPAQUE_FD "
+          "(alloc_size=0x{:X})",
+          guest_ram_opaque_fd_->alloc_size());
+    } else {
+      XELOGW(
+          "Memory: OPAQUE_FD physical RAM probe unavailable; falling back to "
+          "standard shared-memory backing");
+    }
+  }
+#endif
+
 #if XE_PLATFORM_MAC
   // On macOS, reserve a contiguous region chosen by the OS, then map views
   // into it at fixed offsets.
@@ -253,25 +288,36 @@ bool Memory::Initialize() {
 #else
   // Attempt to create our views. This may fail at the first address
   // we pick, so try a few times.
-  mapping_base_ = 0;
+  auto try_map_views = [this]() -> uint8_t* {
 #if !XE_PLATFORM_xendroid
     for (size_t n = 32; n < 64; n++) {
-      auto mapping_base = reinterpret_cast<uint8_t*>(1ull << n);
-      if (!MapViews(mapping_base)) {
-        mapping_base_ = mapping_base;
-        break;
+      auto candidate = reinterpret_cast<uint8_t*>(1ull << n);
+      if (!MapViews(candidate)) {
+        return candidate;
       }
     }
+    return nullptr;
 #else
     assert(cvars::mmap_address_high>=1&&cvars::mmap_address_high<=124);
-    auto mapping_base = reinterpret_cast<uint8_t*>(uint64_t(cvars::mmap_address_high+0) << 32);
-    if (!MapViews(mapping_base)) {
-        mapping_base_ = mapping_base;
-    } else {
-        assert_always();
-        return false;
+    auto candidate = reinterpret_cast<uint8_t*>(
+        uint64_t(cvars::mmap_address_high + 0) << 32);
+    if (!MapViews(candidate)) {
+      return candidate;
     }
+    return nullptr;
 #endif
+  };
+
+  mapping_base_ = try_map_views();
+  if (!mapping_base_ && has_external_physical_fd()) {
+    XELOGW(
+        "Memory: MapViews failed with OPAQUE_FD physical backing; tearing "
+        "down OPAQUE_FD and retrying with standard mapping_");
+    guest_ram_opaque_fd_->Shutdown();
+    guest_ram_opaque_fd_.reset();
+    physical_mapping_ = xe::memory::kFileMappingHandleInvalid;
+    mapping_base_ = try_map_views();
+  }
   if (!mapping_base_) {
     XELOGE("Unable to find a continuous block in the 64bit address space.");
     assert_always();
@@ -478,17 +524,31 @@ int Memory::MapViewsMac() {
 }
 #endif  // XE_PLATFORM_MAC
 
+xe::memory::FileMappingHandle Memory::ResolveMappingHandleAndOffset(
+    uint64_t raw_file_offset, uint64_t* out_offset) const {
+  constexpr uint64_t kPhysicalMappingBaseOffset = 0x100000000ull;
+  if (has_external_physical_fd() &&
+      raw_file_offset >= kPhysicalMappingBaseOffset) {
+    *out_offset = raw_file_offset - kPhysicalMappingBaseOffset;
+    return physical_mapping_;
+  }
+  *out_offset = raw_file_offset;
+  return mapping_;
+}
+
 int Memory::MapViews(uint8_t* mapping_base) {
   assert_true(xe::countof(map_info) == xe::countof(views_.all_views));
   // 0xE0000000 4 KB offset is emulated via host_address_offset and on the CPU
   // side if system allocation granularity is bigger than 4 KB.
   uint64_t granularity_mask = ~uint64_t(system_allocation_granularity_ - 1);
   for (size_t n = 0; n < xe::countof(map_info); n++) {
+    uint64_t file_offset = 0;
+    const xe::memory::FileMappingHandle handle =
+        ResolveMappingHandleAndOffset(map_info[n].target_address, &file_offset);
     views_.all_views[n] = reinterpret_cast<uint8_t*>(xe::memory::MapFileView(
-        mapping_, mapping_base + map_info[n].virtual_address_start,
+        handle, mapping_base + map_info[n].virtual_address_start,
         map_info[n].virtual_address_end - map_info[n].virtual_address_start + 1,
-        xe::memory::PageAccess::kReadWrite,
-        map_info[n].target_address & granularity_mask));
+        xe::memory::PageAccess::kReadWrite, file_offset & granularity_mask));
     if (!views_.all_views[n]) {
       // Failed, so bail and try again.
       UnmapViews();
@@ -496,6 +556,10 @@ int Memory::MapViews(uint8_t* mapping_base) {
     }
   }
   for (size_t n = 0; n < xe::countof(map_info); n++) {
+    if (has_external_physical_fd() &&
+        map_info[n].target_address >= 0x100000000ull) {
+      continue;
+    }
     xe::memory::AdviseHugePages(
         views_.all_views[n],
         map_info[n].virtual_address_end - map_info[n].virtual_address_start + 1);
@@ -508,7 +572,12 @@ void Memory::UnmapViews() {
     if (views_.all_views[n]) {
       size_t length = map_info[n].virtual_address_end -
                       map_info[n].virtual_address_start + 1;
-      xe::memory::UnmapFileView(mapping_, views_.all_views[n], length);
+      uint64_t unused_offset = 0;
+      const xe::memory::FileMappingHandle handle =
+          ResolveMappingHandleAndOffset(map_info[n].target_address,
+                                        &unused_offset);
+      xe::memory::UnmapFileView(handle, views_.all_views[n], length);
+      views_.all_views[n] = nullptr;
     }
   }
 }
@@ -1282,10 +1351,13 @@ bool Memory::MapUserPage(uint32_t window_offset, bool allow_fallback) {
   }
   // Committed with no access, then protected to what the entry and write
   // watches allow.
+  uint64_t view_file_offset = 0;
+  const xe::memory::FileMappingHandle view_handle =
+      ResolveMappingHandleAndOffset(file_offset, &view_file_offset);
   auto view = reinterpret_cast<uint8_t*>(xe::memory::MapFileView(
-      mapping_, user_virtual_membase() + window_page, kUserPageSize,
+      view_handle, user_virtual_membase() + window_page, kUserPageSize,
       kUserViewMapAccess,
-      file_offset & ~uint64_t(system_allocation_granularity_ - 1)));
+      view_file_offset & ~uint64_t(system_allocation_granularity_ - 1)));
   if (!view) {
     XELOGE("Memory: unable to show user mode page {:08X}", page);
     return false;
@@ -1295,7 +1367,7 @@ bool Memory::MapUserPage(uint32_t window_offset, bool allow_fallback) {
                               xe::memory::AllocationType::kCommit,
                               xe::memory::PageAccess::kNoAccess)) {
     XELOGE("Memory: unable to commit user mode page {:08X}", page);
-    xe::memory::UnmapFileView(mapping_, view, kUserPageSize);
+    xe::memory::UnmapFileView(view_handle, view, kUserPageSize);
     return false;
   }
   user_page_mapped_[index / 64] |= bit;
@@ -1399,9 +1471,12 @@ bool Memory::MapUserPiece(uint32_t piece, bool allow_fallback) {
           user_address, unmapped_count);
     }
   }
+  uint64_t piece_file_offset = 0;
+  const xe::memory::FileMappingHandle piece_handle =
+      ResolveMappingHandleAndOffset(file_offset, &piece_file_offset);
   auto view = reinterpret_cast<uint8_t*>(xe::memory::MapFileViewPages(
-      mapping_, user_virtual_membase() + window_offset, kUserSmallPageSize,
-      kUserViewMapAccess, file_offset));
+      piece_handle, user_virtual_membase() + window_offset, kUserSmallPageSize,
+      kUserViewMapAccess, piece_file_offset));
   if (!view) {
     XELOGE("Memory: unable to show user mode address {:08X}", user_address);
     return false;
@@ -1410,7 +1485,7 @@ bool Memory::MapUserPiece(uint32_t piece, bool allow_fallback) {
                               xe::memory::AllocationType::kCommit,
                               xe::memory::PageAccess::kNoAccess)) {
     XELOGE("Memory: unable to commit user mode address {:08X}", user_address);
-    xe::memory::ReleaseFileViewPages(mapping_, view, kUserSmallPageSize);
+    xe::memory::ReleaseFileViewPages(piece_handle, view, kUserSmallPageSize);
     return false;
   }
   pieces |= bit;

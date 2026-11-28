@@ -95,6 +95,11 @@ android {
                 if (pgoProfile) {
                     arguments "-DXENDROID_PGO_PROFILE=${pgoProfile}"
                 }
+                // Optional ARM64 ISA target forwarding (default armv8-a -> zero extra args).
+                def arm64March = (project.findProperty('xendroidArm64March') ?: System.getenv('XENDROID_ARM64_MARCH'))?.toString()?.trim()
+                if (arm64March) {
+                    arguments "-DXENDROID_ARM64_MARCH=${arm64March}"
+                }
             }
         }
     }

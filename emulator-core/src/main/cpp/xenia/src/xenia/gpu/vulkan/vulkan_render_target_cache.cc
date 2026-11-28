@@ -39,6 +39,7 @@
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/texture_cache.h"
 #include "xenia/gpu/texture_info.h"
+#include "xenia/gpu/vulkan/d24s8_precision_probe.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/rt_height_policy.h"
 #include "xenia/gpu/vulkan/spirv_single_sample_patch.h"
@@ -356,6 +357,15 @@ DEFINE_bool(
     "driver supports it. Disable to force the float32 depth emulation path "
     "(what drivers without unorm24 support, like Adreno proprietary, always "
     "use) for debugging.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_depth_unorm24_probe, false,
+    "Opt-in startup probe verifying 24-bit UNORM bit-exactness of "
+    "VK_FORMAT_D24_UNORM_S8_UINT via shader-less Vulkan 1.0 depth clears and "
+    "readback. Automatically falls back to VK_FORMAT_D32_SFLOAT_S8_UINT if "
+    "the driver loses depth precision. Boot property override: "
+    "debug.xendroid.depth_unorm24_probe ('0'|'1').",
     "Vulkan");
 
 DEFINE_bool(
@@ -1338,6 +1348,36 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   depth_unorm24_vulkan_format_supported_ =
       (depth_unorm24_properties.optimalTilingFeatures &
        kUsedDepthFormatFeatures) == kUsedDepthFormatFeatures;
+  bool depth_unorm24_probe_enabled = cvars::vulkan_depth_unorm24_probe;
+#if defined(__ANDROID__)
+  {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.depth_unorm24_probe", prop) > 0) {
+      ParseBinaryDebugProperty(prop, depth_unorm24_probe_enabled);
+    }
+  }
+#endif
+  if (depth_unorm24_vulkan_format_supported_ && depth_unorm24_probe_enabled) {
+    size_t first_mismatch = 0;
+    uint32_t actual_word = 0;
+    if (RunD24S8PrecisionProbe(vulkan_device, &first_mismatch, &actual_word)) {
+      XELOGI(
+          "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe PASS "
+          "({}/{} exact 24-bit UNORM values)",
+          kD24S8ProbeValueCount, kD24S8ProbeValueCount);
+    } else {
+      depth_unorm24_vulkan_format_supported_ = false;
+      const uint32_t expected_word =
+          first_mismatch < kD24S8ProbeValueCount
+              ? kD24S8ProbeValues[first_mismatch]
+              : 0u;
+      XELOGW(
+          "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe FAILED "
+          "(first mismatch index={} expected=0x{:06X} actual=0x{:06X}); "
+          "falling back to VK_FORMAT_D32_SFLOAT_S8_UINT",
+          first_mismatch, expected_word, actual_word);
+    }
+  }
   XELOGGPU(
       "VulkanRenderTargetCache: D24_UNORM_S8_UINT {} - guest 24-bit depth "
       "will use the {} path",

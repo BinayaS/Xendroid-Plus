@@ -2,6 +2,7 @@
 
 #include "emulator.h"
 #include "xenia/base/cvar.h"
+#include "xenia/gpu/gpu_flags.h"
 #include <android/log.h>
 #include <algorithm>
 #include <fstream>
@@ -568,6 +569,14 @@ static jstring j_boot_failure(JNIEnv* env,jobject self){
     return reason.empty() ? nullptr : env->NewStringUTF(reason.c_str());
 }
 
+static void j_set_framerate_limit(JNIEnv* env, jobject thiz, jint value) {
+    cvars::framerate_limit = static_cast<uint32_t>(value < 0 ? 0 : value);
+}
+
+static jint j_get_framerate_limit(JNIEnv* env, jobject thiz) {
+    return static_cast<jint>(cvars::framerate_limit);
+}
+
 int register_Emulator(JNIEnv* env){
     static const JNINativeMethod methods[] = {
             { "setup_game_path", "(Ljava/lang/String;)V", (void *) j_setup_game_path },
@@ -583,6 +592,8 @@ int register_Emulator(JNIEnv* env){
             { "change_surface", "(II)V", (void *) j_change_surface },
             { "flush_gpu_caches", "()V", (void *) j_flush_gpu_caches },
             { "boot_failure", "()Ljava/lang/String;", (void *) j_boot_failure },
+            { "set_framerate_limit", "(I)V", (void *) j_set_framerate_limit },
+            { "get_framerate_limit", "()I", (void *) j_get_framerate_limit },
     };
     return env->RegisterNatives(env->FindClass("xendroid/emulator/Emulator"),methods, sizeof(methods)/sizeof(methods[0]));
 }

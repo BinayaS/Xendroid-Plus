@@ -27,15 +27,12 @@ bool IsTurnipAdreno750OrNewer() {
   if (cvars::vulkan_lib_path.empty() || access("/dev/kgsl-3d0", F_OK) != 0) {
     return false;
   }
-  char gpu_model[64] = {};
-  if (FILE* f = std::fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r")) {
-    if (!std::fgets(gpu_model, sizeof(gpu_model), f)) {
-      gpu_model[0] = '\0';
-    }
-    std::fclose(f);
-  }
-  const char* digits = std::strpbrk(gpu_model, "0123456789");
-  return digits && std::atoi(digits) >= 750;
+  const char* source = "none";
+  const int model = DetectAndroidAdrenoModel(&source);
+  const bool result = IsAdreno750OrNewerModel(model);
+  XELOGI("game_quirks: Adreno model={} (source={}) -> adreno750_or_newer={}",
+         model, source, result);
+  return result;
 #else
   return false;
 #endif

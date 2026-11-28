@@ -465,10 +465,12 @@ class VulkanPresenter final : public Presenter {
 
     static VkSwapchainKHR CreateSwapchainForVulkanSurface(
         const VulkanDevice* vulkan_device, VkSurfaceKHR surface, uint32_t width,
-        uint32_t height, VkSwapchainKHR old_swapchain,
+        uint32_t height, VkSwapchainKHR old_swapchain, bool allow_pre_transform,
         uint32_t& present_queue_family_out, VkFormat& image_format_out,
-        VkExtent2D& image_extent_out, bool& is_fifo_out,
-        uint32_t& requested_image_count_out,
+        VkExtent2D& image_extent_out,
+        VkSurfaceTransformFlagBitsKHR& pre_transform_out,
+        VkSurfaceTransformFlagBitsKHR& surface_current_transform_out,
+        bool& is_fifo_out, uint32_t& requested_image_count_out,
         VkPresentModeKHR& present_mode_out,
         SwapchainTimingState& timing_state_out, bool& ui_surface_unusable_out);
 #ifdef VK_EXT_present_timing
@@ -488,6 +490,8 @@ class VulkanPresenter final : public Presenter {
 
     std::array<GuestOutputPaintPipeline, size_t(GuestOutputPaintEffect::kCount)>
         guest_output_paint_pipelines;
+    VkPipeline present_prerotate_pipeline = VK_NULL_HANDLE;
+    VkFormat present_prerotate_pipeline_format = VK_FORMAT_UNDEFINED;
 
     VkDescriptorPool guest_output_descriptor_pool = VK_NULL_HANDLE;
     VkDescriptorSet
@@ -516,6 +520,12 @@ class VulkanPresenter final : public Presenter {
     uint32_t present_queue_family = UINT32_MAX;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkExtent2D swapchain_extent = {};
+    VkSurfaceTransformFlagBitsKHR swapchain_pre_transform =
+        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    VkSurfaceTransformFlagBitsKHR swapchain_surface_current_transform =
+        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    bool pretransform_suspended = false;
+    bool pretransform_resume_pending = false;
     bool swapchain_is_fifo = false;
     bool swapchain_frame_generation_policy = false;
     uint32_t swapchain_requested_image_count = 0;
@@ -535,6 +545,8 @@ class VulkanPresenter final : public Presenter {
   [[nodiscard]] VkPipeline CreateGuestOutputPaintPipeline(
       GuestOutputPaintEffect effect, VkRenderPass render_pass,
       VkResult* result_out = nullptr, bool zerofg = false);
+  [[nodiscard]] VkPipeline CreatePresentPreRotatePipeline(
+      VkRenderPass render_pass);
 
   bool InitializeZeroFGDeviceContext();
   bool EnsureZeroFGSessionForMode();
@@ -612,6 +624,9 @@ class VulkanPresenter final : public Presenter {
   VkShaderModule guest_output_paint_vs_ = VK_NULL_HANDLE;
   std::array<VkShaderModule, size_t(GuestOutputPaintEffect::kCount)>
       guest_output_paint_fs_ = {};
+  VkPipelineLayout present_prerotate_pipeline_layout_ = VK_NULL_HANDLE;
+  VkShaderModule present_prerotate_vs_ = VK_NULL_HANDLE;
+  VkShaderModule present_prerotate_fs_ = VK_NULL_HANDLE;
   VkRenderPass guest_output_intermediate_render_pass_ = VK_NULL_HANDLE;
 
   uint64_t guest_output_image_next_version_ = 0;

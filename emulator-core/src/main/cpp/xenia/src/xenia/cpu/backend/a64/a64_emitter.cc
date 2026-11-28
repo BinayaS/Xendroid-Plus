@@ -92,10 +92,10 @@ DEFINE_bool(
     "CPU");
 
 DEFINE_bool(
-    a64_dynamic_return_site_helper, false,
+    a64_dynamic_return_site_helper, true,
     "Handle dynamic branches to cached return sites via an inline AArch64 "
-    "helper instead of a host ResolveCachedReturnSite call. Opt-in pending "
-    "on-device ABBA validation. Overridable on Android via "
+    "helper instead of a host ResolveCachedReturnSite call. Enabled by default "
+    "after Wave 7 Onda 2 ABBA validation. Overridable on Android via "
     "debug.xendroid.a64_dyn_ret_helper=0|1.",
     "a64");
 

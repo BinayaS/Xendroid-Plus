@@ -363,10 +363,10 @@ DEFINE_bool(
     "Vulkan");
 
 DEFINE_bool(
-    vulkan_skip_unobservable_draws, false,
-    "Opt-in: skip guest draws with no observable output (no memexport, no "
-    "active ZPD/VIZ query, zero color write mask, no depth write, and no "
-    "stencil write).",
+    vulkan_skip_unobservable_draws, true,
+    "Skip guest draws with no observable output (no memexport, no active "
+    "ZPD/VIZ query, zero color write mask, no depth write, and no stencil "
+    "write). Enabled by default after Wave 7 Onda 2 ABBA validation.",
     "Vulkan");
 
 DEFINE_uint32(

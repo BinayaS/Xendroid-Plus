@@ -3,8 +3,8 @@
 //
 // Exercises production pure-logic helpers directly from real headers plus
 // behavioral simulations and source-level safety contracts for:
-//   1. xenios-jp/XeniOS@1f5f35dcce: inline dynamic return site helper (opt-in
-//      a64_dynamic_return_site_helper=false), 24-byte cache entry stride,
+//   1. xenios-jp/XeniOS@1f5f35dcce: inline dynamic return site helper (default
+//      a64_dynamic_return_site_helper=true), 24-byte cache entry stride,
 //      W^X dual-mapping safety, concurrent invalidation cbz(x9, slow) guard.
 //   2. xenios-jp/XeniOS@688d37047a: tail-branch-only functions without
 //      stackpoints (opt-in a64_tail_branch_no_stackpoint=false, disabled when
@@ -957,6 +957,10 @@ void TestWatchdogLoopAndIoNice() {
   }
 
   // 8e. guest_io_thread_nice clamping & Android prop override parsing.
+  W7_2A_CHECK(kernel::ResolveGuestIoThreadNice(0, nullptr) == 0);
+  W7_2A_CHECK(kernel::ResolveGuestIoThreadNice(0, "") == 0);
+  W7_2A_CHECK(kernel::ResolveGuestIoThreadNice(0, "10") == 10);
+  W7_2A_CHECK(kernel::ResolveGuestIoThreadNice(0, "abc") == 0);
   W7_2A_CHECK(kernel::ResolveGuestIoThreadNice(10, nullptr) == 10);
   W7_2A_CHECK(kernel::ResolveGuestIoThreadNice(10, "") == 10);
   W7_2A_CHECK(kernel::ResolveGuestIoThreadNice(10, "0") == 0);
@@ -1083,7 +1087,7 @@ void TestSourceContracts(const fs::path& cpp_root) {
   // A64 emitter (1f5f35dcce + 688d37047a)
   const std::string emitter_cc =
       ReadSourceText(xenia_src / "cpu" / "backend" / "a64" / "a64_emitter.cc");
-  W7_2A_CHECK(emitter_cc.find("DEFINE_bool(\n    a64_dynamic_return_site_helper, false,") !=
+  W7_2A_CHECK(emitter_cc.find("DEFINE_bool(\n    a64_dynamic_return_site_helper, true,") !=
               std::string::npos);
   W7_2A_CHECK(emitter_cc.find("DEFINE_bool(\n    a64_tail_branch_no_stackpoint, false,") !=
               std::string::npos);
@@ -1185,7 +1189,7 @@ void TestSourceContracts(const fs::path& cpp_root) {
   // GuestScheduler WatchdogLoop (#161) + guest_io_thread_nice
   const std::string sched_cc =
       ReadSourceText(xenia_src / "kernel" / "guest_scheduler.cc");
-  W7_2A_CHECK(sched_cc.find("guest_io_thread_nice, 10,") != std::string::npos);
+  W7_2A_CHECK(sched_cc.find("guest_io_thread_nice, 0,") != std::string::npos);
   W7_2A_CHECK(sched_cc.find("debug.xendroid.guest_io_nice") !=
               std::string::npos);
   W7_2A_CHECK(sched_cc.find("ResolveGuestIoThreadNice(") != std::string::npos);

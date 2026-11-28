@@ -602,7 +602,7 @@ void TestSourceContracts(const std::filesystem::path& repo_root) {
   const auto gpu =
       repo_root / "emulator-core/src/main/cpp/xenia/src/xenia/gpu";
 
-  // 1) All new CVars present with safe/opt-in defaults.
+  // 1) All new CVars present with expected defaults (incl. Wave 7 Onda 2 promotions).
   const std::string gpu_flags_cc = ReadWholeFile(gpu / "gpu_flags.cc");
   EXPECT_TRUE(gpu_flags_cc.find("spirv_rtz_software_emulation, true,") !=
               std::string::npos);
@@ -618,7 +618,7 @@ void TestSourceContracts(const std::filesystem::path& repo_root) {
       std::string::npos);
   EXPECT_TRUE(gpu_flags_cc.find("vulkan_skip_aniso_without_mipmaps, false,") !=
               std::string::npos);
-  EXPECT_TRUE(gpu_flags_cc.find("vulkan_skip_unobservable_draws, false,") !=
+  EXPECT_TRUE(gpu_flags_cc.find("vulkan_skip_unobservable_draws, true,") !=
               std::string::npos);
   EXPECT_TRUE(
       gpu_flags_cc.find("vulkan_max_render_passes_per_submission, 1000,") !=

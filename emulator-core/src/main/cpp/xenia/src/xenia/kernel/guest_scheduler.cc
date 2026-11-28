@@ -79,11 +79,11 @@ DEFINE_uint32(
     "off. Read at run time (debug.xendroid.yield_sleep_us on Android).",
     "Kernel");
 DEFINE_int32(
-    guest_io_thread_nice, 10,
+    guest_io_thread_nice, 0,
     "POSIX nice priority [-20, 19] applied to GuestScheduler background I/O "
-    "worker threads. Default 10 keeps background I/O off big cores; set 0 to "
-    "bisect nice +10 vs 0 on mobile SoCs. Overridable on Android via "
-    "debug.xendroid.guest_io_nice (read once and cached).",
+    "worker threads. Default 0 (promoted after Wave 7 Onda 2 ABBA validation); "
+    "set 10 to restore legacy low-priority background I/O. Overridable on "
+    "Android via debug.xendroid.guest_io_nice (read once and cached).",
     "Kernel");
 
 namespace xe {

@@ -7592,7 +7592,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             ? draw_util::GetNormalizedColorMask(
                   regs, pixel_shader->writes_color_targets())
             : 0;
-    // Vita3K 956454c5c (opt-in via vulkan_skip_unobservable_draws): skip draws
+    // Vita3K 956454c5c (gated by vulkan_skip_unobservable_draws): skip draws
     // with no observable output (no memexport, no active occlusion/VIZ query,
     // no color write, no depth write, and no stencil write).
     if (cvars::vulkan_skip_unobservable_draws) {

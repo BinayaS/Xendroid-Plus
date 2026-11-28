@@ -176,6 +176,13 @@ DEFINE_int32(priority_class, 0,
              "values: 0 - Normal, 1 - Above normal, 2 - High",
              "General");
 
+DEFINE_bool(
+    auto_disc_swap, false,
+    "Automatically try sibling disc images (.iso, .xiso, .zar) in the "
+    "current game's folder when a title requests a disc swap before falling "
+    "back to the manual disc swap prompt.",
+    "Storage");
+
 DECLARE_int32(console_type);
 
 namespace xe {
@@ -2119,8 +2126,61 @@ void Emulator::EmptyTitleCache() {
   }
 }
 
+std::filesystem::path Emulator::NextSiblingDiscCandidate(
+    const std::string& window_message) {
+  // XamSwapDisc validates the title and disc number of what's returned and
+  // asks again with an "ERROR:" message if it's not the requested disc.
+  if (window_message.find("ERROR:") == std::string::npos) {
+    auto_disc_candidates_.clear();
+    auto_disc_candidate_index_ = 0;
+    std::filesystem::path current;
+    if (kernel_state_) {
+      auto xam =
+          kernel_state_->GetKernelModule<kernel::xam::XamModule>("xam.xex");
+      if (xam) {
+        current = xe::to_path(xam->loader_data().host_path);
+      }
+    }
+    std::error_code error;
+    std::filesystem::path folder = current.parent_path();
+    if (!current.empty() && !folder.empty() &&
+        std::filesystem::is_directory(folder, error) && !error) {
+      std::vector<std::filesystem::path> dir_entries;
+      for (const auto& entry :
+           std::filesystem::directory_iterator(folder, error)) {
+        if (error) {
+          break;
+        }
+        std::error_code entry_ec;
+        if (entry.is_regular_file(entry_ec) && !entry_ec) {
+          dir_entries.push_back(entry.path());
+        }
+      }
+      auto_disc_candidates_ =
+          CollectSiblingDiscCandidates(current, dir_entries);
+    }
+    XELOGI("Auto disc swap: {} sibling candidate image(s) in the game's folder",
+           auto_disc_candidates_.size());
+  }
+  if (auto_disc_candidate_index_ >= auto_disc_candidates_.size()) {
+    auto_disc_candidates_.clear();
+    auto_disc_candidate_index_ = 0;
+    return {};
+  }
+  std::filesystem::path candidate =
+      auto_disc_candidates_[auto_disc_candidate_index_++];
+  XELOGI("Auto disc swap: trying {}", xe::path_to_utf8(candidate));
+  return candidate;
+}
+
 const std::filesystem::path Emulator::GetNewDiscPath(
     std::string window_message, uint32_t requested_disc_number) {
+  if (cvars::auto_disc_swap) {
+    std::filesystem::path candidate = NextSiblingDiscCandidate(window_message);
+    if (!candidate.empty()) {
+      return candidate;
+    }
+  }
   std::filesystem::path path = "";
 
   uint32_t current_title_id = !title_id_.has_value() ? 0 : title_id_.value();

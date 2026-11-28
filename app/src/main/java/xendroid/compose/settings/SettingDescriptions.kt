@@ -210,5 +210,8 @@ object SettingDescriptions {
         "vulkan_auto_vrs_thermal" to "Dynamically scales 3D multisampled scene shading rate (1x1 -> 2x1 -> 2x2) when Android thermal pressure rises (never affects 1x post-processing or HUD). Applies from next launch",
         "adpf_cpu_performance_hint" to "Registers live guest CPU worker threads with an Android ADPF performance hint session to stabilize clocks under heavy CPU load",
         "jit_warmup_jprof" to "Saves discovered PowerPC function addresses per game (.jprof) and pre-translates them in the background on next launch to cut gameplay JIT stutter",
+        "content_loose_dirs" to "Semicolon-separated folders (searched up to 2 subfolder levels deep) for title updates and DLC packages kept as files beside your games. Mounted read-only in place; installed content in the content root always takes precedence",
+        "content_root_secondary" to "Optional secondary content root (for example on an SD card) for content type folders moved off the primary content root. Used only when the primary content root does not already have that title and content type folder",
+        "auto_disc_swap" to "Automatically tries sibling disc images (.iso, .xiso, .zar) in the current game's folder when a multi-disc game asks to swap discs, falling back to the manual disc picker if none match",
     )
 }

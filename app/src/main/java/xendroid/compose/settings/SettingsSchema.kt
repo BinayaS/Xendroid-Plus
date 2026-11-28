@@ -101,6 +101,9 @@ object SettingsSchema {
             b("Storage", "mount_scratch", "Mount scratch", false),
             b("Storage", "mount_cache", "Mount cache", false),
             b("Storage", "mount_memory_unit", "Mount memory unit (MU)", false),
+            t("Storage", "content_loose_dirs", "Loose content directories (TU/DLC)", "", "/storage/emulated/0/Xbox360/DLC"),
+            t("Storage", "content_root_secondary", "Secondary content root", "", "/storage/sdcard1/XenDroid/content"),
+            b("Storage", "auto_disc_swap", "Automatic disc swap", false),
         )),
 
         SettingsCategory("Kernel", listOf(

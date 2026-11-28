@@ -10,18 +10,116 @@
 #ifndef XENIA_EMULATOR_H_
 #define XENIA_EMULATOR_H_
 
-#include <atomic>
-#include <condition_variable>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace xe {
+
+// Parses big-endian XEX2 header bytes to extract title_id and disc_number from
+// optional header XEX_HEADER_EXECUTION_INFO (0x00040006). Strictly
+// bounds-checked against |size| with overflow-safe arithmetic.
+inline bool ParseXex2ExecutionInfo(const uint8_t* data, size_t size,
+                                   uint32_t& title_id_out,
+                                   uint8_t& disc_number_out) {
+  if (!data || size < 24u) {
+    return false;
+  }
+  auto read_be32 = [data, size](size_t offset) -> uint32_t {
+    if (offset > size || size - offset < 4u) {
+      return 0u;
+    }
+    return (static_cast<uint32_t>(data[offset + 0]) << 24) |
+           (static_cast<uint32_t>(data[offset + 1]) << 16) |
+           (static_cast<uint32_t>(data[offset + 2]) << 8) |
+           static_cast<uint32_t>(data[offset + 3]);
+  };
+  constexpr uint32_t kXex2Magic = 0x58455832u;         // 'XEX2'
+  constexpr uint32_t kExecutionInfoKey = 0x00040006u;  // ExecutionInfo
+  constexpr uint32_t kMaxOptHeaderCount = 256u;
+  if (read_be32(0u) != kXex2Magic) {
+    return false;
+  }
+  const uint32_t header_count = read_be32(20u);
+  if (header_count == 0u || header_count >= kMaxOptHeaderCount) {
+    return false;
+  }
+  const size_t opt_table_bytes = static_cast<size_t>(header_count) * 8u;
+  if (opt_table_bytes > size - 24u) {
+    return false;
+  }
+  for (uint32_t i = 0; i < header_count; ++i) {
+    const size_t key_offset = 24u + static_cast<size_t>(i) * 8u;
+    if (read_be32(key_offset) != kExecutionInfoKey) {
+      continue;
+    }
+    // xex2_opt_execution_info (24 bytes):
+    // media_id(4), version(4), base_version(4), title_id(4), platform(1),
+    // executable_table(1), disc_number(1), disc_count(1), savegame_id(4).
+    const size_t info_offset = static_cast<size_t>(read_be32(key_offset + 4u));
+    if (info_offset > size || size - info_offset < 24u) {
+      return false;
+    }
+    title_id_out = read_be32(info_offset + 12u);
+    disc_number_out = data[info_offset + 18u];
+    return true;
+  }
+  return false;
+}
+
+// Filters sibling directory entries to candidate disc images (.iso, .xiso,
+// .zar), excluding |current_disc|, sorted deterministically in ascending
+// alphabetical order.
+inline std::vector<std::filesystem::path> CollectSiblingDiscCandidates(
+    const std::filesystem::path& current_disc,
+    const std::vector<std::filesystem::path>& dir_entries) {
+  std::vector<std::filesystem::path> candidates;
+  const std::filesystem::path current_norm = current_disc.lexically_normal();
+  for (const auto& entry : dir_entries) {
+    if (entry == current_disc || entry.lexically_normal() == current_norm) {
+      continue;
+    }
+    std::string ext;
+    const auto ext_native = entry.extension().native();
+    ext.reserve(ext_native.size());
+    bool ascii_only = true;
+    using UnsignedPathChar =
+        std::make_unsigned_t<std::filesystem::path::value_type>;
+    for (const auto ch : ext_native) {
+      if (static_cast<UnsignedPathChar>(ch) > 0x7Fu) {
+        ascii_only = false;
+        break;
+      }
+      char c = static_cast<char>(ch);
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c - 'A' + 'a');
+      }
+      ext.push_back(c);
+    }
+    if (ascii_only && (ext == ".iso" || ext == ".xiso" || ext == ".zar")) {
+      candidates.push_back(entry);
+    }
+  }
+  std::sort(candidates.begin(), candidates.end());
+  return candidates;
+}
+
+}  // namespace xe
+
+#ifndef XENIA_EMULATOR_PURE_LOGIC_ONLY
+
+#include <atomic>
+#include <condition_variable>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <string>
 #include <thread>
-#include <vector>
 
 #include "xenia/apu/audio_media_player.h"
 #include "xenia/base/delegate.h"
@@ -471,6 +569,11 @@ class Emulator {
   // Empties the title's cache: volume when it formats a cache partition.
   void EmptyTitleCache();
 
+  // Returns the next sibling disc image candidate when auto_disc_swap is
+  // enabled, or an empty path once candidates are exhausted.
+  std::filesystem::path NextSiblingDiscCandidate(
+      const std::string& window_message);
+
   X_STATUS CompleteLaunch(const std::filesystem::path& path,
                           const std::string_view module_path);
 
@@ -480,6 +583,8 @@ class Emulator {
   std::filesystem::path command_line_;
   std::filesystem::path last_launch_path_;  // persists across relaunch
   DiscProvider disc_provider_;
+  std::vector<std::filesystem::path> auto_disc_candidates_;
+  size_t auto_disc_candidate_index_ = 0;
   uint32_t current_disc_number_ = 0;
   DiscRecorder disc_recorder_;
   std::filesystem::path storage_root_;
@@ -546,5 +651,7 @@ class Emulator {
 };
 
 }  // namespace xe
+
+#endif  // !XENIA_EMULATOR_PURE_LOGIC_ONLY
 
 #endif  // XENIA_EMULATOR_H_

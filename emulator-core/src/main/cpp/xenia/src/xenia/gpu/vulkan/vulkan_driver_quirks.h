@@ -250,6 +250,37 @@ inline bool IsNonTurnipMobileTiler(uint32_t driver_id, uint32_t vendor_id) {
          (driver_id == 0 && vendor_id == kVendorIdSamsung);
 }
 
+// Selects a Vulkan memory type for CPU-written upload/UBO/descriptor rings
+// when opt-in HOST_CACHED rings are requested (e.g. KGSL/Adreno UMA I/O
+// coherent cached types).
+//
+// SAFETY RULE (Review Focus #2): Strictly requires ALL THREE of
+// HOST_VISIBLE | HOST_COHERENT | HOST_CACHED. Never selects non-coherent
+// HOST_CACHED memory (which would cause stale GPU reads without explicit
+// per-request flushes or Mali DC CIVAC corruption). Prefers the DEVICE_LOCAL
+// subset first, then coherent cached system memory, or returns UINT32_MAX to
+// trigger the standard fallback path.
+inline uint32_t SelectHostCachedCoherentUploadType(uint32_t supported_types,
+                                                   uint32_t device_local,
+                                                   uint32_t host_visible,
+                                                   uint32_t host_coherent,
+                                                   uint32_t host_cached) {
+  const uint32_t cached_coherent =
+      supported_types & host_visible & host_coherent & host_cached;
+  if (!cached_coherent) {
+    return UINT32_MAX;
+  }
+  const uint32_t preferred = (cached_coherent & device_local)
+                                 ? (cached_coherent & device_local)
+                                 : cached_coherent;
+  for (uint32_t index = 0; index < 32u; ++index) {
+    if (preferred & (uint32_t(1u) << index)) {
+      return index;
+    }
+  }
+  return UINT32_MAX;
+}
+
 }  // namespace vulkan
 }  // namespace gpu
 }  // namespace xe

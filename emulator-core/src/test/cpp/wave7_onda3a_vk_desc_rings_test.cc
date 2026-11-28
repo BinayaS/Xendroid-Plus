@@ -10,6 +10,7 @@
 
 #define XENIA_GPU_DRAW_CUTS_PURE_LOGIC_ONLY
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+#include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
 
 namespace {
 
@@ -166,6 +167,109 @@ void TestTurnipPushDescriptorBlacklistAndSmallReadbackRetirement(
   W7_3A_CHECK(vcp_h.find("IsSmallReadbackRingEligible") == std::string::npos);
 }
 
+// -----------------------------------------------------------------------------
+// Task 3A.2: KGSL HOST_VISIBLE | HOST_COHERENT | HOST_CACHED upload rings,
+// Review Focus #2 (strict rejection of non-coherent HOST_CACHED), line-148
+// expanded memoryTypeBits fix, and BDA page support.
+// -----------------------------------------------------------------------------
+void TestHostCachedCoherentUploadRingPolicy(const fs::path& xenia_src) {
+  namespace vkq = xe::gpu::vulkan;
+
+  // 1. KGSL UMA (type 0: DL|HV|HCoh, type 1: DL|HV|HCoh|HCached) -> type 1.
+  W7_3A_CHECK(vkq::SelectHostCachedCoherentUploadType(
+                  /*supported_types=*/0b11u,
+                  /*device_local=*/0b11u,
+                  /*host_visible=*/0b11u,
+                  /*host_coherent=*/0b11u,
+                  /*host_cached=*/0b10u) == 1u);
+
+  // 2. Review Focus #2: Non-coherent HOST_CACHED MUST be rejected!
+  //    type 0: DL|HV|HCoh (uncached), type 1: DL|HV|HCached (NO HCoh!).
+  W7_3A_CHECK(vkq::SelectHostCachedCoherentUploadType(
+                  /*supported_types=*/0b11u,
+                  /*device_local=*/0b11u,
+                  /*host_visible=*/0b11u,
+                  /*host_coherent=*/0b01u,
+                  /*host_cached=*/0b10u) == UINT32_MAX);
+
+  // 3. Separate system cached-coherent (type 0: DL, type 1: HV|HCoh,
+  //    type 2: HV|HCoh|HCached) -> selects type 2.
+  W7_3A_CHECK(vkq::SelectHostCachedCoherentUploadType(
+                  /*supported_types=*/0b111u,
+                  /*device_local=*/0b001u,
+                  /*host_visible=*/0b110u,
+                  /*host_coherent=*/0b110u,
+                  /*host_cached=*/0b100u) == 2u);
+
+  // 4. Prefers DEVICE_LOCAL subset over system-only cached-coherent.
+  //    type 0: HV|HCoh|HCached (system), type 1: DL|HV|HCoh|HCached (UMA).
+  W7_3A_CHECK(vkq::SelectHostCachedCoherentUploadType(
+                  /*supported_types=*/0b11u,
+                  /*device_local=*/0b10u,
+                  /*host_visible=*/0b11u,
+                  /*host_coherent=*/0b11u,
+                  /*host_cached=*/0b11u) == 1u);
+
+  // 5. Respects buffer's supported_types mask (type 1 unsupported -> falls
+  //    back to type 0 system cached-coherent, or UINT32_MAX if none).
+  W7_3A_CHECK(vkq::SelectHostCachedCoherentUploadType(
+                  /*supported_types=*/0b01u,
+                  /*device_local=*/0b10u,
+                  /*host_visible=*/0b11u,
+                  /*host_coherent=*/0b11u,
+                  /*host_cached=*/0b11u) == 0u);
+  W7_3A_CHECK(vkq::SelectHostCachedCoherentUploadType(
+                  /*supported_types=*/0b01u,
+                  /*device_local=*/0b10u,
+                  /*host_visible=*/0b10u,
+                  /*host_coherent=*/0b10u,
+                  /*host_cached=*/0b10u) == UINT32_MAX);
+
+  // 6. Mali proprietary masked non-coherent (host_cached masked with
+  //    host_coherent -> coherent cached selected or UINT32_MAX safely).
+  W7_3A_CHECK(vkq::SelectHostCachedCoherentUploadType(
+                  /*supported_types=*/0b111u,
+                  /*device_local=*/0b111u,
+                  /*host_visible=*/0b011u,
+                  /*host_coherent=*/0b011u,
+                  /*host_cached=*/0b000u) == UINT32_MAX);
+  W7_3A_CHECK(vkq::SelectHostCachedCoherentUploadType(
+                  /*supported_types=*/0b111u,
+                  /*device_local=*/0b111u,
+                  /*host_visible=*/0b101u,
+                  /*host_coherent=*/0b101u,
+                  /*host_cached=*/0b100u) == 2u);
+
+  // Static source checks for Task 3A.2 wiring & defaults.
+  const std::string vk_device_cc =
+      ReadSourceText(xenia_src / "ui" / "vulkan" / "vulkan_device.cc");
+  const std::string vk_util_h =
+      ReadSourceText(xenia_src / "ui" / "vulkan" / "vulkan_util.h");
+  const std::string vk_pool_h = ReadSourceText(
+      xenia_src / "ui" / "vulkan" / "vulkan_upload_buffer_pool.h");
+  const std::string vk_pool_cc = ReadSourceText(
+      xenia_src / "ui" / "vulkan" / "vulkan_upload_buffer_pool.cc");
+
+  W7_3A_CHECK(vk_device_cc.find("vulkan_upload_rings_host_cached, false") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_device_cc.find("debug.xendroid.upload_rings_host_cached") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_util_h.find("SelectHostCachedCoherentUploadType(") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_util_h.find("cvars::vulkan_upload_rings_host_cached") !=
+              std::string::npos);
+  // Expanded upload buffer retry MUST use memory_requirements_expanded.
+  W7_3A_CHECK(
+      vk_pool_cc.find("memory_requirements_expanded.memoryTypeBits") !=
+      std::string::npos);
+  // BDA support for descriptor-buffer uniform pools.
+  W7_3A_CHECK(vk_pool_cc.find("VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_pool_cc.find("VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_pool_h.find("device_address_out") != std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -180,6 +284,7 @@ int main(int argc, char** argv) {
 
   TestReplayWaitMsDedupFix(xenia_src);
   TestTurnipPushDescriptorBlacklistAndSmallReadbackRetirement(xenia_src);
+  TestHostCachedCoherentUploadRingPolicy(xenia_src);
 
   std::printf("wave7_onda3a_vk_desc_rings_test: PASS\n");
   return 0;

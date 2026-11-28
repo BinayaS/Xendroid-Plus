@@ -72,11 +72,40 @@ DEFINE_bool(
     "to VK_GOOGLE_display_timing and untimed presentation.",
     "Vulkan");
 
+DEFINE_bool(
+    vulkan_upload_rings_host_cached, false,
+    "Opt-in: prefer HOST_VISIBLE | HOST_COHERENT | HOST_CACHED memory "
+    "(preferring DEVICE_LOCAL on UMA/KGSL) for Vulkan upload/UBO rings. "
+    "Strictly rejects non-coherent HOST_CACHED memory and falls back to the "
+    "standard upload memory type when unavailable. Overridable at boot via "
+    "debug.xendroid.upload_rings_host_cached.",
+    "Vulkan");
+
 namespace xe {
 namespace ui {
 namespace vulkan {
 
 namespace {
+
+void ApplyUploadRingsHostCachedBootPropertyOnce() {
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  static std::once_flag prop_once;
+  std::call_once(prop_once, []() {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.upload_rings_host_cached",
+                              prop) > 0) {
+      bool parsed = false;
+      if (xe::gpu::vulkan::ParseStrictBinaryBoolProp(prop, parsed)) {
+        cvars::vulkan_upload_rings_host_cached = parsed;
+        XELOGI(
+            "debug.xendroid.upload_rings_host_cached: "
+            "vulkan_upload_rings_host_cached = {}",
+            parsed);
+      }
+    }
+  });
+#endif
+}
 
 bool IsPresentTimingExtRequested() {
 #if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
@@ -247,6 +276,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     const ZeroFGBackendFeatureRequests backend_requests) {
   assert_not_null(vulkan_instance);
   assert_not_null(physical_device);
+  ApplyUploadRingsHostCachedBootPropertyOnce();
   // Device B: ZeroFG's own device and the main Surface's WSI producer.
   const bool presenter_device =
       profile == CreationProfile::kZeroFGMainSurfacePresenter;

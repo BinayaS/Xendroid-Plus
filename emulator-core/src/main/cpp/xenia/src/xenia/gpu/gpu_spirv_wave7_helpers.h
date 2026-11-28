@@ -11,13 +11,11 @@
 #define XENIA_GPU_GPU_SPIRV_WAVE7_HELPERS_H_
 
 #include <algorithm>
-#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -177,92 +175,6 @@ inline uint32_t Compute7e3ClampFlagMask(bool edram_fsi, bool clamp_7e3_enabled,
   }
   return mask;
 }
-
-// -----------------------------------------------------------------------------
-// 4. Constant descriptor set cache keyed by (VkBuffer, range)[5] (Kiwi360 BSD).
-// -----------------------------------------------------------------------------
-
-constexpr uint32_t kConstantBufferBindingCount = 5;
-constexpr size_t kConstantDescriptorSetCacheMaxEntries = 8192;
-
-using ConstantDescriptorSetKey =
-    std::array<uint64_t, 2 * kConstantBufferBindingCount>;
-
-struct ConstantDescriptorSetKeyHasher {
-  size_t operator()(const ConstantDescriptorSetKey& key) const noexcept {
-    // 64-bit FNV-1a + SplitMix64 finalizer over the 10 packed u64 words.
-    uint64_t h = UINT64_C(0xCBF29CE484222325);
-    for (uint64_t word : key) {
-      h ^= word;
-      h *= UINT64_C(0x100000001B3);
-    }
-    h ^= h >> 30;
-    h *= UINT64_C(0xBF58476D1CE4E5B9);
-    h ^= h >> 27;
-    h *= UINT64_C(0x94D049BB133111EB);
-    h ^= h >> 31;
-    return size_t(h);
-  }
-};
-
-template <typename HandleT,
-          size_t kMaxEntries = kConstantDescriptorSetCacheMaxEntries>
-class ConstantDescriptorSetCache {
- public:
-  static_assert(kMaxEntries > 0, "Cache capacity must be positive");
-
-  bool Find(const ConstantDescriptorSetKey& key, HandleT& handle_out) {
-    auto it = entries_.find(key);
-    if (it == entries_.end()) {
-      return false;
-    }
-    handle_out = it->second;
-    ++hits_;
-    return true;
-  }
-
-  // If the cache has reached kMaxEntries, drains all currently cached handles
-  // into `retire_fn(handle)` and clears the map BEFORE inserting a new entry,
-  // so draws already recorded in the current frame keep referencing retired
-  // sets until frame completion reclaims them.
-  template <typename RetireFn>
-  bool RetireIfFull(RetireFn&& retire_fn) {
-    if (entries_.size() < kMaxEntries) {
-      return false;
-    }
-    RetireAll(std::forward<RetireFn>(retire_fn));
-    return true;
-  }
-
-  template <typename RetireFn>
-  void RetireAll(RetireFn&& retire_fn) {
-    for (const auto& entry : entries_) {
-      retire_fn(entry.second);
-    }
-    entries_.clear();
-  }
-
-  void Insert(const ConstantDescriptorSetKey& key, HandleT handle) {
-    entries_[key] = handle;
-    ++inserts_;
-  }
-
-  // Called on ClearTransientDescriptorPools / ShutdownContext when the backing
-  // descriptor pools themselves are reset/destroyed.
-  void ClearOnPoolReset() { entries_.clear(); }
-
-  size_t size() const { return entries_.size(); }
-  bool empty() const { return entries_.empty(); }
-  uint64_t hits() const { return hits_; }
-  uint64_t inserts() const { return inserts_; }
-
- private:
-  std::unordered_map<ConstantDescriptorSetKey, HandleT,
-                     ConstantDescriptorSetKeyHasher>
-      entries_;
-  uint64_t hits_ = 0;
-  uint64_t inserts_ = 0;
-};
 
 // -----------------------------------------------------------------------------
 // 5a. PS-only memexport await policy (has207/xenia-edge @ a7c39fa7d9).

@@ -354,72 +354,6 @@ void Test7e3ClampFlagMask() {
 }
 
 // -----------------------------------------------------------------------------
-// 4. Constant descriptor set cache keyed by (VkBuffer, range)[5]
-// -----------------------------------------------------------------------------
-void TestConstantDescriptorSetCache() {
-  static_assert(kConstantBufferBindingCount == 5);
-  static_assert(kConstantDescriptorSetCacheMaxEntries == 8192);
-
-  ConstantDescriptorSetCache<uint64_t, 4> cache;
-  EXPECT_TRUE(cache.empty());
-
-  auto make_key = [](uint64_t buf_base, uint64_t range_base) {
-    ConstantDescriptorSetKey k{};
-    for (uint32_t i = 0; i < kConstantBufferBindingCount; ++i) {
-      k[2 * i] = buf_base + i;
-      k[2 * i + 1] = range_base + i * 16;
-    }
-    return k;
-  };
-
-  const auto k0 = make_key(0x1000, 64);
-  uint64_t handle = 0;
-  EXPECT_FALSE(cache.Find(k0, handle));
-  cache.Insert(k0, 101);
-  EXPECT_TRUE(cache.Find(k0, handle));
-  EXPECT_EQ(handle, 101u);
-  EXPECT_EQ(cache.hits(), 1u);
-  EXPECT_EQ(cache.inserts(), 1u);
-
-  // Changing any single buffer word or range word must miss.
-  for (size_t idx = 0; idx < k0.size(); ++idx) {
-    auto k_diff = k0;
-    k_diff[idx] ^= 1u;
-    EXPECT_FALSE(cache.Find(k_diff, handle));
-  }
-
-  // Fill up to capacity 4; RetireIfFull must NOT trigger before full.
-  std::vector<uint64_t> retired;
-  auto retire_fn = [&](uint64_t h) { retired.push_back(h); };
-  EXPECT_FALSE(cache.RetireIfFull(retire_fn));
-  cache.Insert(make_key(0x2000, 64), 102);
-  cache.Insert(make_key(0x3000, 64), 103);
-  EXPECT_FALSE(cache.RetireIfFull(retire_fn));
-  cache.Insert(make_key(0x4000, 64), 104);
-  EXPECT_EQ(cache.size(), 4u);
-
-  // Now at capacity 4: RetireIfFull must drain all 4 handles once and clear.
-  EXPECT_TRUE(cache.RetireIfFull(retire_fn));
-  EXPECT_EQ(retired.size(), 4u);
-  EXPECT_TRUE(cache.empty());
-
-  // Re-insert and test RetireAll (runtime cvar disable) with no double-retire.
-  cache.Insert(make_key(0x5000, 128), 201);
-  cache.Insert(make_key(0x6000, 128), 202);
-  retired.clear();
-  cache.RetireAll(retire_fn);
-  EXPECT_EQ(retired.size(), 2u);
-  EXPECT_TRUE(cache.empty());
-  cache.RetireAll(retire_fn);
-  EXPECT_EQ(retired.size(), 2u);
-
-  // ClearOnPoolReset drops entries without calling retire callback.
-  cache.Insert(make_key(0x7000, 256), 301);
-  cache.ClearOnPoolReset();
-  EXPECT_TRUE(cache.empty());
-}
-
-// -----------------------------------------------------------------------------
 // 5a. PS-only memexport await policy (has207/xenia-edge @ a7c39fa7d9)
 // -----------------------------------------------------------------------------
 void TestMemexportStageAwaited() {
@@ -610,9 +544,9 @@ void TestSourceContracts(const std::filesystem::path& repo_root) {
               std::string::npos);
   EXPECT_TRUE(gpu_flags_cc.find("vulkan_clamp_7e3_render_targets, false,") !=
               std::string::npos);
-  EXPECT_TRUE(
-      gpu_flags_cc.find("vulkan_cache_constant_descriptor_sets, false,") !=
-      std::string::npos);
+  // Refuted in Wave 7 Onda 2 ABBA (#246): removed cleanly.
+  EXPECT_TRUE(gpu_flags_cc.find("vulkan_cache_constant_descriptor_sets") ==
+              std::string::npos);
   EXPECT_TRUE(
       gpu_flags_cc.find("vulkan_rasterizer_discard_minimal_pass, false,") !=
       std::string::npos);
@@ -738,9 +672,10 @@ void TestSourceContracts(const std::filesystem::path& repo_root) {
 
   const std::string vk_cp_cc =
       ReadWholeFile(gpu / "vulkan/vulkan_command_processor.cc");
-  EXPECT_TRUE(
-      vk_cp_cc.find("constants_descriptor_set_cache_.ClearOnPoolReset();") !=
-      std::string::npos);
+  EXPECT_TRUE(vk_cp_cc.find("constants_descriptor_set_cache_") ==
+              std::string::npos);
+  EXPECT_TRUE(vk_cp_cc.find("vulkan_cache_constant_descriptor_sets") ==
+              std::string::npos);
   EXPECT_TRUE(
       vk_cp_cc.find(
           "transient_descriptor_allocator_uniform_buffer_dynamic_.Reset();") !=
@@ -785,7 +720,6 @@ int main(int argc, char** argv) {
   TestRtzGatingAndCheaperAluAdd();
   TestStructuredForwardControlFlowDetector();
   Test7e3ClampFlagMask();
-  TestConstantDescriptorSetCache();
   TestMemexportStageAwaited();
   TestRasterizerDiscardMinimalPass();
   TestSkipSamplerAnisotropy();

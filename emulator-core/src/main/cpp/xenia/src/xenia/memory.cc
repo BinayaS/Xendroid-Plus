@@ -656,6 +656,7 @@ void Memory::Reset() {
   heaps_.v80000000.Reset();
   heaps_.v90000000.Reset();
   heaps_.physical.Reset();
+  physical_read_watch_armed_.ClearAll();
 }
 // clang does not like non-standard layout offsetof
 #if XE_COMPILER_MSVC == 1 && XE_COMPILER_CLANG_CL == 0
@@ -1051,6 +1052,12 @@ void Memory::UnregisterPhysicalMemoryReadCallback(void* callback_handle) {
 void Memory::EnablePhysicalMemoryAccessCallbacks(
     uint32_t physical_address, uint32_t length,
     bool enable_invalidation_notifications, bool enable_data_providers) {
+  if (enable_data_providers) {
+    // Publish armed bits BEFORE enabling OS read-watch protection so any
+    // concurrent write fault that later clears notify_on_read is strictly
+    // ordered after MarkArmed (zero TOCTOU window).
+    physical_read_watch_armed_.MarkArmed(physical_address, length);
+  }
   heaps_.vA0000000.EnableAccessCallbacks(physical_address, length,
                                          enable_invalidation_notifications,
                                          enable_data_providers);
@@ -3622,6 +3629,8 @@ bool PhysicalHeap::TriggerCallbacks(
       }
       system_page_flags_[i].notify_on_read &= mask;
     }
+    memory_->ClearPhysicalReadWatchArmed(physical_address_start,
+                                         physical_length);
     return true;
   }
 
@@ -3689,6 +3698,8 @@ bool PhysicalHeap::TriggerCallbacks(
     }
   }
   if (!unwatch_exact_range) {
+    const uint32_t orig_system_page_first = system_page_first;
+    const uint32_t orig_system_page_last = system_page_last;
     // Always unwatch at least the requested pages.
     unwatch_first = std::min(unwatch_first, physical_address_start);
     unwatch_last =
@@ -3713,6 +3724,12 @@ bool PhysicalHeap::TriggerCallbacks(
     assert_true(unwatch_first <= unwatch_last);
     system_page_first = unwatch_first >> system_page_shift_;
     system_page_last = unwatch_last >> system_page_shift_;
+    // Do not let coalesced write-unwatch expansion spill across read-watched
+    // sibling pages outside the actual faulting range (#163).
+    ClampSystemPageRangeAvoidingReadWatch(
+        orig_system_page_first, orig_system_page_last, system_page_first,
+        system_page_last,
+        [this](uint32_t block) { return system_page_flags_[block].notify_on_read; });
     block_index_first = system_page_first >> 6;
     block_index_last = system_page_last >> 6;
   }
@@ -3794,7 +3811,11 @@ bool PhysicalHeap::TriggerCallbacks(
   }
 
   // Mark pages as not write-watched. Unprotected pages are readable and
-  // writable now, so clear the read watch too.
+  // writable now, so clear the read watch too and invalidate Memory's armed
+  // read-watch bitmap whenever any notify_on_read bit was cleared so resolve
+  // read-watch tracking re-arms on the next resolve instead of staying blind
+  // (#163).
+  bool any_read_watch_cleared = false;
   for (uint32_t i = block_index_first; i <= block_index_last; ++i) {
     uint64_t mask = 0;
     if (i == block_index_first) {
@@ -3804,7 +3825,23 @@ bool PhysicalHeap::TriggerCallbacks(
       mask |= ~((uint64_t(1) << ((system_page_last & 63) + 1)) - 1);
     }
     system_page_flags_[i].notify_on_invalidation &= mask;
-    system_page_flags_[i].notify_on_read &= mask;
+    if (system_page_flags_[i].notify_on_read & ~mask) {
+      any_read_watch_cleared = true;
+      system_page_flags_[i].notify_on_read &= mask;
+    }
+  }
+  if (any_read_watch_cleared) {
+    const uint32_t cleared_phys_start =
+        xe::sat_sub(system_page_first << system_page_shift_,
+                    host_address_offset()) +
+        physical_address_offset;
+    const uint32_t cleared_phys_length = std::min(
+        xe::sat_sub((system_page_last << system_page_shift_) + system_page_size_,
+                    host_address_offset()) +
+            physical_address_offset - cleared_phys_start,
+        heap_size_ - (cleared_phys_start - physical_address_offset));
+    memory_->ClearPhysicalReadWatchArmed(cleared_phys_start,
+                                         cleared_phys_length);
   }
 
   return true;

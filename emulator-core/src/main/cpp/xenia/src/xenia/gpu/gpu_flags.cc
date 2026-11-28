@@ -342,13 +342,6 @@ DEFINE_bool(
     "Vulkan");
 
 DEFINE_bool(
-    vulkan_cache_constant_descriptor_sets, false,
-    "Opt-in: cache dynamic constant-buffer descriptor sets keyed by the 5 "
-    "(VkBuffer, range) pairs across draws until pool reset or capacity "
-    "retirement, avoiding redundant vkUpdateDescriptorSets calls.",
-    "Vulkan");
-
-DEFINE_bool(
     vulkan_rasterizer_discard_minimal_pass, false,
     "Opt-in: for non-rasterizing graphics draws (e.g. vertex memexport with "
     "rasterizer discard), avoid binding unnecessary render targets and use a "

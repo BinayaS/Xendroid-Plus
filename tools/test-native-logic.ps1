@@ -115,7 +115,8 @@ foreach ($Pair in @(
   @("wave7_onda3b_mem_watch_tex_test", $Cpp),
   @("wave7_onda3c_ram_d24_arch_test", $Root),
   @("wave7_onda3d_content_disc_test", $Root),
-  @("wave7_onda3e_pause_guard_test", $Root)
+  @("wave7_onda3e_pause_guard_test", $Root),
+  @("wave7_onda3f_readback_fix_test", $Root)
 )) {
   $TName = $Pair[0]
   $TArg = $Pair[1]

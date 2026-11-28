@@ -77,12 +77,27 @@ bool AnyResolvePageRead(uint32_t base, uint32_t length) const {
 }
 
 // Arms a resolve range for read watching if not already armed, evicting the
-// oldest key past the cap. Returns true if this is the first resolve of the
-// range.
+// oldest key past the cap. Also re-arms when a prior CPU write cleared
+// notify_on_read on any page of an unread range (#163). Returns true if this is
+// the first resolve of the range; sets *out_rearmed = true (if non-null) when a
+// previously tracked unread range had to be re-armed after a CPU write.
 bool TryArmResolveReadWatch(uint64_t resolve_key, uint32_t address,
-                            uint32_t length) {
+                            uint32_t length, bool* out_rearmed = nullptr) {
+  if (out_rearmed) {
+    *out_rearmed = false;
+  }
   if (!resolve_armed_keys_.insert(resolve_key).second) {
-    // Already armed by an earlier resolve of this range.
+    // Already tracked by an earlier resolve of this range. If the CPU has not
+    // been observed reading any page yet, check whether a CPU write cleared
+    // notify_on_read on this range and re-arm so fast/uma do not stay blind.
+    if (!AnyResolvePageRead(address, length) &&
+        !memory_->ArePhysicalPagesReadWatched(address, length)) {
+      memory_->EnablePhysicalMemoryAccessCallbacks(address, length, false,
+                                                   true);
+      if (out_rearmed) {
+        *out_rearmed = true;
+      }
+    }
     return false;
   }
   resolve_armed_key_order_.push_back(resolve_key);
@@ -108,8 +123,10 @@ bool DecideResolveHostCopy(ReadbackResolveMode mode, uint32_t address,
   stall_after_copy = sync;
   if (mode == ReadbackResolveMode::kFast) {
     uint64_t resolve_key = MakeReadbackResolveKey(address, length);
-    bool first_resolve = TryArmResolveReadWatch(resolve_key, address, length);
-    if (!first_resolve && !AnyResolvePageRead(address, length)) {
+    bool rearmed = false;
+    bool first_resolve =
+        TryArmResolveReadWatch(resolve_key, address, length, &rearmed);
+    if (!first_resolve && !rearmed && !AnyResolvePageRead(address, length)) {
       return false;
     }
     stall_after_copy = sync || first_resolve;

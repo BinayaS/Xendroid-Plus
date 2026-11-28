@@ -125,6 +125,8 @@ done
 "$build/wave7_onda3d_content_disc_test" "$root"
 "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda3e_pause_guard_test.cc" -o "$build/wave7_onda3e_pause_guard_test"
 "$build/wave7_onda3e_pause_guard_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda3f_readback_fix_test.cc" -o "$build/wave7_onda3f_readback_fix_test"
+"$build/wave7_onda3f_readback_fix_test" "$root"
 # Host threads and APC delivery (Thread::QueueUserCallback) on the fork's Android
 # path (XE_PLATFORM_xendroid), so only with the NDK; Xenia's headers need clang.
 if [[ -n "${XENDROID_NDK:-}" ]]; then

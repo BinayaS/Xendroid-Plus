@@ -10,8 +10,10 @@
 #ifndef XENIA_MEMORY_H_
 #define XENIA_MEMORY_H_
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -20,6 +22,166 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace xe {
+
+// Lock-free 16 KiB atomic bitmap tracking which 4 KiB guest physical pages
+// currently have an active read-watch (notify_on_read) across the physical
+// heaps. Set by Memory::EnablePhysicalMemoryAccessCallbacks(..., true) and
+// cleared by PhysicalHeap::TriggerCallbacks whenever a CPU write (or read
+// fault) clears notify_on_read, so resolve read-watch tracking can re-arm
+// instead of staying permanently blind after a CPU write (#163).
+class PhysicalReadWatchBitmap {
+ public:
+  static constexpr uint32_t kPhysicalMemoryMask = 0x1FFFFFFFu;
+  static constexpr uint32_t kPhysicalMemorySize = 0x20000000u;
+  static constexpr uint32_t kPageShift = 12u;
+  static constexpr uint32_t kPageCount = kPhysicalMemorySize >> kPageShift;
+  static constexpr uint32_t kWordCount = kPageCount / 64u;
+
+  PhysicalReadWatchBitmap() { ClearAll(); }
+
+  void ClearAll() {
+    for (uint32_t i = 0; i < kWordCount; ++i) {
+      armed_[i].store(0u, std::memory_order_release);
+    }
+  }
+
+  void MarkArmed(uint32_t physical_address, uint32_t length) {
+    uint32_t first_page = 0;
+    uint32_t last_page = 0;
+    if (!ComputePageRange(physical_address, length, first_page, last_page)) {
+      return;
+    }
+    const uint32_t first_word = first_page >> 6;
+    const uint32_t last_word = last_page >> 6;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_page, last_page);
+      armed_[w].fetch_or(mask, std::memory_order_seq_cst);
+    }
+  }
+
+  void ClearArmed(uint32_t physical_address, uint32_t length) {
+    uint32_t first_page = 0;
+    uint32_t last_page = 0;
+    if (!ComputePageRange(physical_address, length, first_page, last_page)) {
+      return;
+    }
+    const uint32_t first_word = first_page >> 6;
+    const uint32_t last_word = last_page >> 6;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_page, last_page);
+      armed_[w].fetch_and(~mask, std::memory_order_seq_cst);
+    }
+  }
+
+  bool AreAllPagesArmed(uint32_t physical_address, uint32_t length) const {
+    uint32_t first_page = 0;
+    uint32_t last_page = 0;
+    if (!ComputePageRange(physical_address, length, first_page, last_page)) {
+      return true;
+    }
+    const uint32_t first_word = first_page >> 6;
+    const uint32_t last_word = last_page >> 6;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_page, last_page);
+      if ((armed_[w].load(std::memory_order_acquire) & mask) != mask) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+ private:
+  static bool ComputePageRange(uint32_t physical_address, uint32_t length,
+                               uint32_t& first_page, uint32_t& last_page) {
+    if (!length) {
+      return false;
+    }
+    const uint32_t phys = physical_address & kPhysicalMemoryMask;
+    first_page = phys >> kPageShift;
+    if (first_page >= kPageCount) {
+      return false;
+    }
+    const uint64_t end_excl = std::min<uint64_t>(
+        uint64_t(phys) + uint64_t(length), kPhysicalMemorySize);
+    if (end_excl <= phys) {
+      return false;
+    }
+    last_page = static_cast<uint32_t>((end_excl - 1u) >> kPageShift);
+    return true;
+  }
+
+  static uint64_t WordMask(uint32_t word_index, uint32_t first_page,
+                           uint32_t last_page) {
+    const uint32_t word_base = word_index << 6;
+    const uint32_t lo = first_page > word_base ? first_page - word_base : 0u;
+    const uint32_t hi =
+        last_page < word_base + 63u ? last_page - word_base : 63u;
+    const uint32_t span = hi - lo + 1u;
+    return span >= 64u ? ~UINT64_C(0) : (((UINT64_C(1) << span) - 1u) << lo);
+  }
+
+  std::array<std::atomic<uint64_t>, kWordCount> armed_;
+};
+
+// Shrinks an expanded write-unwatch system-page range [first, last] so it never
+// crosses read-watched pages (notify_on_read != 0) outside the actual faulting
+// range [orig_first, orig_last]. Prevents coalesced writes to adjacent pages
+// from silently disarming read-watched resolve targets (#163).
+template <typename ReadWatchWordFn>
+inline void ClampSystemPageRangeAvoidingReadWatch(
+    uint32_t orig_first, uint32_t orig_last, uint32_t& first, uint32_t& last,
+    ReadWatchWordFn&& get_notify_on_read_word) {
+  if (first < orig_first) {
+    uint32_t p = orig_first - 1u;
+    for (;;) {
+      const uint32_t block = p >> 6;
+      const uint32_t block_base = block << 6;
+      const uint32_t lo = first > block_base ? first - block_base : 0u;
+      const uint32_t hi = p - block_base;
+      const uint32_t span = hi - lo + 1u;
+      const uint64_t mask =
+          span >= 64u ? ~UINT64_C(0) : (((UINT64_C(1) << span) - 1u) << lo);
+      const uint64_t rw = get_notify_on_read_word(block) & mask;
+      if (rw != 0u) {
+        const uint32_t highest_bit = 63u - uint32_t(std::countl_zero(rw));
+        first = block_base + highest_bit + 1u;
+        break;
+      }
+      if (block_base <= first) {
+        break;
+      }
+      p = block_base - 1u;
+    }
+  }
+  if (last > orig_last) {
+    uint32_t p = orig_last + 1u;
+    while (p <= last) {
+      const uint32_t block = p >> 6;
+      const uint32_t block_base = block << 6;
+      const uint32_t lo = p - block_base;
+      const uint32_t hi = last < block_base + 63u ? last - block_base : 63u;
+      const uint32_t span = hi - lo + 1u;
+      const uint64_t mask =
+          span >= 64u ? ~UINT64_C(0) : (((UINT64_C(1) << span) - 1u) << lo);
+      const uint64_t rw = get_notify_on_read_word(block) & mask;
+      if (rw != 0u) {
+        const uint32_t lowest_bit = uint32_t(std::countr_zero(rw));
+        last = block_base + lowest_bit - 1u;
+        break;
+      }
+      if (block_base + 63u >= last) {
+        break;
+      }
+      p = block_base + 64u;
+    }
+  }
+}
+
+}  // namespace xe
+
+#if !defined(XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY)
 
 #include "xenia/base/memory.h"
 #include "xenia/base/mutex.h"
@@ -665,6 +827,15 @@ class Memory {
       uint32_t physical_address, uint32_t length,
       bool enable_invalidation_notifications, bool enable_data_providers);
 
+  // Lock-free query: returns true iff every 4 KiB physical page in
+  // [physical_address, physical_address + length) still has its read-watch
+  // armed (not cleared by a CPU write or read fault since last enabled).
+  bool ArePhysicalPagesReadWatched(uint32_t physical_address,
+                                   uint32_t length) const {
+    return physical_read_watch_armed_.AreAllPagesArmed(physical_address,
+                                                       length);
+  }
+
   // Keeps physical_membase_ writable while a GPU import pins it - any mprotect
   // there fails the next submit. Guest protection still applies to the physical
   // windows, and the alias never triggers access callbacks.
@@ -1017,14 +1188,21 @@ class Memory {
 
   friend class BaseHeap;
 
+  void ClearPhysicalReadWatchArmed(uint32_t physical_address, uint32_t length) {
+    physical_read_watch_armed_.ClearArmed(physical_address, length);
+  }
+
   friend class PhysicalHeap;
   xe::global_critical_region global_critical_region_;
   std::vector<std::pair<PhysicalMemoryInvalidationCallback, void*>*>
       physical_memory_invalidation_callbacks_;
   std::vector<std::pair<PhysicalMemoryReadCallback, void*>*>
       physical_memory_read_callbacks_;
+  PhysicalReadWatchBitmap physical_read_watch_armed_;
 };
 
 }  // namespace xe
+
+#endif  // !defined(XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY)
 
 #endif  // XENIA_MEMORY_H_

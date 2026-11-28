@@ -2950,6 +2950,11 @@ void VulkanCommandProcessor::ShutdownContext() {
   StopSubmitWorker();
 
   ResetResolveReadWatch();
+  pending_uma_readbacks_.Clear();
+  uma_readback_last_write_.clear();
+  uma_readback_last_copied_.clear();
+  uma_readback_last_read_frame_.clear();
+  uma_readbacks_in_submission_ = false;
 
   ShutdownZPDQueryResources();
   zpd_host_query_pool_.reset();
@@ -10049,6 +10054,79 @@ void VulkanCommandProcessor::ResolveReadCallbackThunk(void* context,
       physical_address, length);
 }
 
+void VulkanCommandProcessor::CopyUmaResolveToGuestRam(uint32_t address,
+                                                      uint32_t length) {
+  if (cvars::readback_resolve_uma_skip_cpu_written) {
+    // Copy only 4 KB subranges still owned by GPU writes so CPU writes to pages
+    // sharing the resolve region are never overwritten by stale GPU buffer
+    // bytes.
+    constexpr uint32_t kPageBytes = 4096;
+    uint32_t pos = address;
+    const uint32_t end = address + length;
+    uint32_t run_start = 0;
+    uint32_t run_length = 0;
+    while (pos < end) {
+      const uint32_t page_end =
+          std::min(end, (pos + kPageBytes) & ~(kPageBytes - 1));
+      const uint32_t chunk_len = page_end - pos;
+      if (shared_memory_->IsRangeGpuWritten(pos, chunk_len)) {
+        if (!run_length) {
+          run_start = pos;
+        }
+        run_length += chunk_len;
+      } else if (run_length) {
+        vk_frame_sync_stats_.rb_uma_bytes += run_length;
+        shared_memory_->ReadHostMapped(
+            run_start, run_length, memory_->TranslatePhysical(run_start));
+        shared_memory_->NoteGuestCopy(
+            run_start, run_length,
+            SharedMemory::GuestCopySource::kResolveReadback);
+        run_length = 0;
+      }
+      pos = page_end;
+    }
+    if (run_length) {
+      vk_frame_sync_stats_.rb_uma_bytes += run_length;
+      shared_memory_->ReadHostMapped(
+          run_start, run_length, memory_->TranslatePhysical(run_start));
+      shared_memory_->NoteGuestCopy(
+          run_start, run_length,
+          SharedMemory::GuestCopySource::kResolveReadback);
+    }
+  } else {
+    vk_frame_sync_stats_.rb_uma_bytes += length;
+    shared_memory_->ReadHostMapped(address, length,
+                                   memory_->TranslatePhysical(address));
+    shared_memory_->NoteGuestCopy(
+        address, length, SharedMemory::GuestCopySource::kResolveReadback);
+  }
+}
+
+void VulkanCommandProcessor::DrainCompletedUmaReadbacks(
+    uint64_t completed_submission) {
+  if (pending_uma_readbacks_.empty()) {
+    return;
+  }
+  if (device_lost_ || !shared_memory_ || !shared_memory_->IsHostMapped() ||
+      !texture_cache_ || texture_cache_->IsDrawResolutionScaled()) {
+    pending_uma_readbacks_.Clear();
+    return;
+  }
+  pending_uma_readbacks_.DrainCompleted(
+      completed_submission,
+      [this](const draw_cuts::PendingUmaReadbackQueue::Entry& entry) {
+        if (!IsResolveDestinationResident(entry.address, entry.length)) {
+          return;
+        }
+        CopyUmaResolveToGuestRam(entry.address, entry.length);
+        uint64_t& last_copied = uma_readback_last_copied_[entry.key];
+        if (entry.submission > last_copied) {
+          last_copied = entry.submission;
+        }
+        uma_readback_last_read_frame_[entry.key] = frame_current_;
+      });
+}
+
 uint32_t VulkanCommandProcessor::GetMsaa4xDepthSurface() const {
   const RegisterFile& regs = *register_file_;
   return regs.Get<reg::RB_DEPTH_INFO>().depth_base |
@@ -10349,18 +10427,23 @@ bool VulkanCommandProcessor::IssueCopy() {
       const uint64_t resolve_submission = GetCurrentSubmission();
       const uint64_t resolve_key =
           MakeReadbackResolveKey(written_address, written_length);
-      auto& last_write = uma_readback_last_write_[resolve_key];
+      const auto lw_it = uma_readback_last_write_.find(resolve_key);
+      const uint64_t prev_write =
+          lw_it != uma_readback_last_write_.end() ? lw_it->second : 0;
       // readback_resolve_uma_read_watch: a range seeded before is copied
-      // again only once the CPU has read it (UMA mode only; DecideResolveHostCopy
-      // already handled kFast/kAll).
+      // again only once the CPU has read it (UMA mode only;
+      // DecideResolveHostCopy already handled kFast/kAll). If a prior CPU write
+      // cleared notify_on_read, TryArmResolveReadWatch re-arms and returns
+      // rearmed=true so this resolve still seeds guest RAM asynchronously.
       if (!mapped_sync_readback && cvars::readback_resolve_uma_read_watch &&
           written_length >=
               uint32_t(std::max(
                   cvars::readback_resolve_uma_read_watch_min_kb, 0)) *
                   1024) {
+        bool rearmed = false;
         const bool first_watched = TryArmResolveReadWatch(
-            resolve_key, written_address, written_length);
-        if (!first_watched && last_write &&
+            resolve_key, written_address, written_length, &rearmed);
+        if (!first_watched && !rearmed && prev_write &&
             !AnyResolvePageRead(written_address, written_length)) {
           ++vk_frame_sync_stats_.rb_uma_unread;
           if (cvars::readback_resolve_uma_unread_traffic) {
@@ -10368,13 +10451,13 @@ bool VulkanCommandProcessor::IssueCopy() {
             shared_memory_->ReadHostMapped(written_address, written_length,
                                            uma_unread_traffic_buffer_.data());
           }
-          last_write = resolve_submission;
+          pending_uma_readbacks_.Cancel(resolve_key);
+          uma_readback_last_write_[resolve_key] = resolve_submission;
           PopDebugMarker();
           return true;
         }
       }
-      bool do_read;
-      if ((mapped_sync_readback && stall_after_copy) || !last_write) {
+      if ((mapped_sync_readback && stall_after_copy) || !prev_write) {
         if (!mapped_sync_readback) {
           ++vk_frame_sync_stats_.rb_uma_first_use;
         }
@@ -10398,82 +10481,55 @@ bool VulkanCommandProcessor::IssueCopy() {
           PopDebugMarker();
           return true;
         }
-        do_read = true;
-      } else {
-        // Read the previous resolve's bytes, but only once that submission has
-        // retired, so the CPU never races the GPU writing the same region.
-        // Cached completed-submission value - no blocking poll (vkGetFenceStatus
-        // stalls on Turnip). Staleness is bounded by frames-in-flight.
-        do_read = GetCompletedSubmission() >= last_write;
-        if (!do_read &&
-            ui::vulkan::VulkanGPUCompletionTimeline::bounded_collection() &&
-            last_write < GetCurrentSubmission() &&
-            frame_current_ - uma_readback_last_read_frame_[resolve_key] >=
-                kMaxFramesInFlight) {
-          // With bounded fence collection (debug.xendroid.fence_collect), the
-          // completed submission only reaches the frame throttle target, which
-          // a destination resolved every frame is always newer than - without
-          // this, guest RAM would keep its first readback for good. Wait for
-          // the newest write once it has gone that many frames unread.
-          CheckSubmissionCompletionAndDeviceLoss(last_write);
-          do_read = GetCompletedSubmission() >= last_write;
-        }
-      }
-      if (do_read) {
-        if (ui::vulkan::VulkanGPUCompletionTimeline::bounded_collection()) {
-          uma_readback_last_read_frame_[resolve_key] = frame_current_;
-        }
         InsertDebugMarker("Resolve Readback (uma): 0x%08X, %u bytes",
                           written_address, written_length);
-        if (cvars::readback_resolve_uma_skip_cpu_written) {
-          // Copy only 4 KB subranges still owned by GPU writes so CPU writes to
-          // pages sharing the resolve region are never overwritten by stale
-          // GPU buffer bytes.
-          constexpr uint32_t kPageBytes = 4096;
-          uint32_t pos = written_address;
-          const uint32_t end = written_address + written_length;
-          uint32_t run_start = 0;
-          uint32_t run_length = 0;
-          while (pos < end) {
-            const uint32_t page_end =
-                std::min(end, (pos + kPageBytes) & ~(kPageBytes - 1));
-            const uint32_t chunk_len = page_end - pos;
-            if (shared_memory_->IsRangeGpuWritten(pos, chunk_len)) {
-              if (!run_length) {
-                run_start = pos;
-              }
-              run_length += chunk_len;
-            } else if (run_length) {
-              vk_frame_sync_stats_.rb_uma_bytes += run_length;
-              shared_memory_->ReadHostMapped(
-                  run_start, run_length,
-                  memory_->TranslatePhysical(run_start));
-              shared_memory_->NoteGuestCopy(
-                  run_start, run_length,
-                  SharedMemory::GuestCopySource::kResolveReadback);
-              run_length = 0;
-            }
-            pos = page_end;
-          }
-          if (run_length) {
-            vk_frame_sync_stats_.rb_uma_bytes += run_length;
-            shared_memory_->ReadHostMapped(
-                run_start, run_length, memory_->TranslatePhysical(run_start));
-            shared_memory_->NoteGuestCopy(
-                run_start, run_length,
-                SharedMemory::GuestCopySource::kResolveReadback);
-          }
-        } else {
-          vk_frame_sync_stats_.rb_uma_bytes += written_length;
-          shared_memory_->ReadHostMapped(
-              written_address, written_length,
-              memory_->TranslatePhysical(written_address));
-          shared_memory_->NoteGuestCopy(
-              written_address, written_length,
-              SharedMemory::GuestCopySource::kResolveReadback);
-        }
+        CopyUmaResolveToGuestRam(written_address, written_length);
+        pending_uma_readbacks_.Cancel(resolve_key);
+        uma_readback_last_copied_[resolve_key] = resolve_submission;
+        uma_readback_last_read_frame_[resolve_key] = frame_current_;
+        uma_readback_last_write_[resolve_key] = resolve_submission;
+        PopDebugMarker();
+        return true;
       }
-      last_write = resolve_submission;
+      // Async UMA readback: copy any completed prior resolve that has not
+      // already been drained by DrainCompletedUmaReadbacks, then queue the
+      // current submission so one-shot / infrequent resolves (e.g. weather and
+      // shadow passes, #163) are copied as soon as the GPU finishes them.
+      const auto lc_it = uma_readback_last_copied_.find(resolve_key);
+      const uint64_t prev_copied =
+          lc_it != uma_readback_last_copied_.end() ? lc_it->second : 0;
+      bool do_read =
+          GetCompletedSubmission() >= prev_write && prev_copied < prev_write;
+      if (!do_read && prev_copied < prev_write &&
+          ui::vulkan::VulkanGPUCompletionTimeline::bounded_collection() &&
+          prev_write < GetCurrentSubmission() &&
+          frame_current_ - uma_readback_last_read_frame_[resolve_key] >=
+              kMaxFramesInFlight) {
+        // With bounded fence collection (debug.xendroid.fence_collect), the
+        // completed submission only reaches the frame throttle target, which a
+        // destination resolved every frame is always newer than - without this,
+        // guest RAM would keep its first readback for good. Wait for the newest
+        // write once it has gone that many frames unread.
+        CheckSubmissionCompletionAndDeviceLoss(prev_write);
+        const auto updated_lc_it = uma_readback_last_copied_.find(resolve_key);
+        const uint64_t updated_copied =
+            updated_lc_it != uma_readback_last_copied_.end()
+                ? updated_lc_it->second
+                : 0;
+        do_read = GetCompletedSubmission() >= prev_write &&
+                  updated_copied < prev_write;
+      }
+      if (do_read) {
+        InsertDebugMarker("Resolve Readback (uma): 0x%08X, %u bytes",
+                          written_address, written_length);
+        CopyUmaResolveToGuestRam(written_address, written_length);
+        uma_readback_last_copied_[resolve_key] = prev_write;
+        uma_readback_last_read_frame_[resolve_key] = frame_current_;
+      }
+      pending_uma_readbacks_.EnqueueOrUpdate(
+          resolve_key, written_address, written_length, resolve_submission);
+      uma_readbacks_in_submission_ = true;
+      uma_readback_last_write_[resolve_key] = resolve_submission;
       PopDebugMarker();
       return true;
     }
@@ -11749,6 +11805,8 @@ void VulkanCommandProcessor::CheckSubmissionCompletionAndDeviceLoss(
 
   ApplyCompletedMemexportReadbacks(completed_submission);
 
+  DrainCompletedUmaReadbacks(completed_submission);
+
   primitive_processor_->CompletedSubmissionUpdated();
 
   render_target_cache_->CompletedSubmissionUpdated();
@@ -12711,10 +12769,12 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
 
     EndRenderPass();
 
-    // memexport_readback_deferred: the host reads this submission's exports
-    // once it completes.
-    if (memexport_readbacks_in_submission_) {
+    // memexport_readback_deferred & UMA resolve completion drain (#163): make
+    // this submission's GPU writes to shared_memory_ host-visible once the
+    // submission completes.
+    if (memexport_readbacks_in_submission_ || uma_readbacks_in_submission_) {
       memexport_readbacks_in_submission_ = false;
+      uma_readbacks_in_submission_ = false;
       PushBufferMemoryBarrier(
           shared_memory_->buffer(), 0, VK_WHOLE_SIZE,
           guest_shader_pipeline_stages_ | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
@@ -13185,7 +13245,6 @@ void VulkanCommandProcessor::ClearTransientDescriptorPools() {
 
   constants_transient_descriptors_free_.clear();
   constants_transient_descriptors_used_.clear();
-  constants_descriptor_set_cache_.ClearOnPoolReset();
   // MANDATORY: the uniform-buffer transient allocator is Reset() below,
   // destroying every constants set, so the value cache (the cached set handle in
   // current_graphics_descriptor_sets_[kDescriptorSetConstants] and the
@@ -15240,18 +15299,6 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       write_descriptor_set_bits |=
           UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
     } else {
-      const bool cache_dynamic_constants =
-          use_dynamic_constants_ && cvars::vulkan_cache_constant_descriptor_sets;
-      if (use_dynamic_constants_ && !cache_dynamic_constants &&
-          !constants_descriptor_set_cache_.empty()) {
-        // Retire previously cached sets cleanly on runtime cvar disable so
-        // in-flight draws remain valid until frame completion.
-        constants_descriptor_set_cache_.RetireAll([&](VkDescriptorSet set) {
-          constants_transient_descriptors_used_.emplace_back(frame_current_,
-                                                             set);
-        });
-        constants_descriptor_set_valid_ = false;
-      }
       bool rewrite_needed = true;
       if (use_dynamic_constants_) {
         rewrite_needed = !constants_descriptor_set_valid_;
@@ -15273,32 +15320,84 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         }
       }
       if (rewrite_needed) {
-        wave7_spirv::ConstantDescriptorSetKey cache_key{};
-        VkDescriptorSet cached_constants_set = VK_NULL_HANDLE;
-        bool cache_hit = false;
-        if (cache_dynamic_constants) {
-          static_assert(SpirvShaderTranslator::kConstantBufferCount ==
-                        wave7_spirv::kConstantBufferBindingCount);
+        const VkDescriptorType constants_descriptor_type =
+            use_dynamic_constants_ ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                                   : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        VkDescriptorSet constants_descriptor_set;
+        if (!constants_transient_descriptors_free_.empty()) {
+          constants_descriptor_set =
+              constants_transient_descriptors_free_.back();
+          constants_transient_descriptors_free_.pop_back();
+        } else {
+          VkDescriptorPoolSize constants_descriptor_count;
+          // Use the dedicated UNIFORM_BUFFER_DYNAMIC pool allocator for
+          // dynamic constants while keeping
+          // transient_descriptor_allocator_uniform_buffer_ untouched for the
+          // compute UNIFORM_BUFFER path.
+          constants_descriptor_count.type = constants_descriptor_type;
+          constants_descriptor_count.descriptorCount =
+              SpirvShaderTranslator::kConstantBufferCount;
+          ui::vulkan::LinkedTypeDescriptorSetAllocator& constants_allocator =
+              use_dynamic_constants_
+                  ? transient_descriptor_allocator_uniform_buffer_dynamic_
+                  : transient_descriptor_allocator_uniform_buffer_;
+          constants_descriptor_set = constants_allocator.Allocate(
+              descriptor_set_layout_constants_, &constants_descriptor_count, 1);
+          if (constants_descriptor_set == VK_NULL_HANDLE) {
+            return false;
+          }
+        }
+        constants_transient_descriptors_used_.emplace_back(
+            frame_current_, constants_descriptor_set);
+        ++vk_frame_sync_stats_.constants_set_writes;
+        // For UNIFORM_BUFFER_DYNAMIC the descriptor base offset MUST be 0:
+        // the per-buffer slice offset is supplied as a dynamic offset at bind
+        // time, so baking it into the descriptor as well would double-count
+        // it. The range stays the per-buffer data size (<= 4 KiB, well below
+        // the maxUniformBufferRange spec floor of 16384). With plain
+        // UNIFORM_BUFFER the original {buffer, slice_offset, range} info is
+        // used directly. (constants_buffer_infos_dynamic is declared at
+        // function scope above so it outlives the deferred
+        // vkUpdateDescriptorSets.)
+        if (use_dynamic_constants_) {
           for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount;
                ++i) {
-            uint64_t buffer_bits = 0;
-            static_assert(sizeof(current_constant_buffer_infos_[i].buffer) <=
-                          sizeof(buffer_bits));
-            std::memcpy(&buffer_bits, &current_constant_buffer_infos_[i].buffer,
-                        sizeof(current_constant_buffer_infos_[i].buffer));
-            cache_key[2 * i] = buffer_bits;
-            cache_key[2 * i + 1] =
-                uint64_t(current_constant_buffer_infos_[i].range);
+            assert_true(current_constant_buffer_infos_[i].range <=
+                        VkDeviceSize(GetVulkanDevice()
+                                         ->properties()
+                                         .maxUniformBufferRange));
+            constants_buffer_infos_dynamic[i].buffer =
+                current_constant_buffer_infos_[i].buffer;
+            constants_buffer_infos_dynamic[i].offset = 0;
+            constants_buffer_infos_dynamic[i].range =
+                current_constant_buffer_infos_[i].range;
           }
-          cache_hit = constants_descriptor_set_cache_.Find(
-              cache_key, cached_constants_set);
         }
-        if (cache_hit) {
-          write_descriptor_set_bits |=
-              UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
-          current_graphics_descriptor_sets_
-              [SpirvShaderTranslator::kDescriptorSetConstants] =
-                  cached_constants_set;
+        // Consecutive bindings updated via a single VkWriteDescriptorSet must
+        // have identical stage flags, but for the constants they vary.
+        for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount;
+             ++i) {
+          VkWriteDescriptorSet& write_constants =
+              write_descriptor_sets[write_descriptor_set_count++];
+          write_constants.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+          write_constants.pNext = nullptr;
+          write_constants.dstSet = constants_descriptor_set;
+          write_constants.dstBinding = i;
+          write_constants.dstArrayElement = 0;
+          write_constants.descriptorCount = 1;
+          write_constants.descriptorType = constants_descriptor_type;
+          write_constants.pImageInfo = nullptr;
+          write_constants.pBufferInfo =
+              use_dynamic_constants_ ? &constants_buffer_infos_dynamic[i]
+                                     : &current_constant_buffer_infos_[i];
+          write_constants.pTexelBufferView = nullptr;
+        }
+        write_descriptor_set_bits |=
+            UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
+        current_graphics_descriptor_sets_
+            [SpirvShaderTranslator::kDescriptorSetConstants] =
+                constants_descriptor_set;
+        if (use_dynamic_constants_) {
           for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount;
                ++i) {
             constants_descriptor_set_buffers_[i] =
@@ -15307,109 +15406,6 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
                 current_constant_buffer_infos_[i].range;
           }
           constants_descriptor_set_valid_ = true;
-        } else {
-          if (cache_dynamic_constants) {
-            constants_descriptor_set_cache_.RetireIfFull(
-                [&](VkDescriptorSet set) {
-                  constants_transient_descriptors_used_.emplace_back(
-                      frame_current_, set);
-                });
-          }
-          const VkDescriptorType constants_descriptor_type =
-              use_dynamic_constants_ ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-                                     : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-          VkDescriptorSet constants_descriptor_set;
-          if (!constants_transient_descriptors_free_.empty()) {
-            constants_descriptor_set =
-                constants_transient_descriptors_free_.back();
-            constants_transient_descriptors_free_.pop_back();
-          } else {
-            VkDescriptorPoolSize constants_descriptor_count;
-            // Use the dedicated UNIFORM_BUFFER_DYNAMIC pool allocator for
-            // dynamic constants so caching up to 8192 (VkBuffer, range)[5] sets
-            // shares pooled VkDescriptorPools instead of creating one dedicated
-            // maxSets=1 pool per cache miss, while keeping
-            // transient_descriptor_allocator_uniform_buffer_ untouched for the
-            // compute UNIFORM_BUFFER path.
-            constants_descriptor_count.type = constants_descriptor_type;
-            constants_descriptor_count.descriptorCount =
-                SpirvShaderTranslator::kConstantBufferCount;
-            ui::vulkan::LinkedTypeDescriptorSetAllocator& constants_allocator =
-                use_dynamic_constants_
-                    ? transient_descriptor_allocator_uniform_buffer_dynamic_
-                    : transient_descriptor_allocator_uniform_buffer_;
-            constants_descriptor_set = constants_allocator.Allocate(
-                descriptor_set_layout_constants_, &constants_descriptor_count,
-                1);
-            if (constants_descriptor_set == VK_NULL_HANDLE) {
-              return false;
-            }
-          }
-          if (cache_dynamic_constants) {
-            constants_descriptor_set_cache_.Insert(cache_key,
-                                                   constants_descriptor_set);
-          } else {
-            constants_transient_descriptors_used_.emplace_back(
-                frame_current_, constants_descriptor_set);
-          }
-          ++vk_frame_sync_stats_.constants_set_writes;
-          // For UNIFORM_BUFFER_DYNAMIC the descriptor base offset MUST be 0:
-          // the per-buffer slice offset is supplied as a dynamic offset at bind
-          // time, so baking it into the descriptor as well would double-count
-          // it. The range stays the per-buffer data size (<= 4 KiB, well below
-          // the maxUniformBufferRange spec floor of 16384). With plain
-          // UNIFORM_BUFFER the original {buffer, slice_offset, range} info is
-          // used directly. (constants_buffer_infos_dynamic is declared at
-          // function scope above so it outlives the deferred
-          // vkUpdateDescriptorSets.)
-          if (use_dynamic_constants_) {
-            for (uint32_t i = 0;
-                 i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
-              assert_true(current_constant_buffer_infos_[i].range <=
-                          VkDeviceSize(GetVulkanDevice()
-                                           ->properties()
-                                           .maxUniformBufferRange));
-              constants_buffer_infos_dynamic[i].buffer =
-                  current_constant_buffer_infos_[i].buffer;
-              constants_buffer_infos_dynamic[i].offset = 0;
-              constants_buffer_infos_dynamic[i].range =
-                  current_constant_buffer_infos_[i].range;
-            }
-          }
-          // Consecutive bindings updated via a single VkWriteDescriptorSet must
-          // have identical stage flags, but for the constants they vary.
-          for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount;
-               ++i) {
-            VkWriteDescriptorSet& write_constants =
-                write_descriptor_sets[write_descriptor_set_count++];
-            write_constants.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            write_constants.pNext = nullptr;
-            write_constants.dstSet = constants_descriptor_set;
-            write_constants.dstBinding = i;
-            write_constants.dstArrayElement = 0;
-            write_constants.descriptorCount = 1;
-            write_constants.descriptorType = constants_descriptor_type;
-            write_constants.pImageInfo = nullptr;
-            write_constants.pBufferInfo =
-                use_dynamic_constants_ ? &constants_buffer_infos_dynamic[i]
-                                       : &current_constant_buffer_infos_[i];
-            write_constants.pTexelBufferView = nullptr;
-          }
-          write_descriptor_set_bits |=
-              UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
-          current_graphics_descriptor_sets_
-              [SpirvShaderTranslator::kDescriptorSetConstants] =
-                  constants_descriptor_set;
-          if (use_dynamic_constants_) {
-            for (uint32_t i = 0;
-                 i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
-              constants_descriptor_set_buffers_[i] =
-                  current_constant_buffer_infos_[i].buffer;
-              constants_descriptor_set_ranges_[i] =
-                  current_constant_buffer_infos_[i].range;
-            }
-            constants_descriptor_set_valid_ = true;
-          }
         }
       } else {
         // Dynamic skip-rewrite path: the cached set's bindings still reference

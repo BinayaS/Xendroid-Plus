@@ -605,6 +605,86 @@ class ShaderLoadWatchCache {
   std::unordered_map<uint64_t, Entry> entries_;
 };
 
+// Coalesced per-key queue of asynchronous UMA resolve readbacks waiting for
+// their recording submission to complete on the GPU, so one-shot / infrequent
+// resolves (e.g. FIFA 16 weather/shadow passes, #163) are copied into guest
+// RAM as soon as the submission retires without stalling the pipeline.
+//
+// Invariant: at most one entry exists per resolve_key, always tracking the
+// LATEST recording submission so DrainCompleted() never reads host-mapped
+// shared memory while a newer GPU resolve to the same region is still in
+// flight.
+class PendingUmaReadbackQueue {
+ public:
+  static constexpr size_t kDefaultMaxEntries = 4096u;
+
+  struct Entry {
+    uint64_t key = 0;
+    uint32_t address = 0;
+    uint32_t length = 0;
+    uint64_t submission = 0;
+  };
+
+  explicit PendingUmaReadbackQueue(size_t max_entries = kDefaultMaxEntries)
+      : max_entries_(max_entries ? max_entries : 1u) {}
+
+  void EnqueueOrUpdate(uint64_t key, uint32_t address, uint32_t length,
+                       uint64_t submission) {
+    if (!length || !submission) {
+      return;
+    }
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+      it->second.address = address;
+      it->second.length = length;
+      if (submission > it->second.submission) {
+        it->second.submission = submission;
+      }
+      return;
+    }
+    if (entries_.size() >= max_entries_) {
+      auto oldest = entries_.begin();
+      for (auto cur = std::next(oldest); cur != entries_.end(); ++cur) {
+        if (cur->second.submission < oldest->second.submission) {
+          oldest = cur;
+        }
+      }
+      entries_.erase(oldest);
+    }
+    entries_.emplace(key, Entry{key, address, length, submission});
+  }
+
+  void Cancel(uint64_t key) { entries_.erase(key); }
+
+  void Clear() { entries_.clear(); }
+
+  bool empty() const { return entries_.empty(); }
+  size_t size() const { return entries_.size(); }
+
+  template <typename CopyFn>
+  size_t DrainCompleted(uint64_t completed_submission, CopyFn&& copy_fn) {
+    if (entries_.empty() || !completed_submission) {
+      return 0u;
+    }
+    size_t drained = 0u;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      if (it->second.submission <= completed_submission) {
+        const Entry ready = it->second;
+        it = entries_.erase(it);
+        copy_fn(ready);
+        ++drained;
+      } else {
+        ++it;
+      }
+    }
+    return drained;
+  }
+
+ private:
+  size_t max_entries_;
+  std::unordered_map<uint64_t, Entry> entries_;
+};
+
 // VK_KHR_push_descriptor driver blacklist + Eden maxPushDescriptors clamp.
 constexpr uint32_t kMaxPushDescriptorsClamp = 32u;
 
@@ -2201,11 +2281,6 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::deque<std::pair<uint64_t, VkDescriptorSet>>
       constants_transient_descriptors_used_;
   std::vector<VkDescriptorSet> constants_transient_descriptors_free_;
-  // Persistent constant descriptor set cache keyed by (VkBuffer, range)[5] for
-  // the UNIFORM_BUFFER_DYNAMIC path (Kiwi360 BSD, gated by
-  // vulkan_cache_constant_descriptor_sets).
-  wave7_spirv::ConstantDescriptorSetCache<VkDescriptorSet>
-      constants_descriptor_set_cache_;
 
   ui::vulkan::LinkedTypeDescriptorSetAllocator
       transient_descriptor_allocator_textures_;
@@ -2903,6 +2978,17 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // readback_resolve=uma: last submission that resolved each destination key,
   // so the direct host read only happens once that submission has retired.
   std::unordered_map<uint64_t, uint64_t> uma_readback_last_write_;
+  // Latest submission already copied into guest RAM for each UMA resolve key,
+  // avoiding redundant copies when DrainCompletedUmaReadbacks already drained
+  // the previous resolve.
+  std::unordered_map<uint64_t, uint64_t> uma_readback_last_copied_;
+  // Pending async UMA resolves waiting for submission retirement (#163).
+  draw_cuts::PendingUmaReadbackQueue pending_uma_readbacks_;
+  // True when the open submission recorded at least one pending UMA resolve
+  // that needs a HOST_READ visibility barrier at EndSubmission.
+  bool uma_readbacks_in_submission_ = false;
+  void CopyUmaResolveToGuestRam(uint32_t address, uint32_t length);
+  void DrainCompletedUmaReadbacks(uint64_t completed_submission);
   // readback_resolve_uma_unread_traffic's scratch destination.
   std::vector<uint8_t> uma_unread_traffic_buffer_;
   // vulkan_texture_descriptor_set_frame_reuse: the texture descriptor sets

@@ -94,7 +94,6 @@ DECLARE_bool(alu_round_toward_zero);
 DECLARE_bool(spirv_rtz_software_emulation);
 DECLARE_bool(vulkan_spirv_structured_forward_cf);
 DECLARE_bool(vulkan_clamp_7e3_render_targets);
-DECLARE_bool(vulkan_cache_constant_descriptor_sets);
 DECLARE_bool(vulkan_rasterizer_discard_minimal_pass);
 DECLARE_bool(vulkan_skip_aniso_without_mipmaps);
 DECLARE_bool(vulkan_skip_unobservable_draws);

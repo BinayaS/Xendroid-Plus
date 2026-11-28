@@ -107,6 +107,13 @@ done
 "$build/wave7_onda1b_cpu_wx_test" "$cpp"
 "${cxx[@]}" "${flags[@]}" -I "$cpp/xenia/third_party/Vulkan-Headers/include" -DXE_DISABLE_ANDROID_DLOPEN=1 "$test/wave7_onda1c_platform_present_test.cc" -o "$build/wave7_onda1c_platform_present_test"
 "$build/wave7_onda1c_platform_present_test" "$root"
+# Wave 7 Onda 2 (2A CPU/XeniOS/clock/watchdog, 2B GPU/SPIR-V/TBDR/memexport, 2C platform hygiene/pre-rotation).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda2a_cpu_xenios_test.cc" -o "$build/wave7_onda2a_cpu_xenios_test"
+"$build/wave7_onda2a_cpu_xenios_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda2b_gpu_spirv_test.cc" -o "$build/wave7_onda2b_gpu_spirv_test"
+"$build/wave7_onda2b_gpu_spirv_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread -I "$cpp/xenia/third_party/Vulkan-Headers/include" -DXE_DISABLE_ANDROID_DLOPEN=1 "$test/wave7_onda2c_platform_hygiene_test.cc" -o "$build/wave7_onda2c_platform_hygiene_test"
+(cd "$root" && "$build/wave7_onda2c_platform_hygiene_test")
 # Host threads and APC delivery (Thread::QueueUserCallback) on the fork's Android
 # path (XE_PLATFORM_xendroid), so only with the NDK; Xenia's headers need clang.
 if [[ -n "${XENDROID_NDK:-}" ]]; then

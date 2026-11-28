@@ -108,7 +108,9 @@ foreach ($Pair in @(
   @("wave6_onda4a_rt_quirks_test", $Cpp),
   @("wave6_onda4b_wx_a64_test", $Cpp),
   @("wave7_onda1a_gpu_p0_test", $Cpp),
-  @("wave7_onda1b_cpu_wx_test", $Cpp)
+  @("wave7_onda1b_cpu_wx_test", $Cpp),
+  @("wave7_onda2a_cpu_xenios_test", $Cpp),
+  @("wave7_onda2b_gpu_spirv_test", $Root)
 )) {
   $TName = $Pair[0]
   $TArg = $Pair[1]
@@ -143,6 +145,24 @@ if (Test-Path $Onda1cSrc) {
   if ($LASTEXITCODE -ne 0) { throw "Compile failed for wave7_onda1c_platform_present_test" }
   & $Onda1cExe $Root
   if ($LASTEXITCODE -ne 0) { throw "Test failed: wave7_onda1c_platform_present_test" }
+  $Passed++
+}
+
+# Wave 7 Onda 2C (Clean-room present pre-rotation + Adreno detection + Android 15 platform hygiene)
+$Onda2cSrc = Join-Path $TestDir "wave7_onda2c_platform_hygiene_test.cc"
+if (Test-Path $Onda2cSrc) {
+  $Onda2cExe = Join-Path $BuildDir "wave7_onda2c_platform_hygiene_test.exe"
+  $VulkanHeadersInc = Join-Path $Xenia "third_party\Vulkan-Headers\include"
+  & $Compiler @CommonFlags "-I" $VulkanHeadersInc "-DXE_DISABLE_ANDROID_DLOPEN=1" $Onda2cSrc -o $Onda2cExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for wave7_onda2c_platform_hygiene_test" }
+  Push-Location $Root
+  try {
+    & $Onda2cExe
+    $Onda2cRc = $LASTEXITCODE
+  } finally {
+    Pop-Location
+  }
+  if ($Onda2cRc -ne 0) { throw "Test failed: wave7_onda2c_platform_hygiene_test" }
   $Passed++
 }
 

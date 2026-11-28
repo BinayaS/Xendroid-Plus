@@ -10,9 +10,11 @@
 #ifndef XENIA_KERNEL_GUEST_SCHEDULER_H_
 #define XENIA_KERNEL_GUEST_SCHEDULER_H_
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -20,8 +22,10 @@
 #include <unordered_set>
 #include <vector>
 
+#if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 #include "xenia/base/threading.h"
 #include "xenia/kernel/adpf_tid_registry.h"
+#endif
 
 namespace xe {
 namespace kernel {
@@ -29,6 +33,131 @@ namespace kernel {
 class KernelState;
 class XObject;
 class XThread;
+
+// POSIX nice bounds for GuestScheduler background I/O worker threads.
+inline constexpr int32_t kGuestIoThreadNiceMin = -20;
+inline constexpr int32_t kGuestIoThreadNiceMax = 19;
+
+// Resolves the effective nice value for GuestScheduler background I/O threads
+// from |cvar_value| and an optional strict decimal |prop_override| string
+// (e.g. Android debug.xendroid.guest_io_nice), clamped to [-20, 19]. Invalid
+// or empty override strings fall back to the clamped cvar value.
+inline int32_t ResolveGuestIoThreadNice(int32_t cvar_value,
+                                        const char* prop_override) {
+  auto clamp_nice = [](int64_t v) -> int32_t {
+    if (v < kGuestIoThreadNiceMin) {
+      return kGuestIoThreadNiceMin;
+    }
+    if (v > kGuestIoThreadNiceMax) {
+      return kGuestIoThreadNiceMax;
+    }
+    return static_cast<int32_t>(v);
+  };
+  if (prop_override && prop_override[0] != '\0') {
+    const char* p = prop_override;
+    bool negative = false;
+    if (*p == '-') {
+      negative = true;
+      ++p;
+    } else if (*p == '+') {
+      ++p;
+    }
+    if (*p >= '0' && *p <= '9') {
+      int64_t parsed = 0;
+      bool valid = true;
+      while (*p != '\0') {
+        if (*p < '0' || *p > '9') {
+          valid = false;
+          break;
+        }
+        if (parsed < 1000000) {
+          parsed = parsed * 10 + (*p - '0');
+        }
+        ++p;
+      }
+      if (valid) {
+        return clamp_nice(negative ? -parsed : parsed);
+      }
+    }
+  }
+  return clamp_nice(cvar_value);
+}
+
+// Pure watchdog progress/stall evaluation helpers shared by GuestScheduler
+// and host unit tests. Suspends no-progress and per-CPU stall accumulation
+// while the emulator is paused, guest time is held (e.g. synchronous pipeline
+// compile), or initial frame-0 JIT precompilation is actively progressing,
+// while preserving real deadlock detection once running normally.
+struct WatchdogTickInput {
+  bool is_paused = false;
+  int32_t guest_time_hold_count = 0;
+  bool dispatched_any = false;
+  uint32_t frame_number = 0;
+  uint32_t active_code_emitters = 0;
+  uint64_t code_compile_epoch = 0;
+};
+
+struct WatchdogProgressState {
+  uint32_t last_frame_number = 0;
+  uint32_t no_progress_ticks = 0;
+  bool no_progress_reported = false;
+  uint64_t last_compile_epoch = 0;
+};
+
+struct WatchdogTickDecision {
+  bool paused_or_held = false;
+  bool suspended = false;
+  bool should_report_no_progress = false;
+};
+
+inline WatchdogTickDecision EvaluateWatchdogProgress(
+    WatchdogProgressState& state, const WatchdogTickInput& input,
+    uint32_t no_progress_threshold) {
+  WatchdogTickDecision decision{};
+  decision.paused_or_held =
+      input.is_paused || input.guest_time_hold_count > 0;
+  const bool compile_progressed =
+      input.code_compile_epoch != state.last_compile_epoch;
+  state.last_compile_epoch = input.code_compile_epoch;
+  const bool initial_precompiling =
+      input.frame_number == 0 &&
+      (!input.dispatched_any || input.active_code_emitters > 0 ||
+       compile_progressed);
+  decision.suspended = decision.paused_or_held || initial_precompiling;
+
+  if (decision.suspended || input.frame_number != state.last_frame_number ||
+      !input.dispatched_any) {
+    state.last_frame_number = input.frame_number;
+    state.no_progress_ticks = 0;
+    state.no_progress_reported = false;
+  } else if (++state.no_progress_ticks >= no_progress_threshold &&
+             !state.no_progress_reported) {
+    state.no_progress_reported = true;
+    decision.should_report_no_progress = true;
+  }
+  return decision;
+}
+
+inline bool EvaluateWatchdogCpuStallTick(bool suspended, bool has_running,
+                                         uint64_t switch_seq,
+                                         uint64_t& stall_last_seq,
+                                         uint32_t& stall_ticks,
+                                         bool& stall_reported,
+                                         uint32_t stall_threshold) {
+  if (suspended || !has_running || switch_seq != stall_last_seq) {
+    stall_last_seq = switch_seq;
+    stall_ticks = 0;
+    stall_reported = false;
+    return false;
+  }
+  if (++stall_ticks < stall_threshold || stall_reported) {
+    return false;
+  }
+  stall_reported = true;
+  return true;
+}
+
+#if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 
 // Cooperative, in-kernel scheduler for guest threads.
 //
@@ -369,10 +498,10 @@ class GuestScheduler {
   // waiting on something none of them will produce. Triggered off the present
   // counter, it dumps what every CPU is running or waiting on.
   static constexpr uint32_t kNoProgressReportTicks = 2000;  // ~2 s
-  uint32_t last_frame_number_ = 0;
-  uint32_t no_progress_ticks_ = 0;
-  bool no_progress_reported_ = false;
+  WatchdogProgressState watchdog_progress_{};
   void ReportNoProgress();
+  WatchdogTickInput SampleWatchdogInput() const;
+  bool IsPausedOrInitialPrecompiling() const;
 
   // Watchdog-only stall detection state, touched under lock_.
   static constexpr uint32_t kStallReportTicks = 2000;  // ~2 s at a 1 ms period
@@ -493,6 +622,8 @@ class GuestScheduler {
   GuestCpuTidRegistry cpu_tid_registry_;
   CpuPerformanceHintSession adpf_session_;
 };
+
+#endif  // !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 
 }  // namespace kernel
 }  // namespace xe

@@ -556,6 +556,8 @@ DEFINE_int32(
 DECLARE_bool(gpu_debug_markers);
 DECLARE_bool(submit_on_primary_buffer_end);
 DECLARE_bool(vulkan_placeholder_pipelines);
+DECLARE_bool(vulkan_shader_object);
+DECLARE_bool(vulkan_use_descriptor_buffer);
 
 DEFINE_bool(
     vulkan_dynamic_rendering, true,
@@ -1412,132 +1414,15 @@ bool VulkanCommandProcessor::SetupContext() {
   memexport_batch_supported_ =
       device_properties.maxUniformBufferRange >=
       SpirvShaderTranslator::kMemExportBatchMaxBytes;
-  uniform_buffer_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
-      vulkan_device, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-      xe::align(
-          std::max(ui::GraphicsUploadBufferPool::kDefaultPageSize,
-                   size_t(SpirvShaderTranslator::kMemExportBatchMaxBytes)),
-          size_t(device_properties.minUniformBufferOffsetAlignment)));
 
-  // Descriptor set layouts that don't depend on the setup of other subsystems.
-  VkShaderStageFlags guest_shader_stages =
-      guest_shader_vertex_stages_ | VK_SHADER_STAGE_FRAGMENT_BIT;
-  // Empty.
+  // Internal single-transient descriptor set layouts (always traditional
+  // VkDescriptorSet with flags = 0; required by render_target_cache_ and
+  // texture_cache_).
   VkDescriptorSetLayoutCreateInfo descriptor_set_layout_create_info;
   descriptor_set_layout_create_info.sType =
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
   descriptor_set_layout_create_info.pNext = nullptr;
   descriptor_set_layout_create_info.flags = 0;
-  descriptor_set_layout_create_info.bindingCount = 0;
-  descriptor_set_layout_create_info.pBindings = nullptr;
-  if (dfn.vkCreateDescriptorSetLayout(
-          device, &descriptor_set_layout_create_info, nullptr,
-          &descriptor_set_layout_empty_) != VK_SUCCESS) {
-    XELOGE("Failed to create an empty Vulkan descriptor set layout");
-    return false;
-  }
-  // Guest draw constants.
-  // VK_KHR_push_descriptor gate (strictly blacklisted on Qualcomm proprietary
-  // and Arm Mali proprietary blobs; Eden maxPushDescriptors clamp applied).
-  // PanVK / malisx2 wrappers (even with driverID == 0) are never treated as
-  // Arm proprietary Mali.
-  const bool is_proprietary_mali =
-      !device_properties.isPanvk &&
-      IsProprietaryMaliDriver(device_properties.vendorID,
-                              uint32_t(device_properties.driverID));
-  const uint32_t effective_push_descriptor_driver_id =
-      (!is_proprietary_mali && device_properties.isPanvk)
-          ? kVkDriverIdMesaPanvk
-          : uint32_t(device_properties.driverID);
-  const draw_cuts::PushDescriptorPolicyResult push_descriptor_policy =
-      draw_cuts::EvaluatePushDescriptorPolicy(
-          cvars::vulkan_use_push_descriptors,
-          vulkan_device->extensions().ext_KHR_push_descriptor,
-          dfn.vkCmdPushDescriptorSetKHR != nullptr, device_properties.vendorID,
-          effective_push_descriptor_driver_id,
-          device_properties.maxPushDescriptors,
-          SpirvShaderTranslator::kConstantBufferCount);
-  use_push_descriptors_ = push_descriptor_policy.enabled;
-  max_push_descriptors_ = push_descriptor_policy.clamped_max_push_descriptors;
-  // Dynamic constant buffers capability gate, resolved once before the constants layout is
-  // created and held constant for the device lifetime. Disabled on Qualcomm
-  // proprietary Vulkan drivers (VK_DRIVER_ID_QUALCOMM_PROPRIETARY), enabled on
-  // Mali, PanVK, Xclipse, Turnip, and desktop drivers. Mutually exclusive with
-  // VK_KHR_push_descriptor (VUID-VkDescriptorSetLayoutCreateInfo-flags-00280).
-  use_dynamic_constants_ =
-      !use_push_descriptors_ &&
-      (cvars::vulkan_dynamic_constant_buffers ||
-       (cvars::vulkan_dynamic_constant_buffers_turnip &&
-        device_properties.driverID == VK_DRIVER_ID_MESA_TURNIP)) &&
-      device_properties.driverID != VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
-      device_properties.maxDescriptorSetUniformBuffersDynamic >=
-          SpirvShaderTranslator::kConstantBufferCount;
-  if (use_push_descriptors_) {
-    XELOGI(
-        "Vulkan: constant buffers bound via VK_KHR_push_descriptor "
-        "(clamped maxPushDescriptors={})",
-        max_push_descriptors_);
-  } else {
-    XELOGI("Vulkan: constant buffers bound as {} uniform buffers",
-           use_dynamic_constants_ ? "dynamic" : "plain");
-  }
-  const VkDescriptorType constants_descriptor_type =
-      use_dynamic_constants_ ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-                             : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  VkDescriptorSetLayoutBinding descriptor_set_layout_bindings_constants
-      [SpirvShaderTranslator::kConstantBufferCount] = {};
-  for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
-    VkDescriptorSetLayoutBinding& constants_binding =
-        descriptor_set_layout_bindings_constants[i];
-    constants_binding.binding = i;
-    constants_binding.descriptorType = constants_descriptor_type;
-    constants_binding.descriptorCount = 1;
-    constants_binding.pImmutableSamplers = nullptr;
-  }
-  descriptor_set_layout_bindings_constants
-      [SpirvShaderTranslator::kConstantBufferSystem]
-          .stageFlags =
-      // Visible to the vertex/domain stages for user clip planes and to the
-      // control/eval/vertex stages for tessellation, plus the usual guest
-      // stages.
-      guest_shader_stages | guest_shader_vertex_stages_ |
-      (device_properties.tessellationShader
-           ? (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-              VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
-           : 0) |
-      (device_properties.geometryShader ? VK_SHADER_STAGE_GEOMETRY_BIT : 0);
-  descriptor_set_layout_bindings_constants
-      [SpirvShaderTranslator::kConstantBufferFloatVertex]
-          .stageFlags = guest_shader_vertex_stages_;
-  descriptor_set_layout_bindings_constants
-      [SpirvShaderTranslator::kConstantBufferFloatPixel]
-          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-  descriptor_set_layout_bindings_constants
-      [SpirvShaderTranslator::kConstantBufferBoolLoop]
-          .stageFlags = guest_shader_stages;
-  descriptor_set_layout_bindings_constants
-      [SpirvShaderTranslator::kConstantBufferFetch]
-          .stageFlags = guest_shader_stages;
-  descriptor_set_layout_create_info.flags =
-      use_push_descriptors_
-          ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR
-          : 0;
-  descriptor_set_layout_create_info.bindingCount =
-      uint32_t(xe::countof(descriptor_set_layout_bindings_constants));
-  descriptor_set_layout_create_info.pBindings =
-      descriptor_set_layout_bindings_constants;
-  if (dfn.vkCreateDescriptorSetLayout(
-          device, &descriptor_set_layout_create_info, nullptr,
-          &descriptor_set_layout_constants_) != VK_SUCCESS) {
-    XELOGE(
-        "Failed to create a Vulkan descriptor set layout for guest draw "
-        "constant buffers");
-    return false;
-  }
-  descriptor_set_layout_create_info.flags = 0;
-  sysconst_dirty_tracker_.InvalidateAll();
-  sysconst_memo_.valid = false;
-  // Transient: storage buffer for compute shaders.
   VkDescriptorSetLayoutBinding descriptor_set_layout_binding_transient;
   descriptor_set_layout_binding_transient.binding = 0;
   descriptor_set_layout_binding_transient.descriptorType =
@@ -1596,8 +1481,6 @@ bool VulkanCommandProcessor::SetupContext() {
         "bound to the compute shader");
     return false;
   }
-  descriptor_set_layout_binding_transient.descriptorType =
-      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   descriptor_set_layout_binding_transient.binding = 1;
   descriptor_set_layout_binding_transient.descriptorType =
       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -1666,10 +1549,265 @@ bool VulkanCommandProcessor::SetupContext() {
     return false;
   }
 
-  // Shared memory, EDRAM, and ZPD FSI counter descriptor set layout.
   bool edram_fragment_shader_interlock =
       render_target_cache_->GetPath() ==
       RenderTargetCache::Path::kPixelShaderInterlock;
+
+  // Evaluate opt-in VK_EXT_descriptor_buffer policy (Turnip + PanVK v9+) now
+  // that FSI path, shared_memory BDA, and host_buffer presence are known, and
+  // allocate the 2 descriptor buffers BEFORE creating guest set layouts and
+  // uniform_buffer_pool_. On any allocation failure, fall back cleanly to
+  // traditional descriptor sets.
+  use_descriptor_buffer_ = false;
+  dbuf_ubo_descriptor_size_ =
+      (device_properties.robustBufferAccess &&
+       device_properties.robustUniformBufferDescriptorSize)
+          ? device_properties.robustUniformBufferDescriptorSize
+          : device_properties.uniformBufferDescriptorSize;
+  dbuf_ssbo_descriptor_size_ =
+      (device_properties.robustBufferAccess &&
+       device_properties.robustStorageBufferDescriptorSize)
+          ? device_properties.robustStorageBufferDescriptorSize
+          : device_properties.storageBufferDescriptorSize;
+  dbuf_sampled_image_descriptor_size_ =
+      device_properties.sampledImageDescriptorSize;
+  dbuf_sampler_descriptor_size_ = device_properties.samplerDescriptorSize;
+  {
+    const bool shader_objects_active =
+        cvars::vulkan_shader_object &&
+        vulkan_device->extensions().ext_EXT_shader_object &&
+        device_properties.shaderObject && cvars::vulkan_dynamic_rendering &&
+        device_properties.dynamicRendering;
+    const bool dbuf_pfns_loaded =
+        dfn.vkGetDescriptorSetLayoutSizeEXT != nullptr &&
+        dfn.vkGetDescriptorSetLayoutBindingOffsetEXT != nullptr &&
+        dfn.vkGetDescriptorEXT != nullptr &&
+        dfn.vkCmdBindDescriptorBuffersEXT != nullptr &&
+        dfn.vkCmdSetDescriptorBufferOffsetsEXT != nullptr;
+    DescriptorBufferPolicyInput dbuf_policy_in;
+    dbuf_policy_in.cvar_enabled = cvars::vulkan_use_descriptor_buffer;
+    dbuf_policy_in.driver_id = uint32_t(device_properties.driverID);
+    dbuf_policy_in.is_panvk = device_properties.isPanvk;
+    dbuf_policy_in.is_panvk_v9_or_newer = device_properties.isPanvkV9OrNewer;
+    dbuf_policy_in.ext_enabled =
+        vulkan_device->extensions().ext_EXT_descriptor_buffer;
+    dbuf_policy_in.feature_descriptor_buffer =
+        device_properties.descriptorBuffer;
+    dbuf_policy_in.feature_buffer_device_address =
+        device_properties.bufferDeviceAddress;
+    dbuf_policy_in.pfns_loaded = dbuf_pfns_loaded;
+    dbuf_policy_in.max_descriptor_buffer_bindings =
+        device_properties.maxDescriptorBufferBindings;
+    dbuf_policy_in.max_resource_descriptor_buffer_bindings =
+        device_properties.maxResourceDescriptorBufferBindings;
+    dbuf_policy_in.max_sampler_descriptor_buffer_bindings =
+        device_properties.maxSamplerDescriptorBufferBindings;
+    dbuf_policy_in.max_resource_descriptor_buffer_range =
+        device_properties.maxResourceDescriptorBufferRange;
+    dbuf_policy_in.max_sampler_descriptor_buffer_range =
+        device_properties.maxSamplerDescriptorBufferRange;
+    dbuf_policy_in.descriptor_buffer_offset_alignment =
+        device_properties.descriptorBufferOffsetAlignment;
+    dbuf_policy_in.uniform_buffer_descriptor_size = dbuf_ubo_descriptor_size_;
+    dbuf_policy_in.storage_buffer_descriptor_size = dbuf_ssbo_descriptor_size_;
+    dbuf_policy_in.sampled_image_descriptor_size =
+        dbuf_sampled_image_descriptor_size_;
+    dbuf_policy_in.sampler_descriptor_size = dbuf_sampler_descriptor_size_;
+    dbuf_policy_in.edram_fragment_shader_interlock =
+        edram_fragment_shader_interlock;
+    dbuf_policy_in.use_shader_objects = shader_objects_active;
+    dbuf_policy_in.has_shared_memory_bda =
+        shared_memory_->buffer_device_address() != 0;
+    dbuf_policy_in.has_shared_memory_host_buffer =
+        shared_memory_->host_buffer() != VK_NULL_HANDLE;
+    const DescriptorBufferPolicyResult dbuf_policy =
+        EvaluateDescriptorBufferPolicy(dbuf_policy_in);
+    const bool blob_sizes_fit =
+        dbuf_sampled_image_descriptor_size_ <= kMaxCachedDescriptorBytes &&
+        dbuf_sampler_descriptor_size_ <= kMaxCachedDescriptorBytes;
+    if (dbuf_policy.enabled && blob_sizes_fit) {
+      constexpr VkDeviceSize kDesiredResourceDbufSize = 4ull * 1024ull * 1024ull;
+      constexpr VkDeviceSize kDesiredSamplerDbufSize = 4ull * 1024ull * 1024ull;
+      const VkDeviceSize align =
+          device_properties.descriptorBufferOffsetAlignment;
+      const VkDeviceSize resource_buf_size = AlignDownPow2(
+          std::min(kDesiredResourceDbufSize,
+                   device_properties.maxResourceDescriptorBufferRange),
+          align);
+      const VkDeviceSize sampler_buf_size = ComputeSamplerDescriptorBufferSize(
+          kDesiredSamplerDbufSize,
+          device_properties.maxSamplerDescriptorBufferRange,
+          device_properties.samplerDescriptorBufferAddressSpaceSize, align);
+      if (resource_buf_size >= 64u * 1024u && sampler_buf_size >= 64u * 1024u &&
+          CreateDescriptorBuffer(
+              resource_buf_size,
+              VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+              descriptor_buffer_resource_) &&
+          CreateDescriptorBuffer(
+              sampler_buf_size,
+              VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                  VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+              descriptor_buffer_sampler_)) {
+        use_descriptor_buffer_ = true;
+        XELOGI(
+            "Vulkan: VK_EXT_descriptor_buffer enabled (buf0={} KB, buf1={} KB, "
+            "align={}, ubo={}, ssbo={}, img={}, smp={})",
+            uint64_t(resource_buf_size >> 10), uint64_t(sampler_buf_size >> 10),
+            uint64_t(align), dbuf_ubo_descriptor_size_,
+            dbuf_ssbo_descriptor_size_, dbuf_sampled_image_descriptor_size_,
+            dbuf_sampler_descriptor_size_);
+      } else {
+        XELOGW(
+            "Vulkan: VK_EXT_descriptor_buffer buffer allocation failed, "
+            "falling back to traditional VkDescriptorSet path");
+        DestroyDescriptorBuffers();
+        use_descriptor_buffer_ = false;
+      }
+    } else if (cvars::vulkan_use_descriptor_buffer) {
+      XELOGI(
+          "Vulkan: VK_EXT_descriptor_buffer inactive (reason={}, "
+          "blob_sizes_fit={}), using traditional VkDescriptorSet path",
+          dbuf_policy.reason, blob_sizes_fit ? 1 : 0);
+    }
+  }
+
+  uniform_buffer_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
+      vulkan_device,
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+          (use_descriptor_buffer_ ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                                  : 0),
+      xe::align(
+          std::max(ui::GraphicsUploadBufferPool::kDefaultPageSize,
+                   size_t(SpirvShaderTranslator::kMemExportBatchMaxBytes)),
+          size_t(device_properties.minUniformBufferOffsetAlignment)));
+
+  // Guest descriptor set layouts (all 4 sets carry DESCRIPTOR_BUFFER_BIT_EXT
+  // when use_descriptor_buffer_ is active).
+  const VkDescriptorSetLayoutCreateFlags guest_dbuf_layout_flag =
+      use_descriptor_buffer_
+          ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+          : 0;
+  VkShaderStageFlags guest_shader_stages =
+      guest_shader_vertex_stages_ | VK_SHADER_STAGE_FRAGMENT_BIT;
+  // Empty.
+  descriptor_set_layout_create_info.flags = guest_dbuf_layout_flag;
+  descriptor_set_layout_create_info.bindingCount = 0;
+  descriptor_set_layout_create_info.pBindings = nullptr;
+  if (dfn.vkCreateDescriptorSetLayout(
+          device, &descriptor_set_layout_create_info, nullptr,
+          &descriptor_set_layout_empty_) != VK_SUCCESS) {
+    XELOGE("Failed to create an empty Vulkan descriptor set layout");
+    return false;
+  }
+  // Guest draw constants.
+  // VK_KHR_push_descriptor gate (strictly blacklisted on Qualcomm proprietary,
+  // Arm Mali proprietary blobs, and Mesa Turnip; disabled when descriptor
+  // buffers are active).
+  const bool is_proprietary_mali =
+      !device_properties.isPanvk &&
+      IsProprietaryMaliDriver(device_properties.vendorID,
+                              uint32_t(device_properties.driverID));
+  const uint32_t effective_push_descriptor_driver_id =
+      (!is_proprietary_mali && device_properties.isPanvk)
+          ? kVkDriverIdMesaPanvk
+          : uint32_t(device_properties.driverID);
+  const draw_cuts::PushDescriptorPolicyResult push_descriptor_policy =
+      draw_cuts::EvaluatePushDescriptorPolicy(
+          cvars::vulkan_use_push_descriptors && !use_descriptor_buffer_,
+          vulkan_device->extensions().ext_KHR_push_descriptor,
+          dfn.vkCmdPushDescriptorSetKHR != nullptr, device_properties.vendorID,
+          effective_push_descriptor_driver_id,
+          device_properties.maxPushDescriptors,
+          SpirvShaderTranslator::kConstantBufferCount);
+  use_push_descriptors_ = !use_descriptor_buffer_ && push_descriptor_policy.enabled;
+  max_push_descriptors_ =
+      use_push_descriptors_ ? push_descriptor_policy.clamped_max_push_descriptors
+                            : 0;
+  // Dynamic constant buffers capability gate, resolved once before the
+  // constants layout is created and held constant for the device lifetime.
+  // Disabled when use_descriptor_buffer_ is true (VUID-08000 forbids
+  // UNIFORM_BUFFER_DYNAMIC in descriptor buffers) and when push descriptors are
+  // active (VUID-00280).
+  use_dynamic_constants_ =
+      !use_descriptor_buffer_ && !use_push_descriptors_ &&
+      (cvars::vulkan_dynamic_constant_buffers ||
+       (cvars::vulkan_dynamic_constant_buffers_turnip &&
+        device_properties.driverID == VK_DRIVER_ID_MESA_TURNIP)) &&
+      device_properties.driverID != VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
+      device_properties.maxDescriptorSetUniformBuffersDynamic >=
+          SpirvShaderTranslator::kConstantBufferCount;
+  if (use_descriptor_buffer_) {
+    XELOGI("Vulkan: constant buffers bound via VK_EXT_descriptor_buffer (BDA)");
+  } else if (use_push_descriptors_) {
+    XELOGI(
+        "Vulkan: constant buffers bound via VK_KHR_push_descriptor "
+        "(clamped maxPushDescriptors={})",
+        max_push_descriptors_);
+  } else {
+    XELOGI("Vulkan: constant buffers bound as {} uniform buffers",
+           use_dynamic_constants_ ? "dynamic" : "plain");
+  }
+  const VkDescriptorType constants_descriptor_type =
+      use_dynamic_constants_ ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                             : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  VkDescriptorSetLayoutBinding descriptor_set_layout_bindings_constants
+      [SpirvShaderTranslator::kConstantBufferCount] = {};
+  for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
+    VkDescriptorSetLayoutBinding& constants_binding =
+        descriptor_set_layout_bindings_constants[i];
+    constants_binding.binding = i;
+    constants_binding.descriptorType = constants_descriptor_type;
+    constants_binding.descriptorCount = 1;
+    constants_binding.pImmutableSamplers = nullptr;
+  }
+  descriptor_set_layout_bindings_constants
+      [SpirvShaderTranslator::kConstantBufferSystem]
+          .stageFlags =
+      // Visible to the vertex/domain stages for user clip planes and to the
+      // control/eval/vertex stages for tessellation, plus the usual guest
+      // stages.
+      guest_shader_stages | guest_shader_vertex_stages_ |
+      (device_properties.tessellationShader
+           ? (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+              VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+           : 0) |
+      (device_properties.geometryShader ? VK_SHADER_STAGE_GEOMETRY_BIT : 0);
+  descriptor_set_layout_bindings_constants
+      [SpirvShaderTranslator::kConstantBufferFloatVertex]
+          .stageFlags = guest_shader_vertex_stages_;
+  descriptor_set_layout_bindings_constants
+      [SpirvShaderTranslator::kConstantBufferFloatPixel]
+          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  descriptor_set_layout_bindings_constants
+      [SpirvShaderTranslator::kConstantBufferBoolLoop]
+          .stageFlags = guest_shader_stages;
+  descriptor_set_layout_bindings_constants
+      [SpirvShaderTranslator::kConstantBufferFetch]
+          .stageFlags = guest_shader_stages;
+  descriptor_set_layout_create_info.flags =
+      guest_dbuf_layout_flag |
+      (use_push_descriptors_
+           ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR
+           : 0);
+  descriptor_set_layout_create_info.bindingCount =
+      uint32_t(xe::countof(descriptor_set_layout_bindings_constants));
+  descriptor_set_layout_create_info.pBindings =
+      descriptor_set_layout_bindings_constants;
+  if (dfn.vkCreateDescriptorSetLayout(
+          device, &descriptor_set_layout_create_info, nullptr,
+          &descriptor_set_layout_constants_) != VK_SUCCESS) {
+    XELOGE(
+        "Failed to create a Vulkan descriptor set layout for guest draw "
+        "constant buffers");
+    return false;
+  }
+  descriptor_set_layout_create_info.flags = 0;
+  sysconst_dirty_tracker_.InvalidateAll();
+  sysconst_memo_.valid = false;
+
+  // Shared memory, EDRAM, and ZPD FSI counter descriptor set layout.
   VkDescriptorSetLayoutBinding
       shared_memory_and_edram_descriptor_set_layout_bindings[3];
   shared_memory_and_edram_descriptor_set_layout_bindings[0].binding = 0;
@@ -1686,7 +1824,8 @@ bool VulkanCommandProcessor::SetupContext() {
   shared_memory_and_edram_descriptor_set_layout_create_info.sType =
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
   shared_memory_and_edram_descriptor_set_layout_create_info.pNext = nullptr;
-  shared_memory_and_edram_descriptor_set_layout_create_info.flags = 0;
+  shared_memory_and_edram_descriptor_set_layout_create_info.flags =
+      guest_dbuf_layout_flag;
   shared_memory_and_edram_descriptor_set_layout_create_info.pBindings =
       shared_memory_and_edram_descriptor_set_layout_bindings;
   if (edram_fragment_shader_interlock) {
@@ -1725,6 +1864,65 @@ bool VulkanCommandProcessor::SetupContext() {
     return false;
   }
 
+  if (use_descriptor_buffer_) {
+    dfn.vkGetDescriptorSetLayoutSizeEXT(
+        device, descriptor_set_layout_shared_memory_and_edram_,
+        &dbuf_set0_size_);
+    dfn.vkGetDescriptorSetLayoutBindingOffsetEXT(
+        device, descriptor_set_layout_shared_memory_and_edram_, 0,
+        &dbuf_set0_binding0_offset_);
+    dfn.vkGetDescriptorSetLayoutSizeEXT(device,
+                                        descriptor_set_layout_constants_,
+                                        &dbuf_set1_size_);
+    for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
+      dfn.vkGetDescriptorSetLayoutBindingOffsetEXT(
+          device, descriptor_set_layout_constants_, i,
+          &dbuf_set1_binding_offsets_[i]);
+    }
+    const VkDeviceSize align =
+        device_properties.descriptorBufferOffsetAlignment;
+    if (!descriptor_buffer_resource_.ring.Initialize(
+            descriptor_buffer_resource_.size, align, dbuf_set0_size_) ||
+        !descriptor_buffer_sampler_.ring.Initialize(
+            descriptor_buffer_sampler_.size, align, 0)) {
+      XELOGE(
+          "Vulkan: Failed to initialize descriptor buffer rings "
+          "(set0={}, set1={}, align={})",
+          uint64_t(dbuf_set0_size_), uint64_t(dbuf_set1_size_),
+          uint64_t(align));
+      return false;
+    }
+    // Write static Set 0 (SharedMemory storage buffer descriptors) once at
+    // offset 0 of Buffer 0.
+    std::memset(descriptor_buffer_resource_.mapping, 0,
+                size_t(descriptor_buffer_resource_.ring.reserved_prefix()));
+    const VkDeviceAddress shared_mem_bda =
+        shared_memory_->buffer_device_address();
+    const uint32_t shared_memory_binding_range =
+        SharedMemory::kBufferSize >> shared_memory_binding_count_log2;
+    for (uint32_t i = 0; i < shared_memory_binding_count; ++i) {
+      VkDescriptorAddressInfoEXT addr_info = {
+          VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT};
+      addr_info.address = shared_mem_bda + VkDeviceSize(i) * shared_memory_binding_range;
+      addr_info.range = shared_memory_binding_range;
+      addr_info.format = VK_FORMAT_UNDEFINED;
+      VkDescriptorGetInfoEXT get_info = {
+          VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+      get_info.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      get_info.data.pStorageBuffer = &addr_info;
+      dfn.vkGetDescriptorEXT(
+          device, &get_info, dbuf_ssbo_descriptor_size_,
+          descriptor_buffer_resource_.mapping + dbuf_set0_binding0_offset_ +
+              VkDeviceSize(i) * dbuf_ssbo_descriptor_size_);
+    }
+    FlushDescriptorBuffersIfNonCoherent();
+    current_dbuf_set_offsets_[SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = 0;
+    current_dbuf_set_valid_[SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = true;
+    shared_memory_and_edram_descriptor_pool_ = VK_NULL_HANDLE;
+    shared_memory_and_edram_descriptor_set_ = VK_NULL_HANDLE;
+    shared_memory_host_and_edram_descriptor_set_ = VK_NULL_HANDLE;
+  }
+
   pipeline_cache_ = std::make_unique<VulkanPipelineCache>(
       *this, *register_file_, *render_target_cache_,
       guest_shader_vertex_stages_);
@@ -1761,6 +1959,7 @@ bool VulkanCommandProcessor::SetupContext() {
     }
   }
 
+  if (!use_descriptor_buffer_) {
   // Shared memory, EDRAM, and ZPD FSI counter common bindings. A second set
   // (binding 0 -> host-imported buffer) is allocated for memexport routing when
   // the host buffer is available.
@@ -1893,6 +2092,7 @@ bool VulkanCommandProcessor::SetupContext() {
         shared_memory_host_and_edram_descriptor_set_,
         shared_memory_->host_buffer());
   }
+  }  // !use_descriptor_buffer_
   if (edram_fragment_shader_interlock) {
     zpd_fsi_counter_descriptor_buffer_ = zpd_fsi_counter_sink_buffer_;
     zpd_fsi_counter_descriptor_range_ = zpd_fsi_counter_sink_range;
@@ -2937,6 +3137,20 @@ void VulkanCommandProcessor::ShutdownContext() {
                                      nullptr);
   }
   descriptor_set_layouts_textures_.clear();
+  descriptor_buffer_texture_layouts_.clear();
+  DestroyDescriptorBuffers();
+  use_descriptor_buffer_ = false;
+  descriptor_buffers_bound_in_submission_ = false;
+  dbuf_sampler_blob_cache_.clear();
+  dbuf_sampler_blob_cache_gen_ = UINT64_MAX;
+  dbuf_image_blob_cache_.clear();
+  dbuf_image_blob_cache_gen_ = UINT64_MAX;
+  texture_set_dbuf_reuse_.clear();
+  texture_set_dbuf_reuse_submission_ = UINT64_MAX;
+  std::memset(current_dbuf_set_offsets_, 0, sizeof(current_dbuf_set_offsets_));
+  std::memset(current_dbuf_set_valid_, 0, sizeof(current_dbuf_set_valid_));
+  std::memset(current_constant_buffer_addresses_, 0,
+              sizeof(current_constant_buffer_addresses_));
 
   ui::vulkan::util::DestroyAndNullHandle(
       dfn.vkDestroyDescriptorSetLayout, device,
@@ -5736,8 +5950,12 @@ void VulkanCommandProcessor::AddToMemExportBatch(
                   batch.fetch_decoded == fetch_decoded &&
                   batch.size < batch.capacity;
   for (uint32_t i = 0; joinable && i < set_count; ++i) {
-    joinable = i == SpirvShaderTranslator::kDescriptorSetConstants ||
-               batch.sets[i] == current_graphics_descriptor_sets_[i];
+    if (i == SpirvShaderTranslator::kDescriptorSetConstants) {
+      continue;
+    }
+    joinable = use_descriptor_buffer_
+                   ? (batch.dbuf_set_offsets[i] == current_dbuf_set_offsets_[i])
+                   : (batch.sets[i] == current_graphics_descriptor_sets_[i]);
   }
   auto overlaps_batch_exports = [&](uint32_t base_bytes, uint32_t size_bytes) {
     if (!size_bytes) {
@@ -5785,6 +6003,8 @@ void VulkanCommandProcessor::AddToMemExportBatch(
     batch.fetch_decoded = fetch_decoded;
     std::memcpy(batch.sets, current_graphics_descriptor_sets_,
                 sizeof(VkDescriptorSet) * set_count);
+    std::memcpy(batch.dbuf_set_offsets, current_dbuf_set_offsets_,
+                sizeof(VkDeviceSize) * set_count);
     batch.float_stride =
         SpirvShaderTranslator::MemExportBatchStrideFloat(float_constant_count);
     batch.fetch_stride =
@@ -5876,6 +6096,8 @@ void VulkanCommandProcessor::FlushMemExportBatch() {
       vulkan_device->properties().minUniformBufferOffsetAlignment;
   VkDescriptorBufferInfo
       buffer_infos[SpirvShaderTranslator::kConstantBufferCount] = {};
+  VkDeviceAddress
+      buffer_addresses[SpirvShaderTranslator::kConstantBufferCount] = {};
   struct Part {
     uint32_t constant_buffer;
     const std::vector<uint8_t>* data;
@@ -5897,7 +6119,7 @@ void VulkanCommandProcessor::FlushMemExportBatch() {
     VkDescriptorBufferInfo& info = buffer_infos[part.constant_buffer];
     uint8_t* mapping = uniform_buffer_pool_->Request(
         frame_current_, size, size_t(uniform_buffer_alignment), info.buffer,
-        info.offset);
+        info.offset, 0, &buffer_addresses[part.constant_buffer]);
     if (!mapping) {
       constants_written = false;
       break;
@@ -5911,16 +6133,57 @@ void VulkanCommandProcessor::FlushMemExportBatch() {
       buffer_infos[SpirvShaderTranslator::kConstantBufferFloatPixel];
   pixel_info = current_constant_buffer_infos_
       [SpirvShaderTranslator::kConstantBufferFloatPixel];
-  if (pixel_info.buffer == VK_NULL_HANDLE) {
+  VkDeviceAddress& pixel_addr =
+      buffer_addresses[SpirvShaderTranslator::kConstantBufferFloatPixel];
+  pixel_addr = current_constant_buffer_addresses_
+      [SpirvShaderTranslator::kConstantBufferFloatPixel];
+  if (pixel_info.buffer == VK_NULL_HANDLE ||
+      (use_descriptor_buffer_ && !pixel_addr)) {
     uint8_t* dummy_map = uniform_buffer_pool_->Request(
         frame_current_, sizeof(float) * 4, size_t(uniform_buffer_alignment),
-        pixel_info.buffer, pixel_info.offset);
+        pixel_info.buffer, pixel_info.offset, 0, &pixel_addr);
     if (dummy_map) {
       std::memset(dummy_map, 0, sizeof(float) * 4);
       pixel_info.range = sizeof(float) * 4;
     } else {
       constants_written = false;
     }
+  }
+
+  if (use_descriptor_buffer_) {
+    VkDeviceSize batch_set1_offset = 0;
+    if (constants_written &&
+        WriteConstantDescriptorBufferSet(buffer_addresses, buffer_infos,
+                                         batch_set1_offset)) {
+      BindExternalComputePipeline(batch.pipeline);
+      EnsureDescriptorBuffersBound();
+      uint32_t buffer_indices[SpirvShaderTranslator::kDescriptorSetCount] = {
+          0, 0, 1, 1};
+      VkDeviceSize offsets[SpirvShaderTranslator::kDescriptorSetCount] = {
+          0, batch_set1_offset,
+          batch.dbuf_set_offsets
+              [SpirvShaderTranslator::kDescriptorSetTexturesVertex],
+          batch.dbuf_set_offsets
+              [SpirvShaderTranslator::kDescriptorSetTexturesPixel]};
+      deferred_command_buffer().CmdVkSetDescriptorBufferOffsetsEXT(
+          VK_PIPELINE_BIND_POINT_COMPUTE, batch.layout, 0, batch.set_count,
+          buffer_indices, offsets);
+      constexpr uint32_t kMemExportComputeGroupSize = 64;
+      deferred_command_buffer().CmdVkDispatch(
+          (batch.max_vertex_count + (kMemExportComputeGroupSize - 1)) /
+              kMemExportComputeGroupSize,
+          batch.size, 1);
+      ++submission_in_progress_.dispatch_count;
+      PushMemexportAfterBarrier();
+      ++memexport_batch_dispatches_;
+    } else {
+      XELOGE("Memexport batch: failed to write descriptor buffer for {} draws",
+             batch.size);
+    }
+    batch.size = 0;
+    batch.exported_ranges.clear();
+    memexport_batch_flushing_ = false;
+    return;
   }
 
   if (use_push_descriptors_) {
@@ -6775,7 +7038,10 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(
   descriptor_set_layout_create_info.sType =
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
   descriptor_set_layout_create_info.pNext = nullptr;
-  descriptor_set_layout_create_info.flags = 0;
+  descriptor_set_layout_create_info.flags =
+      use_descriptor_buffer_
+          ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+          : 0;
   descriptor_set_layout_create_info.bindingCount = uint32_t(binding_count);
   descriptor_set_layout_create_info.pBindings =
       descriptor_set_layout_bindings_.data();
@@ -6784,6 +7050,19 @@ VkDescriptorSetLayout VulkanCommandProcessor::GetTextureDescriptorSetLayout(
           device, &descriptor_set_layout_create_info, nullptr,
           &texture_descriptor_set_layout) != VK_SUCCESS) {
     return VK_NULL_HANDLE;
+  }
+  if (use_descriptor_buffer_) {
+    DescriptorBufferTextureLayoutInfo layout_info;
+    dfn.vkGetDescriptorSetLayoutSizeEXT(device, texture_descriptor_set_layout,
+                                        &layout_info.size);
+    layout_info.binding_offsets.resize(binding_count);
+    for (size_t i = 0; i < binding_count; ++i) {
+      dfn.vkGetDescriptorSetLayoutBindingOffsetEXT(
+          device, texture_descriptor_set_layout, uint32_t(i),
+          &layout_info.binding_offsets[i]);
+    }
+    descriptor_buffer_texture_layouts_.emplace(texture_descriptor_set_layout_key,
+                                               std::move(layout_info));
   }
   descriptor_set_layouts_textures_.emplace(texture_descriptor_set_layout_key,
                                            texture_descriptor_set_layout);
@@ -6870,6 +7149,31 @@ VulkanCommandProcessor::GetPipelineLayout(size_t texture_count_pixel,
         texture_count_pixel, texture_count_vertex);
     return nullptr;
   }
+  const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_vertex =
+      nullptr;
+  const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_pixel = nullptr;
+  if (use_descriptor_buffer_) {
+    if (texture_count_vertex || sampler_count_vertex) {
+      TextureDescriptorSetLayoutKey key;
+      key.texture_count = uint32_t(texture_count_vertex);
+      key.sampler_count = uint32_t(sampler_count_vertex);
+      key.is_vertex = 1;
+      auto it = descriptor_buffer_texture_layouts_.find(key);
+      if (it != descriptor_buffer_texture_layouts_.end()) {
+        dbuf_layout_textures_vertex = &it->second;
+      }
+    }
+    if (texture_count_pixel || sampler_count_pixel) {
+      TextureDescriptorSetLayoutKey key;
+      key.texture_count = uint32_t(texture_count_pixel);
+      key.sampler_count = uint32_t(sampler_count_pixel);
+      key.is_vertex = 0;
+      auto it = descriptor_buffer_texture_layouts_.find(key);
+      if (it != descriptor_buffer_texture_layouts_.end()) {
+        dbuf_layout_textures_pixel = &it->second;
+      }
+    }
+  }
   auto emplaced_pair = pipeline_layouts_.emplace(
       std::piecewise_construct, std::forward_as_tuple(pipeline_layout_key),
       std::forward_as_tuple(
@@ -6878,7 +7182,8 @@ VulkanCommandProcessor::GetPipelineLayout(size_t texture_count_pixel,
           descriptor_set_layout_textures_vertex,
           descriptor_set_layout_textures_pixel, uint32_t(texture_count_vertex),
           uint32_t(sampler_count_vertex), uint32_t(texture_count_pixel),
-          uint32_t(sampler_count_pixel)));
+          uint32_t(sampler_count_pixel), dbuf_layout_textures_vertex,
+          dbuf_layout_textures_pixel));
   // unordered_map insertion doesn't invalidate element references.
   return &emplaced_pair.first->second;
 }
@@ -6911,6 +7216,10 @@ VkPipeline VulkanCommandProcessor::GetMemExportComputePipeline(
       VkComputePipelineCreateInfo pipeline_create_info = {};
       pipeline_create_info.sType =
           VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+      pipeline_create_info.flags =
+          use_descriptor_buffer_
+              ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+              : 0;
       pipeline_create_info.stage.sType =
           VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
       pipeline_create_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -7057,9 +7366,19 @@ void VulkanCommandProcessor::BindExternalGraphicsPipeline(
   current_guest_graphics_pipeline_replay_wait_ms_ = 0;
   current_guest_graphics_pipeline_layout_ = VK_NULL_HANDLE;
   current_shader_objects_bound_ = false;
+  if (use_descriptor_buffer_) {
+    descriptor_buffers_bound_in_submission_ = false;
+    current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+  }
 }
 
 void VulkanCommandProcessor::BindExternalComputePipeline(VkPipeline pipeline) {
+  if (use_descriptor_buffer_) {
+    // Internal compute passes bind traditional VkDescriptorSets, which
+    // disturbs vkCmdBindDescriptorBuffersEXT state across the command buffer.
+    descriptor_buffers_bound_in_submission_ = false;
+    current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+  }
   if (current_external_compute_pipeline_ == pipeline) {
     return;
   }
@@ -7525,6 +7844,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       !cvars::vulkan_placeholder_pipelines;
   for (uint32_t i = 0; i < 2; ++i) {
     if (!BeginSubmission(true)) {
+      return false;
+    }
+    if (use_descriptor_buffer_ && !EnsureDescriptorBufferHeadroomBeforeDraw()) {
       return false;
     }
 
@@ -8417,10 +8739,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     }
     const bool defer_bind_to_replay =
         bind_on_replay && current_pipeline == VK_NULL_HANDLE;
+    const bool replay_expedite_deferred_bind =
+        (defer_bind_to_replay && replay_expedite_pipeline);
     if (draw_cuts::ShouldEmitDeferredPipelineBind(
             current_shader_objects_bound_,
             current_guest_graphics_pipeline_ != &pipeline->pipeline,
-            bind_on_replay, defer_bind_to_replay, replay_expedite_pipeline,
+            bind_on_replay, defer_bind_to_replay, replay_expedite_deferred_bind,
             replay_wait_ms, current_guest_graphics_pipeline_replay_wait_ms_,
             current_guest_graphics_pipeline_handle_ != VK_NULL_HANDLE,
             current_guest_graphics_pipeline_handle_ != current_pipeline)) {
@@ -8428,7 +8752,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
           VK_PIPELINE_BIND_POINT_GRAPHICS, current_pipeline,
           defer_bind_to_replay ? pipeline : nullptr,
           defer_bind_to_replay ? replay_wait_ms : 0,
-          defer_bind_to_replay ? replay_expedite_pipeline : false);
+          replay_expedite_deferred_bind);
       if (defer_bind_to_replay) {
         current_submission_has_deferred_pipelines_ = true;
       }
@@ -8659,18 +8983,25 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     // changed. Both sets are pre-written, so the values-up-to-date bits stay
     // set (never cleared here - the flush asserts on them); only the bound-set
     // tracking is touched.
-    VkDescriptorSet shared_memory_set =
-        route_to_host ? shared_memory_host_and_edram_descriptor_set_
-                      : shared_memory_and_edram_descriptor_set_;
-    if (current_graphics_descriptor_sets_
-            [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] !=
-        shared_memory_set) {
-      current_graphics_descriptor_sets_
-          [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] =
-              shared_memory_set;
-      current_graphics_descriptor_sets_bound_up_to_date_ &=
-          ~(UINT32_C(1)
-            << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram);
+    if (use_descriptor_buffer_) {
+      current_dbuf_set_offsets_
+          [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = 0;
+      current_dbuf_set_valid_
+          [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = true;
+    } else {
+      VkDescriptorSet shared_memory_set =
+          route_to_host ? shared_memory_host_and_edram_descriptor_set_
+                        : shared_memory_and_edram_descriptor_set_;
+      if (current_graphics_descriptor_sets_
+              [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] !=
+          shared_memory_set) {
+        current_graphics_descriptor_sets_
+            [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] =
+                shared_memory_set;
+        current_graphics_descriptor_sets_bound_up_to_date_ &=
+            ~(UINT32_C(1)
+              << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram);
+      }
     }
     // Populate VK_KHR_buffer_device_address base pointer for shared memory from
     // the static address cached at VulkanSharedMemory::Initialize().
@@ -9151,7 +9482,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         SubmitBarriers(true);
         EndRenderPass();
         BindExternalComputePipeline(memexport_pipeline);
-        if (use_push_descriptors_) {
+        if (use_descriptor_buffer_) {
+          EnsureDescriptorBuffersBound();
+          uint32_t memexport_buffer_indices
+              [SpirvShaderTranslator::kDescriptorSetCount] = {0, 0, 1, 1};
+          deferred_command_buffer().CmdVkSetDescriptorBufferOffsetsEXT(
+              VK_PIPELINE_BIND_POINT_COMPUTE, memexport_pipeline_layout, 0,
+              memexport_set_count, memexport_buffer_indices,
+              current_dbuf_set_offsets_);
+        } else if (use_push_descriptors_) {
           deferred_command_buffer().CmdVkBindDescriptorSets(
               VK_PIPELINE_BIND_POINT_COMPUTE, memexport_pipeline_layout, 0, 1,
               current_graphics_descriptor_sets_, 0, nullptr);
@@ -11416,9 +11755,12 @@ void VulkanCommandProcessor::CheckSubmissionCompletionAndDeviceLoss(
 
   texture_cache_->CompletedSubmissionUpdated(completed_submission);
 
-  // Reclaim descriptor pools that the GPU has finished using.
+  // Reclaim descriptor pools and descriptor buffer rings finished on the GPU.
   if (resolve_downscale_descriptor_pool_chain_) {
     resolve_downscale_descriptor_pool_chain_->Reclaim(completed_submission);
+  }
+  if (use_descriptor_buffer_) {
+    ReclaimDescriptorBuffers(completed_submission);
   }
 
   PumpQueryResolves();
@@ -11598,6 +11940,27 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     current_guest_graphics_pipeline_layout_ = nullptr;
     current_graphics_descriptor_sets_bound_up_to_date_ = 0;
     current_index_buffer_ = VK_NULL_HANDLE;
+    if (use_descriptor_buffer_) {
+      // Every non-static descriptor buffer slice referenced by a submission is
+      // allocated inside that same submission so reclaiming earlier submissions
+      // can never overwrite live offsets of this submission.
+      descriptor_buffers_bound_in_submission_ = false;
+      texture_set_dbuf_reuse_.clear();
+      texture_set_dbuf_reuse_submission_ = GetCurrentSubmission();
+      current_graphics_descriptor_set_values_up_to_date_ =
+          UINT32_C(1)
+          << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram;
+      current_texture_descriptor_set_hash_valid_vertex_ = false;
+      current_texture_descriptor_set_hash_valid_pixel_ = false;
+      current_dbuf_set_offsets_
+          [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = 0;
+      current_dbuf_set_valid_
+          [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = true;
+      for (uint32_t s = 1; s < SpirvShaderTranslator::kDescriptorSetCount; ++s) {
+        current_dbuf_set_offsets_[s] = 0;
+        current_dbuf_set_valid_[s] = false;
+      }
+    }
 
     primitive_processor_->BeginSubmission();
 
@@ -12370,6 +12733,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     shared_memory_->EndSubmission();
 
     uniform_buffer_pool_->FlushWrites();
+    if (use_descriptor_buffer_) {
+      FlushDescriptorBuffersIfNonCoherent();
+    }
 
     // Can't cross command buffer boundaries. Close the active segment first.
     CloseQuerySegment();
@@ -12424,6 +12790,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       if (resolve_downscale_descriptor_pool_chain_) {
         resolve_downscale_descriptor_pool_chain_->EndSubmission(
             submission_index);
+      }
+      if (use_descriptor_buffer_) {
+        SealDescriptorBuffersForSubmission(submission_index);
       }
 
       SubmissionWork submission_work = submission_work_;
@@ -12706,6 +13075,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
         resolve_downscale_descriptor_pool_chain_->EndSubmission(
             submission_index);
       }
+      if (use_descriptor_buffer_) {
+        SealDescriptorBuffersForSubmission(submission_index);
+      }
 
       submission_open_ = false;
       current_submission_has_deferred_pipelines_ = false;
@@ -12801,6 +13173,15 @@ void VulkanCommandProcessor::ClearTransientDescriptorPools() {
   current_texture_descriptor_set_hash_valid_pixel_ = false;
   texture_set_frame_reuse_.clear();
   texture_set_frame_reuse_frame_ = UINT64_MAX;
+  texture_set_dbuf_reuse_.clear();
+  texture_set_dbuf_reuse_submission_ = UINT64_MAX;
+  dbuf_sampler_blob_cache_.clear();
+  dbuf_sampler_blob_cache_gen_ = UINT64_MAX;
+  dbuf_image_blob_cache_.clear();
+  dbuf_image_blob_cache_gen_ = UINT64_MAX;
+  for (uint32_t s = 1; s < SpirvShaderTranslator::kDescriptorSetCount; ++s) {
+    current_dbuf_set_valid_[s] = false;
+  }
 
   constants_transient_descriptors_free_.clear();
   constants_transient_descriptors_used_.clear();
@@ -14009,7 +14390,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
           [SpirvShaderTranslator::kConstantBufferSystem];
       uint8_t* mapping = uniform_buffer_pool_->Request(
           frame_current_, sizeof(SpirvShaderTranslator::SystemConstants),
-          uniform_buffer_alignment, buffer_info.buffer, buffer_info.offset);
+          uniform_buffer_alignment, buffer_info.buffer, buffer_info.offset, 0,
+          &current_constant_buffer_addresses_
+              [SpirvShaderTranslator::kConstantBufferSystem]);
       if (!mapping) {
         return false;
       }
@@ -14041,7 +14424,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
                                      : float_constants_size;
       uint8_t* mapping = uniform_buffer_pool_->Request(
           frame_current_, float_constants_size, uniform_buffer_alignment,
-          buffer_info.buffer, buffer_info.offset, float_constants_range);
+          buffer_info.buffer, buffer_info.offset, float_constants_range,
+          &current_constant_buffer_addresses_
+              [SpirvShaderTranslator::kConstantBufferFloatVertex]);
       if (!mapping) {
         return false;
       }
@@ -14069,7 +14454,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
                                      : float_constants_size;
       uint8_t* mapping = uniform_buffer_pool_->Request(
           frame_current_, float_constants_size, uniform_buffer_alignment,
-          buffer_info.buffer, buffer_info.offset, float_constants_range);
+          buffer_info.buffer, buffer_info.offset, float_constants_range,
+          &current_constant_buffer_addresses_
+              [SpirvShaderTranslator::kConstantBufferFloatPixel]);
       if (!mapping) {
         return false;
       }
@@ -14088,7 +14475,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       constexpr size_t kBoolLoopConstantsSize = sizeof(uint32_t) * (8 + 32);
       uint8_t* mapping = uniform_buffer_pool_->Request(
           frame_current_, kBoolLoopConstantsSize, uniform_buffer_alignment,
-          buffer_info.buffer, buffer_info.offset);
+          buffer_info.buffer, buffer_info.offset, 0,
+          &current_constant_buffer_addresses_
+              [SpirvShaderTranslator::kConstantBufferBoolLoop]);
       if (!mapping) {
         return false;
       }
@@ -14113,7 +14502,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
           (fetch_constants_decoded ? kFetchConstantsDecodedSize : 0);
       uint8_t* mapping = uniform_buffer_pool_->Request(
           frame_current_, fetch_constants_buffer_size,
-          uniform_buffer_alignment, buffer_info.buffer, buffer_info.offset);
+          uniform_buffer_alignment, buffer_info.buffer, buffer_info.offset, 0,
+          &current_constant_buffer_addresses_
+              [SpirvShaderTranslator::kConstantBufferFetch]);
       if (!mapping) {
         return false;
       }
@@ -14447,81 +14838,149 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
     return false;
   }
   // vulkan_texture_descriptor_set_frame_reuse: a set written earlier in the
-  // frame with the same content (the hash covers the layout, images and
-  // samplers) is bound instead of writing a new one. Sets written in the frame
-  // go back to the free list only once it completes; the map is dropped at
-  // every frame and pool reset.
+  // frame (or current submission for VK_EXT_descriptor_buffer) with the same
+  // content (the hash covers the layout, images and samplers) is bound instead
+  // of writing a new one.
   if (cvars::vulkan_cache_texture_descriptors &&
       !cvars::vulkan_texture_descriptor_reuse_edge &&
       cvars::vulkan_texture_descriptor_set_frame_reuse &&
       (write_vertex_textures || write_pixel_textures)) {
-    if (texture_set_frame_reuse_frame_ != frame_current_) {
-      texture_set_frame_reuse_.clear();
-      texture_set_frame_reuse_frame_ = frame_current_;
-    }
-    if (write_vertex_textures) {
-      auto it = texture_set_frame_reuse_.find(texture_set_hash_vertex);
-      if (it != texture_set_frame_reuse_.end()) {
-        write_vertex_textures = false;
-        current_graphics_descriptor_sets_
-            [SpirvShaderTranslator::kDescriptorSetTexturesVertex] = it->second;
-        current_graphics_descriptor_set_values_up_to_date_ |=
-            UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex;
-        current_textures_vertex_shader_ = vertex_shader;
-        current_written_samplers_vertex_ = current_samplers_vertex_;
-        current_texture_descriptor_set_hash_vertex_ = texture_set_hash_vertex;
-        current_texture_descriptor_set_hash_valid_vertex_ = true;
-        current_texture_set_usage_gen_vertex_ =
-            texture_cache_->texture_usage_generation();
-        current_texture_set_sampler_gen_vertex_ =
-            texture_cache_->sampler_destroy_generation();
-        current_texture_set_3d_to_2d_vertex_ = cvars::gpu_3d_to_2d_texture;
-        if (vertex_bindings_ready && !interpreter_placeholder) {
-          texture_cache_->ResetTextureBindingsChangedVertex(
-              vertex_shader->GetUsedTextureMaskAfterTranslation());
-        }
-        ++vk_frame_sync_stats_.texture_set_reuses;
+    if (use_descriptor_buffer_) {
+      const uint64_t sub_now = GetCurrentSubmission();
+      if (texture_set_dbuf_reuse_submission_ != sub_now) {
+        texture_set_dbuf_reuse_.clear();
+        texture_set_dbuf_reuse_submission_ = sub_now;
       }
-    }
-    if (write_pixel_textures) {
-      auto it = texture_set_frame_reuse_.find(texture_set_hash_pixel);
-      if (it != texture_set_frame_reuse_.end()) {
-        write_pixel_textures = false;
-        current_graphics_descriptor_sets_
-            [SpirvShaderTranslator::kDescriptorSetTexturesPixel] = it->second;
-        current_graphics_descriptor_set_values_up_to_date_ |=
-            UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel;
-        current_textures_pixel_shader_ = pixel_shader;
-        current_written_samplers_pixel_ = current_samplers_pixel_;
-        current_texture_descriptor_set_hash_pixel_ = texture_set_hash_pixel;
-        current_texture_descriptor_set_hash_valid_pixel_ = true;
-        current_texture_set_usage_gen_pixel_ =
-            texture_cache_->texture_usage_generation();
-        current_texture_set_sampler_gen_pixel_ =
-            texture_cache_->sampler_destroy_generation();
-        current_texture_set_3d_to_2d_pixel_ = cvars::gpu_3d_to_2d_texture;
-        if (pixel_shader && pixel_bindings_ready && !placeholder_pixel_shader) {
-          texture_cache_->ResetTextureBindingsChangedPixel(
-              pixel_shader->GetUsedTextureMaskAfterTranslation());
+      if (write_vertex_textures) {
+        auto it = texture_set_dbuf_reuse_.find(texture_set_hash_vertex);
+        if (it != texture_set_dbuf_reuse_.end()) {
+          write_vertex_textures = false;
+          current_dbuf_set_offsets_
+              [SpirvShaderTranslator::kDescriptorSetTexturesVertex] = it->second;
+          current_dbuf_set_valid_
+              [SpirvShaderTranslator::kDescriptorSetTexturesVertex] = true;
+          current_graphics_descriptor_set_values_up_to_date_ |=
+              UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex;
+          current_textures_vertex_shader_ = vertex_shader;
+          current_written_samplers_vertex_ = current_samplers_vertex_;
+          current_texture_descriptor_set_hash_vertex_ = texture_set_hash_vertex;
+          current_texture_descriptor_set_hash_valid_vertex_ = true;
+          current_texture_set_usage_gen_vertex_ =
+              texture_cache_->texture_usage_generation();
+          current_texture_set_sampler_gen_vertex_ =
+              texture_cache_->sampler_destroy_generation();
+          current_texture_set_3d_to_2d_vertex_ = cvars::gpu_3d_to_2d_texture;
+          if (vertex_bindings_ready && !interpreter_placeholder) {
+            texture_cache_->ResetTextureBindingsChangedVertex(
+                vertex_shader->GetUsedTextureMaskAfterTranslation());
+          }
+          ++vk_frame_sync_stats_.texture_set_reuses;
         }
-        ++vk_frame_sync_stats_.texture_set_reuses;
+      }
+      if (write_pixel_textures) {
+        auto it = texture_set_dbuf_reuse_.find(texture_set_hash_pixel);
+        if (it != texture_set_dbuf_reuse_.end()) {
+          write_pixel_textures = false;
+          current_dbuf_set_offsets_
+              [SpirvShaderTranslator::kDescriptorSetTexturesPixel] = it->second;
+          current_dbuf_set_valid_
+              [SpirvShaderTranslator::kDescriptorSetTexturesPixel] = true;
+          current_graphics_descriptor_set_values_up_to_date_ |=
+              UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel;
+          current_textures_pixel_shader_ = pixel_shader;
+          current_written_samplers_pixel_ = current_samplers_pixel_;
+          current_texture_descriptor_set_hash_pixel_ = texture_set_hash_pixel;
+          current_texture_descriptor_set_hash_valid_pixel_ = true;
+          current_texture_set_usage_gen_pixel_ =
+              texture_cache_->texture_usage_generation();
+          current_texture_set_sampler_gen_pixel_ =
+              texture_cache_->sampler_destroy_generation();
+          current_texture_set_3d_to_2d_pixel_ = cvars::gpu_3d_to_2d_texture;
+          if (pixel_shader && pixel_bindings_ready && !placeholder_pixel_shader) {
+            texture_cache_->ResetTextureBindingsChangedPixel(
+                pixel_shader->GetUsedTextureMaskAfterTranslation());
+          }
+          ++vk_frame_sync_stats_.texture_set_reuses;
+        }
+      }
+    } else {
+      if (texture_set_frame_reuse_frame_ != frame_current_) {
+        texture_set_frame_reuse_.clear();
+        texture_set_frame_reuse_frame_ = frame_current_;
+      }
+      if (write_vertex_textures) {
+        auto it = texture_set_frame_reuse_.find(texture_set_hash_vertex);
+        if (it != texture_set_frame_reuse_.end()) {
+          write_vertex_textures = false;
+          current_graphics_descriptor_sets_
+              [SpirvShaderTranslator::kDescriptorSetTexturesVertex] = it->second;
+          current_graphics_descriptor_set_values_up_to_date_ |=
+              UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex;
+          current_textures_vertex_shader_ = vertex_shader;
+          current_written_samplers_vertex_ = current_samplers_vertex_;
+          current_texture_descriptor_set_hash_vertex_ = texture_set_hash_vertex;
+          current_texture_descriptor_set_hash_valid_vertex_ = true;
+          current_texture_set_usage_gen_vertex_ =
+              texture_cache_->texture_usage_generation();
+          current_texture_set_sampler_gen_vertex_ =
+              texture_cache_->sampler_destroy_generation();
+          current_texture_set_3d_to_2d_vertex_ = cvars::gpu_3d_to_2d_texture;
+          if (vertex_bindings_ready && !interpreter_placeholder) {
+            texture_cache_->ResetTextureBindingsChangedVertex(
+                vertex_shader->GetUsedTextureMaskAfterTranslation());
+          }
+          ++vk_frame_sync_stats_.texture_set_reuses;
+        }
+      }
+      if (write_pixel_textures) {
+        auto it = texture_set_frame_reuse_.find(texture_set_hash_pixel);
+        if (it != texture_set_frame_reuse_.end()) {
+          write_pixel_textures = false;
+          current_graphics_descriptor_sets_
+              [SpirvShaderTranslator::kDescriptorSetTexturesPixel] = it->second;
+          current_graphics_descriptor_set_values_up_to_date_ |=
+              UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel;
+          current_textures_pixel_shader_ = pixel_shader;
+          current_written_samplers_pixel_ = current_samplers_pixel_;
+          current_texture_descriptor_set_hash_pixel_ = texture_set_hash_pixel;
+          current_texture_descriptor_set_hash_valid_pixel_ = true;
+          current_texture_set_usage_gen_pixel_ =
+              texture_cache_->texture_usage_generation();
+          current_texture_set_sampler_gen_pixel_ =
+              texture_cache_->sampler_destroy_generation();
+          current_texture_set_3d_to_2d_pixel_ = cvars::gpu_3d_to_2d_texture;
+          if (pixel_shader && pixel_bindings_ready && !placeholder_pixel_shader) {
+            texture_cache_->ResetTextureBindingsChangedPixel(
+                pixel_shader->GetUsedTextureMaskAfterTranslation());
+          }
+          ++vk_frame_sync_stats_.texture_set_reuses;
+        }
       }
     }
   }
   // When a needed texture set is skipped (not re-written this draw), the cached
-  // VkDescriptorSet must still be a real, allocated set - never the frame-open
-  // VK_NULL_HANDLE memset value - or the bind loop below would bind a null
-  // handle. A missed hash-validity reset would surface here as a fail-fast.
-  assert_true(write_vertex_textures ||
-              !(texture_count_vertex || sampler_count_vertex) ||
-              current_graphics_descriptor_sets_
-                      [SpirvShaderTranslator::kDescriptorSetTexturesVertex] !=
-                  VK_NULL_HANDLE);
-  assert_true(write_pixel_textures ||
-              !(texture_count_pixel || sampler_count_pixel) ||
-              current_graphics_descriptor_sets_
-                      [SpirvShaderTranslator::kDescriptorSetTexturesPixel] !=
-                  VK_NULL_HANDLE);
+  // descriptor set (or descriptor buffer offset) must still be valid.
+  if (use_descriptor_buffer_) {
+    assert_true(write_vertex_textures ||
+                !(texture_count_vertex || sampler_count_vertex) ||
+                current_dbuf_set_valid_
+                    [SpirvShaderTranslator::kDescriptorSetTexturesVertex]);
+    assert_true(write_pixel_textures ||
+                !(texture_count_pixel || sampler_count_pixel) ||
+                current_dbuf_set_valid_
+                    [SpirvShaderTranslator::kDescriptorSetTexturesPixel]);
+  } else {
+    assert_true(write_vertex_textures ||
+                !(texture_count_vertex || sampler_count_vertex) ||
+                current_graphics_descriptor_sets_
+                        [SpirvShaderTranslator::kDescriptorSetTexturesVertex] !=
+                    VK_NULL_HANDLE);
+    assert_true(write_pixel_textures ||
+                !(texture_count_pixel || sampler_count_pixel) ||
+                current_graphics_descriptor_sets_
+                        [SpirvShaderTranslator::kDescriptorSetTexturesPixel] !=
+                    VK_NULL_HANDLE);
+  }
   descriptor_write_image_info_.clear();
   descriptor_write_image_info_.reserve(
       (write_vertex_textures ? texture_count_vertex + sampler_count_vertex
@@ -14578,7 +15037,173 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
     }
   }
 
-  // Write the new descriptor sets.
+  // Write the new descriptor sets (or descriptor buffer slices).
+
+  if (use_descriptor_buffer_) {
+    uint32_t dbuf_write_bits = 0;
+    assert_not_zero(
+        current_graphics_descriptor_set_values_up_to_date_ &
+        (UINT32_C(1)
+         << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram));
+    // Set 1: Constant buffers (5x plain UNIFORM_BUFFER via BDA into Buffer 0).
+    if (!(current_graphics_descriptor_set_values_up_to_date_ &
+          (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants))) {
+      VkDeviceSize set1_offset = 0;
+      if (!WriteConstantDescriptorBufferSet(current_constant_buffer_addresses_,
+                                            current_constant_buffer_infos_,
+                                            set1_offset)) {
+        return false;
+      }
+      ++vk_frame_sync_stats_.constants_set_writes;
+      current_dbuf_set_offsets_[SpirvShaderTranslator::kDescriptorSetConstants] =
+          set1_offset;
+      current_dbuf_set_valid_[SpirvShaderTranslator::kDescriptorSetConstants] =
+          true;
+      dbuf_write_bits |=
+          UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
+    }
+    // Set 2: Vertex textures + samplers into Buffer 1.
+    if (write_vertex_textures) {
+      const DescriptorBufferTextureLayoutInfo* layout_info =
+          current_guest_graphics_pipeline_layout_
+              ->dbuf_layout_textures_vertex();
+      if (!layout_info) {
+        return false;
+      }
+      VkDeviceSize set2_offset = 0;
+      if (!WriteTextureDescriptorBufferSet(
+              *layout_info, texture_count_vertex, sampler_count_vertex,
+              descriptor_write_image_info_.data() +
+                  vertex_texture_image_info_offset,
+              descriptor_write_image_info_.data() +
+                  vertex_sampler_image_info_offset,
+              set2_offset)) {
+        return false;
+      }
+      if (cvars::vulkan_replay_stats) {
+        CountTextureSetWrite(texture_set_hash_vertex);
+      }
+      if (texture_set_dbuf_reuse_submission_ == GetCurrentSubmission() &&
+          cvars::vulkan_texture_descriptor_set_frame_reuse &&
+          !cvars::vulkan_texture_descriptor_reuse_edge) {
+        texture_set_dbuf_reuse_.emplace(texture_set_hash_vertex, set2_offset);
+      }
+      current_dbuf_set_offsets_
+          [SpirvShaderTranslator::kDescriptorSetTexturesVertex] = set2_offset;
+      current_dbuf_set_valid_
+          [SpirvShaderTranslator::kDescriptorSetTexturesVertex] = true;
+      dbuf_write_bits |=
+          UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex;
+      current_textures_vertex_shader_ = vertex_shader;
+      current_written_samplers_vertex_ = current_samplers_vertex_;
+      if (cvars::vulkan_texture_descriptor_reuse_edge) {
+        current_texture_descriptor_set_hash_valid_vertex_ = false;
+      } else {
+        current_texture_descriptor_set_hash_vertex_ = texture_set_hash_vertex;
+        current_texture_descriptor_set_hash_valid_vertex_ = true;
+        current_texture_set_usage_gen_vertex_ =
+            texture_cache_->texture_usage_generation();
+        current_texture_set_sampler_gen_vertex_ =
+            texture_cache_->sampler_destroy_generation();
+        current_texture_set_3d_to_2d_vertex_ = cvars::gpu_3d_to_2d_texture;
+        if (vertex_bindings_ready && !interpreter_placeholder) {
+          texture_cache_->ResetTextureBindingsChangedVertex(
+              vertex_shader->GetUsedTextureMaskAfterTranslation());
+        }
+      }
+    }
+    // Set 3: Pixel textures + samplers into Buffer 1.
+    if (write_pixel_textures) {
+      const DescriptorBufferTextureLayoutInfo* layout_info =
+          current_guest_graphics_pipeline_layout_->dbuf_layout_textures_pixel();
+      if (!layout_info) {
+        return false;
+      }
+      VkDeviceSize set3_offset = 0;
+      if (!WriteTextureDescriptorBufferSet(
+              *layout_info, texture_count_pixel, sampler_count_pixel,
+              descriptor_write_image_info_.data() +
+                  pixel_texture_image_info_offset,
+              descriptor_write_image_info_.data() +
+                  pixel_sampler_image_info_offset,
+              set3_offset)) {
+        return false;
+      }
+      if (cvars::vulkan_replay_stats) {
+        CountTextureSetWrite(texture_set_hash_pixel);
+      }
+      if (texture_set_dbuf_reuse_submission_ == GetCurrentSubmission() &&
+          cvars::vulkan_texture_descriptor_set_frame_reuse &&
+          !cvars::vulkan_texture_descriptor_reuse_edge) {
+        texture_set_dbuf_reuse_.emplace(texture_set_hash_pixel, set3_offset);
+      }
+      current_dbuf_set_offsets_
+          [SpirvShaderTranslator::kDescriptorSetTexturesPixel] = set3_offset;
+      current_dbuf_set_valid_
+          [SpirvShaderTranslator::kDescriptorSetTexturesPixel] = true;
+      dbuf_write_bits |=
+          UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel;
+      current_textures_pixel_shader_ = pixel_shader;
+      current_written_samplers_pixel_ = current_samplers_pixel_;
+      if (cvars::vulkan_texture_descriptor_reuse_edge) {
+        current_texture_descriptor_set_hash_valid_pixel_ = false;
+      } else {
+        current_texture_descriptor_set_hash_pixel_ = texture_set_hash_pixel;
+        current_texture_descriptor_set_hash_valid_pixel_ = true;
+        current_texture_set_usage_gen_pixel_ =
+            texture_cache_->texture_usage_generation();
+        current_texture_set_sampler_gen_pixel_ =
+            texture_cache_->sampler_destroy_generation();
+        current_texture_set_3d_to_2d_pixel_ = cvars::gpu_3d_to_2d_texture;
+        if (pixel_shader && pixel_bindings_ready && !placeholder_pixel_shader) {
+          texture_cache_->ResetTextureBindingsChangedPixel(
+              pixel_shader->GetUsedTextureMaskAfterTranslation());
+        }
+      }
+    }
+    current_graphics_descriptor_set_values_up_to_date_ |= dbuf_write_bits;
+
+    EnsureDescriptorBuffersBound();
+    uint32_t descriptor_sets_needed =
+        (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetCount) - 1;
+    if (!texture_count_vertex && !sampler_count_vertex) {
+      descriptor_sets_needed &=
+          ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex);
+    }
+    if (!texture_count_pixel && !sampler_count_pixel) {
+      descriptor_sets_needed &=
+          ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel);
+    }
+    uint32_t descriptor_sets_remaining =
+        descriptor_sets_needed &
+        ~current_graphics_descriptor_sets_bound_up_to_date_;
+    static constexpr uint32_t
+        kSetToBufferIndex[SpirvShaderTranslator::kDescriptorSetCount] = {
+            0, 0, 1, 1};
+    uint32_t descriptor_set_index;
+    while (
+        xe::bit_scan_forward(descriptor_sets_remaining, &descriptor_set_index)) {
+      uint32_t descriptor_set_mask_tzcnt =
+          xe::tzcnt(~(descriptor_sets_remaining |
+                      ((UINT32_C(1) << descriptor_set_index) - 1)));
+      const uint32_t run_count =
+          descriptor_set_mask_tzcnt - descriptor_set_index;
+      deferred_command_buffer().CmdVkSetDescriptorBufferOffsetsEXT(
+          VK_PIPELINE_BIND_POINT_GRAPHICS,
+          current_guest_graphics_pipeline_layout_->GetPipelineLayout(),
+          descriptor_set_index, run_count,
+          kSetToBufferIndex + descriptor_set_index,
+          current_dbuf_set_offsets_ + descriptor_set_index);
+      if (descriptor_set_mask_tzcnt >= 32) {
+        break;
+      }
+      descriptor_sets_remaining &=
+          ~((UINT32_C(1) << descriptor_set_mask_tzcnt) - 1);
+    }
+    current_graphics_descriptor_sets_bound_up_to_date_ |=
+        descriptor_sets_needed;
+    return true;
+  }
 
   // Consecutive bindings updated via a single VkWriteDescriptorSet must have
   // identical stage flags, but for the constants they vary. Plus vertex and
@@ -15110,6 +15735,365 @@ uint32_t VulkanCommandProcessor::WriteTransientTextureBindings(
   }
   assert_not_zero(descriptor_set_write_count);
   return descriptor_set_write_count;
+}
+
+bool VulkanCommandProcessor::CreateDescriptorBuffer(
+    VkDeviceSize size, VkBufferUsageFlags usage,
+    DescriptorBufferResource& out) {
+  out = DescriptorBufferResource{};
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (!size) {
+    return false;
+  }
+
+  VkBufferCreateInfo buffer_ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  buffer_ci.size = size;
+  buffer_ci.usage = usage;
+  buffer_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VkBuffer buffer = VK_NULL_HANDLE;
+  if (dfn.vkCreateBuffer(device, &buffer_ci, nullptr, &buffer) != VK_SUCCESS) {
+    return false;
+  }
+
+  VkMemoryRequirements mem_reqs = {};
+  dfn.vkGetBufferMemoryRequirements(device, buffer, &mem_reqs);
+  const ui::vulkan::VulkanDevice::MemoryTypes& mem_types =
+      vulkan_device->memory_types();
+  uint32_t memory_type = SelectHostCachedCoherentUploadType(
+      mem_reqs.memoryTypeBits, mem_types.device_local, mem_types.host_visible,
+      mem_types.host_coherent, mem_types.host_cached);
+  if (memory_type == UINT32_MAX) {
+    memory_type = ui::vulkan::util::ChooseHostMemoryType(
+        mem_types, mem_reqs.memoryTypeBits, false);
+  }
+  if (memory_type == UINT32_MAX) {
+    dfn.vkDestroyBuffer(device, buffer, nullptr);
+    return false;
+  }
+
+  VkMemoryAllocateFlagsInfo alloc_flags = {
+      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+  alloc_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+  VkMemoryDedicatedAllocateInfo dedicated_info = {
+      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+  dedicated_info.buffer = buffer;
+
+  VkMemoryAllocateInfo alloc_info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  alloc_info.allocationSize = mem_reqs.size;
+  alloc_info.memoryTypeIndex = memory_type;
+  alloc_info.pNext = &alloc_flags;
+  if (vulkan_device->extensions().ext_1_1_KHR_dedicated_allocation) {
+    alloc_flags.pNext = &dedicated_info;
+  }
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  if (dfn.vkAllocateMemory(device, &alloc_info, nullptr, &memory) !=
+      VK_SUCCESS) {
+    dfn.vkDestroyBuffer(device, buffer, nullptr);
+    return false;
+  }
+  if (dfn.vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) {
+    dfn.vkDestroyBuffer(device, buffer, nullptr);
+    dfn.vkFreeMemory(device, memory, nullptr);
+    return false;
+  }
+
+  const VkDeviceAddress device_address =
+      ui::vulkan::util::GetBufferDeviceAddress(vulkan_device, buffer);
+  if (!device_address) {
+    dfn.vkDestroyBuffer(device, buffer, nullptr);
+    dfn.vkFreeMemory(device, memory, nullptr);
+    return false;
+  }
+
+  void* mapping = nullptr;
+  if (dfn.vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping) !=
+          VK_SUCCESS ||
+      !mapping) {
+    dfn.vkDestroyBuffer(device, buffer, nullptr);
+    dfn.vkFreeMemory(device, memory, nullptr);
+    return false;
+  }
+  ui::vulkan::util::ResetSanitizerTags(mapping, mem_reqs.size);
+  std::memset(mapping, 0, size_t(size));
+
+  out.buffer = buffer;
+  out.memory = memory;
+  out.device_address = device_address;
+  out.mapping = static_cast<uint8_t*>(mapping);
+  out.size = size;
+  out.allocation_size = mem_reqs.size;
+  out.memory_type = memory_type;
+  out.host_coherent = ((uint32_t(1u) << memory_type) & mem_types.host_coherent) != 0;
+  return true;
+}
+
+void VulkanCommandProcessor::DestroyDescriptorBuffers() {
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  if (!vulkan_device) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  auto destroy_one = [&](DescriptorBufferResource& res) {
+    if (res.mapping && res.memory != VK_NULL_HANDLE) {
+      dfn.vkUnmapMemory(device, res.memory);
+    }
+    res.mapping = nullptr;
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                           res.buffer);
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+                                           res.memory);
+    res.device_address = 0;
+    res.size = 0;
+    res.allocation_size = 0;
+    res.memory_type = UINT32_MAX;
+    res.host_coherent = true;
+    res.ring.Reset();
+  };
+  destroy_one(descriptor_buffer_resource_);
+  destroy_one(descriptor_buffer_sampler_);
+}
+
+void VulkanCommandProcessor::FlushDescriptorBuffersIfNonCoherent() {
+  if (!use_descriptor_buffer_) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  auto flush_one = [&](const DescriptorBufferResource& res) {
+    if (!res.host_coherent && res.memory != VK_NULL_HANDLE &&
+        res.allocation_size) {
+      ui::vulkan::util::FlushMappedMemoryRange(vulkan_device, res.memory,
+                                               res.memory_type, 0,
+                                               res.allocation_size,
+                                               VK_WHOLE_SIZE);
+    }
+  };
+  flush_one(descriptor_buffer_resource_);
+  flush_one(descriptor_buffer_sampler_);
+}
+
+void VulkanCommandProcessor::SealDescriptorBuffersForSubmission(
+    uint64_t submission_index) {
+  descriptor_buffer_resource_.ring.SealSubmission(submission_index);
+  descriptor_buffer_sampler_.ring.SealSubmission(submission_index);
+}
+
+void VulkanCommandProcessor::ReclaimDescriptorBuffers(
+    uint64_t completed_submission) {
+  descriptor_buffer_resource_.ring.Reclaim(completed_submission);
+  descriptor_buffer_sampler_.ring.Reclaim(completed_submission);
+}
+
+void VulkanCommandProcessor::EnsureDescriptorBuffersBound() {
+  if (!use_descriptor_buffer_ || descriptor_buffers_bound_in_submission_) {
+    return;
+  }
+  VkDescriptorBufferBindingInfoEXT binding_infos[2] = {};
+  binding_infos[0].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+  binding_infos[0].address = descriptor_buffer_resource_.device_address;
+  binding_infos[0].usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+  binding_infos[1].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+  binding_infos[1].address = descriptor_buffer_sampler_.device_address;
+  binding_infos[1].usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                           VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+  deferred_command_buffer().CmdVkBindDescriptorBuffersEXT(2, binding_infos);
+  descriptor_buffers_bound_in_submission_ = true;
+}
+
+bool VulkanCommandProcessor::EnsureDescriptorBufferHeadroomBeforeDraw() {
+  if (!use_descriptor_buffer_) {
+    return true;
+  }
+  const VkDeviceSize need0 =
+      std::max<VkDeviceSize>(dbuf_set1_size_ * 2u, 512u);
+  const VkDeviceSize need1 =
+      std::min<VkDeviceSize>(descriptor_buffer_sampler_.ring.ring_size(),
+                             std::max<VkDeviceSize>(max_seen_texture_set_size_ * 2u,
+                                                    8192u));
+  auto has_headroom = [&]() {
+    return descriptor_buffer_resource_.ring.CanAllocate(need0) &&
+           descriptor_buffer_sampler_.ring.CanAllocate(need1);
+  };
+  if (has_headroom()) {
+    return true;
+  }
+  CheckSubmissionCompletionAndDeviceLoss(0);
+  if (device_lost_) {
+    return false;
+  }
+  if (has_headroom()) {
+    return true;
+  }
+  // Proactively split the submission BEFORE pipeline/pass/dynamic-state setup
+  // for this draw so descriptor buffer reclaim never leaves partial draw state.
+  if (submission_open_) {
+    if (!EndSubmission(false) || !BeginSubmission(true)) {
+      return false;
+    }
+  }
+  if (has_headroom()) {
+    return true;
+  }
+  uint64_t wait_sub = 0;
+  if (!descriptor_buffer_resource_.ring.CanAllocate(need0)) {
+    wait_sub = std::max(
+        wait_sub, descriptor_buffer_resource_.ring.OldestPendingSubmission());
+  }
+  if (!descriptor_buffer_sampler_.ring.CanAllocate(need1)) {
+    wait_sub = std::max(
+        wait_sub, descriptor_buffer_sampler_.ring.OldestPendingSubmission());
+  }
+  if (wait_sub > 0 && wait_sub < GetCurrentSubmission()) {
+    CheckSubmissionCompletionAndDeviceLoss(wait_sub);
+    if (device_lost_) {
+      return false;
+    }
+  }
+  return has_headroom();
+}
+
+bool VulkanCommandProcessor::AllocateDescriptorBufferSlice(
+    DescriptorBufferResource& res, VkDeviceSize size,
+    VkDeviceSize& offset_out) {
+  const uint64_t submission = GetCurrentSubmission();
+  if (res.ring.Allocate(submission, size, offset_out)) {
+    return true;
+  }
+  CheckSubmissionCompletionAndDeviceLoss(0);
+  if (device_lost_) {
+    return false;
+  }
+  if (res.ring.Allocate(submission, size, offset_out)) {
+    return true;
+  }
+  const uint64_t wait_sub = res.ring.OldestPendingSubmission();
+  if (wait_sub > 0 && wait_sub < submission) {
+    CheckSubmissionCompletionAndDeviceLoss(wait_sub);
+    if (device_lost_) {
+      return false;
+    }
+    if (res.ring.Allocate(submission, size, offset_out)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool VulkanCommandProcessor::WriteConstantDescriptorBufferSet(
+    const VkDeviceAddress addresses[SpirvShaderTranslator::kConstantBufferCount],
+    const VkDescriptorBufferInfo
+        infos[SpirvShaderTranslator::kConstantBufferCount],
+    VkDeviceSize& offset_out) {
+  if (!dbuf_set1_size_ || !descriptor_buffer_resource_.mapping) {
+    return false;
+  }
+  if (!AllocateDescriptorBufferSlice(descriptor_buffer_resource_,
+                                     dbuf_set1_size_, offset_out)) {
+    return false;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  uint8_t* dst_base = descriptor_buffer_resource_.mapping + offset_out;
+  std::memset(dst_base, 0, size_t(dbuf_set1_size_));
+  for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
+    if (!addresses[i] || !infos[i].range) {
+      return false;
+    }
+    VkDescriptorAddressInfoEXT addr_info = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT};
+    addr_info.address = addresses[i];
+    addr_info.range = infos[i].range;
+    addr_info.format = VK_FORMAT_UNDEFINED;
+    VkDescriptorGetInfoEXT get_info = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+    get_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    get_info.data.pUniformBuffer = &addr_info;
+    dfn.vkGetDescriptorEXT(device, &get_info, dbuf_ubo_descriptor_size_,
+                           dst_base + dbuf_set1_binding_offsets_[i]);
+  }
+  return true;
+}
+
+bool VulkanCommandProcessor::WriteTextureDescriptorBufferSet(
+    const DescriptorBufferTextureLayoutInfo& layout_info,
+    uint32_t texture_count, uint32_t sampler_count,
+    const VkDescriptorImageInfo* texture_image_infos,
+    const VkDescriptorImageInfo* sampler_image_infos,
+    VkDeviceSize& offset_out) {
+  const uint32_t binding_count = texture_count + sampler_count;
+  if (!binding_count || !layout_info.size ||
+      layout_info.binding_offsets.size() < binding_count ||
+      !descriptor_buffer_sampler_.mapping) {
+    return false;
+  }
+  max_seen_texture_set_size_ =
+      std::max(max_seen_texture_set_size_, layout_info.size);
+  if (!AllocateDescriptorBufferSlice(descriptor_buffer_sampler_,
+                                     layout_info.size, offset_out)) {
+    return false;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  const uint64_t usage_gen = texture_cache_->texture_usage_generation();
+  if (dbuf_image_blob_cache_gen_ != usage_gen ||
+      dbuf_image_blob_cache_.size() > 4096) {
+    dbuf_image_blob_cache_.clear();
+    dbuf_image_blob_cache_gen_ = usage_gen;
+  }
+  const uint64_t sampler_gen = texture_cache_->sampler_destroy_generation();
+  if (dbuf_sampler_blob_cache_gen_ != sampler_gen) {
+    dbuf_sampler_blob_cache_.clear();
+    dbuf_sampler_blob_cache_gen_ = sampler_gen;
+  }
+
+  auto handle_to_u64 = [](auto handle) -> uint64_t {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &handle, sizeof(handle));
+    return bits;
+  };
+  uint8_t* dst_base = descriptor_buffer_sampler_.mapping + offset_out;
+  std::memset(dst_base, 0, size_t(layout_info.size));
+  for (uint32_t i = 0; i < texture_count; ++i) {
+    const SampledImageBlobKey key{
+        handle_to_u64(texture_image_infos[i].imageView),
+        uint32_t(texture_image_infos[i].imageLayout)};
+    auto it = dbuf_image_blob_cache_.find(key);
+    if (it == dbuf_image_blob_cache_.end()) {
+      CachedDescriptorBlob blob = {};
+      VkDescriptorGetInfoEXT get_info = {
+          VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+      get_info.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      get_info.data.pSampledImage = &texture_image_infos[i];
+      dfn.vkGetDescriptorEXT(device, &get_info,
+                             dbuf_sampled_image_descriptor_size_, blob.bytes);
+      it = dbuf_image_blob_cache_.emplace(key, blob).first;
+    }
+    std::memcpy(dst_base + layout_info.binding_offsets[i], it->second.bytes,
+                dbuf_sampled_image_descriptor_size_);
+  }
+  for (uint32_t i = 0; i < sampler_count; ++i) {
+    const VkSampler sampler = sampler_image_infos[i].sampler;
+    const uint64_t key = handle_to_u64(sampler);
+    auto it = dbuf_sampler_blob_cache_.find(key);
+    if (it == dbuf_sampler_blob_cache_.end()) {
+      CachedDescriptorBlob blob = {};
+      VkDescriptorGetInfoEXT get_info = {
+          VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+      get_info.type = VK_DESCRIPTOR_TYPE_SAMPLER;
+      get_info.data.pSampler = &sampler;
+      dfn.vkGetDescriptorEXT(device, &get_info, dbuf_sampler_descriptor_size_,
+                             blob.bytes);
+      it = dbuf_sampler_blob_cache_.emplace(key, blob).first;
+    }
+    std::memcpy(dst_base + layout_info.binding_offsets[texture_count + i],
+                it->second.bytes, dbuf_sampler_descriptor_size_);
+  }
+  return true;
 }
 
 #define COMMAND_PROCESSOR VulkanCommandProcessor

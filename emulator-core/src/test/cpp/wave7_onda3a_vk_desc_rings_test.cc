@@ -10,6 +10,7 @@
 
 #define XENIA_GPU_DRAW_CUTS_PURE_LOGIC_ONLY
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+#include "xenia/gpu/vulkan/vulkan_descriptor_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
 
 namespace {
@@ -473,12 +474,202 @@ void TestDescriptorBufferPolicyAndDeviceNegotiation(const fs::path& xenia_src) {
               std::string::npos);
 }
 
+// -----------------------------------------------------------------------------
+// Task 3A.4: DescriptorBufferRing pure allocator + Review Focus #1 (pipeline
+// flags across monolithic/GPL/memexport compute + disk cache .dbuf isolation)
+// + DeferredCommandBuffer commands + Refuted Fence #6/#15 checks.
+// -----------------------------------------------------------------------------
+void TestDescriptorBufferRingAllocator() {
+  namespace vkg = xe::gpu::vulkan;
+
+  // 1. ComputeSamplerDescriptorBufferSize honors range & address-space/2 caps.
+  W7_3A_CHECK(vkg::ComputeSamplerDescriptorBufferSize(
+                  4ull * 1024ull * 1024ull, 16ull * 1024ull * 1024ull,
+                  16ull * 1024ull * 1024ull, 64u) == 4ull * 1024ull * 1024ull);
+  W7_3A_CHECK(vkg::ComputeSamplerDescriptorBufferSize(
+                  4ull * 1024ull * 1024ull, 512ull * 1024ull,
+                  16ull * 1024ull * 1024ull, 64u) == 512ull * 1024ull);
+  W7_3A_CHECK(vkg::ComputeSamplerDescriptorBufferSize(
+                  4ull * 1024ull * 1024ull, 16ull * 1024ull * 1024ull,
+                  2ull * 1024ull * 1024ull, 64u) == 1ull * 1024ull * 1024ull);
+  // Rounds down to offset alignment.
+  W7_3A_CHECK(vkg::ComputeSamplerDescriptorBufferSize(
+                  4096u, 1000u, 0u, 64u) == 960u);
+
+  // 2. Alignment to 32, 64, 256 with reserved Set 0 prefix.
+  for (uint64_t align : {uint64_t(32), uint64_t(64), uint64_t(256)}) {
+    vkg::DescriptorBufferRing ring;
+    const uint64_t reserved = align + 7u;  // rounds up to 2 * align
+    const uint64_t cap = align * 10u;
+    W7_3A_CHECK(ring.Initialize(cap, align, reserved));
+    W7_3A_CHECK(ring.reserved_prefix() == align * 2u);
+    W7_3A_CHECK(ring.ring_size() == align * 8u);
+
+    uint64_t off1 = 0, off2 = 0, off3 = 0;
+    W7_3A_CHECK(ring.Allocate(1u, 17u, off1));
+    W7_3A_CHECK(off1 == align * 2u);
+    W7_3A_CHECK((off1 % align) == 0u);
+    W7_3A_CHECK(ring.Allocate(1u, align + 1u, off2));
+    W7_3A_CHECK(off2 == align * 3u);
+    W7_3A_CHECK((off2 % align) == 0u);
+    W7_3A_CHECK(ring.Allocate(1u, 1u, off3));
+    W7_3A_CHECK(off3 == align * 5u);
+    W7_3A_CHECK((off3 % align) == 0u);
+  }
+
+  // 3. Submission watermark protection & wraparound without splitting a set.
+  {
+    vkg::DescriptorBufferRing ring;
+    // Reserved prefix = 64 (Set 0), ring_size = 1024 ([64, 1088)).
+    W7_3A_CHECK(ring.Initialize(1088u, 64u, 64u));
+    W7_3A_CHECK(ring.OldestPendingSubmission() == 0u);
+
+    uint64_t off = 0;
+    // Sub 1: [64, 192) -> 128 bytes.
+    W7_3A_CHECK(ring.Allocate(1u, 128u, off));
+    W7_3A_CHECK(off == 64u);
+    ring.SealSubmission(1u);
+    W7_3A_CHECK(ring.OldestPendingSubmission() == 1u);
+
+    // Sub 2: [192, 960) -> 768 bytes. Remaining before end = 128 bytes.
+    W7_3A_CHECK(ring.Allocate(2u, 768u, off));
+    W7_3A_CHECK(off == 192u);
+    ring.SealSubmission(2u);
+
+    // Sub 3 wants 192 bytes: cannot fit in remaining 128 bytes at tail, must
+    // wrap to offset 64, BUT Sub 1 (at [64, 192)) is still in-flight!
+    W7_3A_CHECK(!ring.CanAllocate(192u));
+    W7_3A_CHECK(!ring.Allocate(3u, 192u, off));
+
+    // Even 128 bytes fits at [960, 1088) without wrapping!
+    W7_3A_CHECK(ring.CanAllocate(128u));
+    W7_3A_CHECK(ring.Allocate(3u, 128u, off));
+    W7_3A_CHECK(off == 960u);
+    ring.SealSubmission(3u);
+
+    // Now ring is 100% full (1024/1024 used). Any request fails!
+    W7_3A_CHECK(!ring.Allocate(4u, 64u, off));
+
+    // Reclaim(1): frees [64, 192) = 128 bytes. Sub 2 ([192, 960)) & Sub 3
+    // ([960, 1088)) remain protected!
+    ring.Reclaim(1u);
+    W7_3A_CHECK(ring.OldestPendingSubmission() == 2u);
+    W7_3A_CHECK(!ring.Allocate(4u, 192u, off));  // Would overwrite Sub 2!
+    W7_3A_CHECK(ring.Allocate(4u, 128u, off));   // Wraps cleanly to 64!
+    W7_3A_CHECK(off == 64u);
+    ring.SealSubmission(4u);
+
+    // Reclaim(3): frees Sub 2 + Sub 3 across wraparound boundary!
+    ring.Reclaim(3u);
+    W7_3A_CHECK(ring.OldestPendingSubmission() == 4u);
+    // Next allocation starts at 192 (never overlaps Sub 4 at [64, 192))!
+    W7_3A_CHECK(ring.Allocate(5u, 256u, off));
+    W7_3A_CHECK(off == 192u);
+    ring.SealSubmission(5u);
+
+    // Reclaim(5): completely empty again.
+    ring.Reclaim(5u);
+    W7_3A_CHECK(ring.OldestPendingSubmission() == 0u);
+    W7_3A_CHECK(ring.FreeBytes() == 1024u);
+  }
+
+  // 4. Wraparound padding when tail has < requested bytes, after head advanced.
+  {
+    vkg::DescriptorBufferRing ring;
+    W7_3A_CHECK(ring.Initialize(512u, 64u, 0u));
+    uint64_t off = 0;
+    W7_3A_CHECK(ring.Allocate(1u, 384u, off));  // [0, 384)
+    W7_3A_CHECK(off == 0u);
+    ring.SealSubmission(1u);
+    W7_3A_CHECK(ring.Allocate(2u, 64u, off));   // [384, 448), 64 bytes left
+    W7_3A_CHECK(off == 384u);
+    ring.SealSubmission(2u);
+    ring.Reclaim(1u);  // [0, 384) free, [384, 448) still in-flight!
+    // Request 192 bytes: cannot split across [448, 512), wraps to 0 -> [0, 192)!
+    W7_3A_CHECK(ring.Allocate(3u, 192u, off));
+    W7_3A_CHECK(off == 0u);
+    // Request another 256 bytes: [192, 448) would overlap Sub 2 at [384, 448)!
+    W7_3A_CHECK(!ring.Allocate(3u, 256u, off));
+    // Request 192 bytes: [192, 384) fits strictly before Sub 2!
+    W7_3A_CHECK(ring.Allocate(3u, 192u, off));
+    W7_3A_CHECK(off == 192u);
+  }
+}
+
+void TestDescriptorBufferSourceContractsAndReviewFocus1(
+    const fs::path& xenia_src) {
+  const std::string dbuf_h =
+      ReadSourceText(xenia_src / "gpu" / "vulkan" / "vulkan_descriptor_buffer.h");
+  const std::string dcb_h =
+      ReadSourceText(xenia_src / "gpu" / "vulkan" / "deferred_command_buffer.h");
+  const std::string dcb_cc =
+      ReadSourceText(xenia_src / "gpu" / "vulkan" / "deferred_command_buffer.cc");
+  const std::string vcp_h =
+      ReadSourceText(xenia_src / "gpu" / "vulkan" / "vulkan_command_processor.h");
+  const std::string vcp_cc =
+      ReadSourceText(xenia_src / "gpu" / "vulkan" / "vulkan_command_processor.cc");
+  const std::string pc_cc =
+      ReadSourceText(xenia_src / "gpu" / "vulkan" / "vulkan_pipeline_cache.cc");
+
+  // DeferredCommandBuffer commands + replay stat table update.
+  W7_3A_CHECK(dcb_h.find("CmdVkBindDescriptorBuffersEXT") != std::string::npos);
+  W7_3A_CHECK(dcb_h.find("CmdVkSetDescriptorBufferOffsetsEXT") !=
+              std::string::npos);
+  W7_3A_CHECK(dcb_h.find("kReplayStatCommandCount = 69") != std::string::npos);
+  W7_3A_CHECK(dcb_cc.find("dfn.vkCmdBindDescriptorBuffersEXT") !=
+              std::string::npos);
+  W7_3A_CHECK(dcb_cc.find("dfn.vkCmdSetDescriptorBufferOffsetsEXT") !=
+              std::string::npos);
+
+  // Review Focus #1: VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT on monolithic
+  // graphics, GPL libraries & link, AND memexport_only_compute!
+  W7_3A_CHECK(pc_cc.find("VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT") !=
+              std::string::npos);
+  W7_3A_CHECK(vcp_cc.find("VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT") !=
+              std::string::npos);
+  // Review Focus #1: Persistent disk VkPipelineCache filename isolation (.dbuf).
+  W7_3A_CHECK(pc_cc.find("\".dbuf\"") != std::string::npos);
+  // Shader objects disabled when descriptor buffer is active.
+  W7_3A_CHECK(pc_cc.find("command_processor_.use_descriptor_buffer()") !=
+              std::string::npos);
+
+  // VUID-08000: UNIFORM_BUFFER_DYNAMIC and push_descriptor forced OFF when
+  // descriptor buffer is active.
+  W7_3A_CHECK(vcp_h.find("bool use_descriptor_buffer() const") !=
+              std::string::npos);
+  W7_3A_CHECK(vcp_cc.find("VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT") !=
+              std::string::npos);
+  W7_3A_CHECK(vcp_cc.find("EvaluateDescriptorBufferPolicy(") !=
+              std::string::npos);
+  W7_3A_CHECK(vcp_cc.find("!use_descriptor_buffer_") != std::string::npos);
+
+  // Refuted Fence #6: ZERO COMBINED_IMAGE_SAMPLER in descriptor buffer path.
+  W7_3A_CHECK(dbuf_h.find("COMBINED_IMAGE_SAMPLER") == std::string::npos);
+  W7_3A_CHECK(vcp_cc.find("pCombinedImageSampler") == std::string::npos);
+
+  // Refuted Fence #15: ZERO VK_EXT_descriptor_heap across all 3A files.
+  W7_3A_CHECK(dbuf_h.find("VK_EXT_descriptor_heap") == std::string::npos);
+  W7_3A_CHECK(dcb_h.find("VK_EXT_descriptor_heap") == std::string::npos);
+  W7_3A_CHECK(dcb_cc.find("VK_EXT_descriptor_heap") == std::string::npos);
+  W7_3A_CHECK(vcp_h.find("VK_EXT_descriptor_heap") == std::string::npos);
+  W7_3A_CHECK(vcp_cc.find("VK_EXT_descriptor_heap") == std::string::npos);
+  W7_3A_CHECK(pc_cc.find("VK_EXT_descriptor_heap") == std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   fs::path cpp_dir;
   if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
-    cpp_dir = fs::path(argv[1]);
+    const fs::path arg(argv[1]);
+    if (fs::exists(arg / "xenia" / "src" / "xenia")) {
+      cpp_dir = arg;
+    } else if (fs::exists(arg / "emulator-core" / "src" / "main" / "cpp" /
+                          "xenia" / "src" / "xenia")) {
+      cpp_dir = arg / "emulator-core" / "src" / "main" / "cpp";
+    } else {
+      cpp_dir = arg;
+    }
   } else {
     cpp_dir = fs::path(__FILE__).parent_path().parent_path().parent_path() /
               "main" / "cpp";
@@ -489,6 +680,8 @@ int main(int argc, char** argv) {
   TestTurnipPushDescriptorBlacklistAndSmallReadbackRetirement(xenia_src);
   TestHostCachedCoherentUploadRingPolicy(xenia_src);
   TestDescriptorBufferPolicyAndDeviceNegotiation(xenia_src);
+  TestDescriptorBufferRingAllocator();
+  TestDescriptorBufferSourceContractsAndReviewFocus1(xenia_src);
 
   std::printf("wave7_onda3a_vk_desc_rings_test: PASS\n");
   return 0;

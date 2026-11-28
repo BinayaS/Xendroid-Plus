@@ -236,22 +236,7 @@ VulkanUploadBufferPool::CreatePageImplementation() {
 
   VkDeviceAddress device_address = 0;
   if (needs_device_address) {
-    const PFN_vkGetBufferDeviceAddress get_bda =
-        dfn.vkGetBufferDeviceAddress ? dfn.vkGetBufferDeviceAddress
-                                     : dfn.vkGetBufferDeviceAddressKHR;
-    if (!get_bda) {
-      XELOGE(
-          "Vulkan upload buffer pool requires buffer device address, but "
-          "vkGetBufferDeviceAddress is unavailable");
-      dfn.vkDestroyBuffer(device, buffer, nullptr);
-      dfn.vkFreeMemory(device, memory, nullptr);
-      return nullptr;
-    }
-    VkBufferDeviceAddressInfo bda_info;
-    bda_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-    bda_info.pNext = nullptr;
-    bda_info.buffer = buffer;
-    device_address = get_bda(device, &bda_info);
+    device_address = util::GetBufferDeviceAddress(vulkan_device_, buffer);
     if (!device_address) {
       XELOGE(
           "Vulkan upload buffer pool failed to obtain buffer device address "

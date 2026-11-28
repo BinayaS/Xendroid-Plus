@@ -153,6 +153,15 @@ void DeferredCommandBuffer::ExecuteStream(
           key |= (uint64_t(args.pipeline_bind_point) << 8) | args.set;
           replay_stats_.descriptor_sets += 1;
         } break;
+        case Command::kVkBindDescriptorBuffersEXT:
+          break;
+        case Command::kVkSetDescriptorBufferOffsetsEXT: {
+          auto& args =
+              *reinterpret_cast<const ArgsVkSetDescriptorBufferOffsetsEXT*>(
+                  stream);
+          key |= (uint64_t(args.pipeline_bind_point) << 8) | args.first_set;
+          replay_stats_.descriptor_sets += args.set_count;
+        } break;
         case Command::kVkPushConstants: {
           auto& args = *reinterpret_cast<const ArgsVkPushConstants*>(stream);
           key |= (uint64_t(args.offset) << 16) | args.size;
@@ -245,6 +254,40 @@ void DeferredCommandBuffer::ExecuteStream(
         dfn.vkCmdPushDescriptorSetKHR(command_buffer, args.pipeline_bind_point,
                                       args.layout, args.set, args.buffer_count,
                                       writes);
+      } break;
+
+      case Command::kVkBindDescriptorBuffersEXT: {
+        auto& args =
+            *reinterpret_cast<const ArgsVkBindDescriptorBuffersEXT*>(stream);
+        constexpr size_t header_size =
+            xe::align(sizeof(ArgsVkBindDescriptorBuffersEXT),
+                      alignof(VkDescriptorBufferBindingInfoEXT));
+        const VkDescriptorBufferBindingInfoEXT* binding_infos =
+            reinterpret_cast<const VkDescriptorBufferBindingInfoEXT*>(
+                reinterpret_cast<const uint8_t*>(stream) + header_size);
+        if (dfn.vkCmdBindDescriptorBuffersEXT) {
+          dfn.vkCmdBindDescriptorBuffersEXT(command_buffer, args.buffer_count,
+                                            binding_infos);
+        }
+      } break;
+
+      case Command::kVkSetDescriptorBufferOffsetsEXT: {
+        auto& args =
+            *reinterpret_cast<const ArgsVkSetDescriptorBufferOffsetsEXT*>(
+                stream);
+        size_t offset_bytes = xe::align(
+            sizeof(ArgsVkSetDescriptorBufferOffsetsEXT), alignof(uint32_t));
+        const uint32_t* buffer_indices = reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(stream) + offset_bytes);
+        offset_bytes = xe::align(offset_bytes + sizeof(uint32_t) * args.set_count,
+                                 alignof(VkDeviceSize));
+        const VkDeviceSize* offsets = reinterpret_cast<const VkDeviceSize*>(
+            reinterpret_cast<const uint8_t*>(stream) + offset_bytes);
+        if (dfn.vkCmdSetDescriptorBufferOffsetsEXT) {
+          dfn.vkCmdSetDescriptorBufferOffsetsEXT(
+              command_buffer, args.pipeline_bind_point, args.layout,
+              args.first_set, args.set_count, buffer_indices, offsets);
+        }
       } break;
 
       case Command::kVkBindIndexBuffer: {
@@ -1160,6 +1203,8 @@ void DeferredCommandBuffer::CountReplayedCommand(uint32_t command,
     case Command::kVkSetLogicOpEnableEXT:
     case Command::kVkSetDepthBoundsTestEnable:
     case Command::kVkPushDescriptorSetKHR:
+    case Command::kVkBindDescriptorBuffersEXT:
+    case Command::kVkSetDescriptorBufferOffsetsEXT:
       break;
     default:
       return;
@@ -1208,7 +1253,8 @@ const char* DeferredCommandBuffer::GetReplayStatCommandName(size_t index) {
       "SetRasterizationSamplesEXT", "SetSampleMaskEXT",
       "SetAlphaToCoverageEnableEXT", "SetAlphaToOneEnableEXT",
       "SetLogicOpEnableEXT", "SetDepthBoundsTestEnable",
-      "PushDescriptorSetKHR",
+      "PushDescriptorSetKHR", "BindDescriptorBuffersEXT",
+      "SetDescriptorBufferOffsetsEXT",
   };
   static_assert(xe::countof(kNames) == kReplayStatCommandCount);
   return index < kReplayStatCommandCount ? kNames[index] : "?";

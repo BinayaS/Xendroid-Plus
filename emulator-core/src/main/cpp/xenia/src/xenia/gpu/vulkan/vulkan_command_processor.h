@@ -828,6 +828,7 @@ inline PrepareForWaitFlushAction EvaluatePrepareForWaitFlush(
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/thermal_vrs_controller.h"
+#include "xenia/gpu/vulkan/vulkan_descriptor_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_graphics_system.h"
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
 #include "xenia/gpu/vulkan/vulkan_primitive_processor.h"
@@ -1242,6 +1243,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void PopDebugMarker();
   void InsertDebugMarker(const char* format, ...);
   bool debug_markers_enabled() const { return debug_markers_enabled_; }
+  bool use_descriptor_buffer() const { return use_descriptor_buffer_; }
 
  protected:
   bool SetupContext() override;
@@ -1381,6 +1383,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
     }
   };
 
+  struct DescriptorBufferTextureLayoutInfo {
+    VkDeviceSize size = 0;
+    std::vector<VkDeviceSize> binding_offsets;
+  };
+
   class PipelineLayout : public VulkanPipelineCache::PipelineLayoutProvider {
    public:
     explicit PipelineLayout(
@@ -1391,7 +1398,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
         VkDescriptorSetLayout descriptor_set_layout_textures_vertex_ref,
         VkDescriptorSetLayout descriptor_set_layout_textures_pixel_ref,
         uint32_t texture_count_vertex, uint32_t sampler_count_vertex,
-        uint32_t texture_count_pixel, uint32_t sampler_count_pixel)
+        uint32_t texture_count_pixel, uint32_t sampler_count_pixel,
+        const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_vertex =
+            nullptr,
+        const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_pixel =
+            nullptr)
         : pipeline_layout_(pipeline_layout),
           descriptor_set_layout_shared_memory_and_edram_ref_(
               descriptor_set_layout_shared_memory_and_edram_ref),
@@ -1404,7 +1415,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
           texture_count_vertex_(texture_count_vertex),
           sampler_count_vertex_(sampler_count_vertex),
           texture_count_pixel_(texture_count_pixel),
-          sampler_count_pixel_(sampler_count_pixel) {}
+          sampler_count_pixel_(sampler_count_pixel),
+          dbuf_layout_textures_vertex_(dbuf_layout_textures_vertex),
+          dbuf_layout_textures_pixel_(dbuf_layout_textures_pixel) {}
     VkPipelineLayout GetPipelineLayout() const override {
       return pipeline_layout_;
     }
@@ -1432,6 +1445,14 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint32_t sampler_count_vertex() const { return sampler_count_vertex_; }
     uint32_t texture_count_pixel() const { return texture_count_pixel_; }
     uint32_t sampler_count_pixel() const { return sampler_count_pixel_; }
+    const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_vertex()
+        const {
+      return dbuf_layout_textures_vertex_;
+    }
+    const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_pixel()
+        const {
+      return dbuf_layout_textures_pixel_;
+    }
 
    private:
     VkPipelineLayout pipeline_layout_;
@@ -1443,6 +1464,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint32_t sampler_count_vertex_;
     uint32_t texture_count_pixel_;
     uint32_t sampler_count_pixel_;
+    const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_vertex_ =
+        nullptr;
+    const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_pixel_ =
+        nullptr;
   };
 
   struct UsedSingleTransientDescriptor {
@@ -2099,6 +2124,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::unordered_map<TextureDescriptorSetLayoutKey, VkDescriptorSetLayout,
                      TextureDescriptorSetLayoutKey::Hasher>
       descriptor_set_layouts_textures_;
+  // Cached VK_EXT_descriptor_buffer sizes & binding offsets per texture layout.
+  std::unordered_map<TextureDescriptorSetLayoutKey,
+                     DescriptorBufferTextureLayoutInfo,
+                     TextureDescriptorSetLayoutKey::Hasher>
+      descriptor_buffer_texture_layouts_;
   // Pipeline layouts are referenced by VulkanPipelineCache.
   std::unordered_map<PipelineLayoutKey, PipelineLayout,
                      PipelineLayoutKey::Hasher>
@@ -2460,6 +2490,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   const PipelineLayout* current_guest_graphics_pipeline_layout_;
   VkDescriptorBufferInfo current_constant_buffer_infos_
       [SpirvShaderTranslator::kConstantBufferCount];
+  VkDeviceAddress current_constant_buffer_addresses_
+      [SpirvShaderTranslator::kConstantBufferCount] = {};
   // Whether up-to-date data has been written to constant (uniform) buffers, and
   // the buffer infos in current_constant_buffer_infos_ point to them.
   uint32_t current_constant_buffers_up_to_date_;
@@ -2492,6 +2524,89 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // use_dynamic_constants_ (VUID-VkDescriptorSetLayoutCreateInfo-flags-00280).
   bool use_push_descriptors_ = false;
   uint32_t max_push_descriptors_ = 0;
+
+  // VK_EXT_descriptor_buffer opt-in 2-buffer path (Turnip + PanVK v9+).
+  // Buffer 0 (RESOURCE): static Set 0 at offset 0 + Set 1 ring (5x UBO BDA).
+  // Buffer 1 (RESOURCE|SAMPLER): Sets 2 & 3 ring (separate SAMPLED_IMAGE +
+  // SAMPLER descriptors, never COMBINED_IMAGE_SAMPLER).
+  struct DescriptorBufferResource {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceAddress device_address = 0;
+    uint8_t* mapping = nullptr;
+    VkDeviceSize size = 0;
+    VkDeviceSize allocation_size = 0;
+    uint32_t memory_type = UINT32_MAX;
+    bool host_coherent = true;
+    DescriptorBufferRing ring;
+  };
+  static constexpr size_t kMaxCachedDescriptorBytes = 256;
+  struct CachedDescriptorBlob {
+    uint8_t bytes[kMaxCachedDescriptorBytes];
+  };
+  struct SampledImageBlobKey {
+    uint64_t image_view = 0;
+    uint32_t image_layout = 0;
+    bool operator==(const SampledImageBlobKey& other) const {
+      return image_view == other.image_view &&
+             image_layout == other.image_layout;
+    }
+    struct Hasher {
+      size_t operator()(const SampledImageBlobKey& key) const {
+        return std::hash<uint64_t>{}(key.image_view) ^
+               (std::hash<uint32_t>{}(key.image_layout) * 0x9E3779B9u);
+      }
+    };
+  };
+  bool use_descriptor_buffer_ = false;
+  DescriptorBufferResource descriptor_buffer_resource_;
+  DescriptorBufferResource descriptor_buffer_sampler_;
+  bool descriptor_buffers_bound_in_submission_ = false;
+  VkDeviceSize dbuf_set0_size_ = 0;
+  VkDeviceSize dbuf_set0_binding0_offset_ = 0;
+  VkDeviceSize dbuf_set1_size_ = 0;
+  VkDeviceSize dbuf_set1_binding_offsets_
+      [SpirvShaderTranslator::kConstantBufferCount] = {};
+  size_t dbuf_ubo_descriptor_size_ = 0;
+  size_t dbuf_ssbo_descriptor_size_ = 0;
+  size_t dbuf_sampled_image_descriptor_size_ = 0;
+  size_t dbuf_sampler_descriptor_size_ = 0;
+  VkDeviceSize max_seen_texture_set_size_ = 4096;
+  VkDeviceSize current_dbuf_set_offsets_
+      [SpirvShaderTranslator::kDescriptorSetCount] = {};
+  bool current_dbuf_set_valid_[SpirvShaderTranslator::kDescriptorSetCount] = {};
+  std::unordered_map<uint64_t, CachedDescriptorBlob> dbuf_sampler_blob_cache_;
+  uint64_t dbuf_sampler_blob_cache_gen_ = UINT64_MAX;
+  std::unordered_map<SampledImageBlobKey, CachedDescriptorBlob,
+                     SampledImageBlobKey::Hasher>
+      dbuf_image_blob_cache_;
+  uint64_t dbuf_image_blob_cache_gen_ = UINT64_MAX;
+  std::unordered_map<uint64_t, VkDeviceSize> texture_set_dbuf_reuse_;
+  uint64_t texture_set_dbuf_reuse_submission_ = UINT64_MAX;
+
+  bool CreateDescriptorBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                              DescriptorBufferResource& out);
+  void DestroyDescriptorBuffers();
+  void FlushDescriptorBuffersIfNonCoherent();
+  void SealDescriptorBuffersForSubmission(uint64_t submission_index);
+  void ReclaimDescriptorBuffers(uint64_t completed_submission);
+  void EnsureDescriptorBuffersBound();
+  bool EnsureDescriptorBufferHeadroomBeforeDraw();
+  bool AllocateDescriptorBufferSlice(DescriptorBufferResource& res,
+                                     VkDeviceSize size,
+                                     VkDeviceSize& offset_out);
+  bool WriteConstantDescriptorBufferSet(
+      const VkDeviceAddress
+          addresses[SpirvShaderTranslator::kConstantBufferCount],
+      const VkDescriptorBufferInfo
+          infos[SpirvShaderTranslator::kConstantBufferCount],
+      VkDeviceSize& offset_out);
+  bool WriteTextureDescriptorBufferSet(
+      const DescriptorBufferTextureLayoutInfo& layout_info,
+      uint32_t texture_count, uint32_t sampler_count,
+      const VkDescriptorImageInfo* texture_image_infos,
+      const VkDescriptorImageInfo* sampler_image_infos,
+      VkDeviceSize& offset_out);
   // Value-cache for the constants descriptor set (one shared set, 5 bindings).
   // Mirrors the sentinel-free validity discipline of the texture hash caches
   // above: constants_descriptor_set_buffers_[i] records the VkBuffer handle last
@@ -2664,6 +2779,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSet sets[SpirvShaderTranslator::kDescriptorSetCount] = {};
+    VkDeviceSize dbuf_set_offsets[SpirvShaderTranslator::kDescriptorSetCount] =
+        {};
     uint32_t set_count = 0;
     uint32_t size = 0;
     uint32_t capacity = 0;

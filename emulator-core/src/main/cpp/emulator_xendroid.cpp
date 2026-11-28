@@ -1565,13 +1565,6 @@ static jboolean j_show_touch_overlay_enabled(JNIEnv* env, jobject thiz) {
 static void j_set_show_touch_overlay(JNIEnv* env, jobject thiz, jboolean value) {
     cvars::show_touch_overlay = value == JNI_TRUE;
 }
-static void j_set_framerate_limit(JNIEnv* env, jobject thiz, jint value) {
-    cvars::framerate_limit = static_cast<uint32_t>(value < 0 ? 0 : value);
-}
-
-static jint j_get_framerate_limit(JNIEnv* env, jobject thiz) {
-    return static_cast<jint>(cvars::framerate_limit);
-}
 //public native int compressIsoToZar(String isoPath,String outZarPath);
 // Mount the ISO at isoPath (a real host path == game.launchUri), walk its
 // filesystem and pack it into a VERIFIED .zar at outZarPath (a real host path,
@@ -2496,9 +2489,6 @@ int register_xendroid_Emulator(JNIEnv* env){
             ,{"show_debug_overlay_enabled", "()Z", (void *) j_show_debug_overlay_enabled}
             ,{"show_touch_overlay_enabled", "()Z", (void *) j_show_touch_overlay_enabled}
             ,{"set_show_touch_overlay", "(Z)V", (void *) j_set_show_touch_overlay}
-            // FPS LIMIT
-            ,{"set_framerate_limit", "(I)V", (void *) j_set_framerate_limit}
-            ,{"get_framerate_limit", "()I", (void *) j_get_framerate_limit}
             ,{"compressIsoToZar", "(Ljava/lang/String;Ljava/lang/String;)I", (void *) j_compressIsoToZar}
             ,{"compressProgress", "()F", (void *) j_compressProgress}
             ,{"install_content", "(Ljava/lang/String;Ljava/lang/String;)I", (void *) j_install_content}

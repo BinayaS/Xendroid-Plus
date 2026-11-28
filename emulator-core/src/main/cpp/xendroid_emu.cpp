@@ -17,10 +17,17 @@
 #include <jni.h>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <ctime>
+#include <deque>
+#include <errno.h>
 #include <filesystem>
-#include <system_error>
 #include <memory>
+#include <mutex>
+#include <system_error>
 #include <sys/prctl.h>
+#include <thread>
 
 #include "xenia/apu/nop/nop_audio_system.h"
 #include "xenia/base/cvar.h"
@@ -146,18 +153,175 @@ namespace ae{
         std::lock_guard<std::mutex> lock(boot_failure_mutex);
         return boot_failure_reason;
     }
+
+    // UI-thread ANR timeout budgets (well below Android's 5 s ANR window).
+    constexpr int64_t kSurfaceDetachTimeoutMs = 2500;
+    constexpr int64_t kLifecyclePauseTimeoutMs = 2000;
+
+    thread_local int64_t g_ui_notify_timeout_ms = 0;
+    thread_local bool g_ui_notify_timed_out = false;
+
+    struct ScopedUiNotifyTimeout {
+        int64_t prev_timeout_ms;
+        bool prev_timed_out;
+        explicit ScopedUiNotifyTimeout(int64_t timeout_ms)
+            : prev_timeout_ms(g_ui_notify_timeout_ms),
+              prev_timed_out(g_ui_notify_timed_out) {
+            g_ui_notify_timeout_ms = timeout_ms;
+            g_ui_notify_timed_out = false;
+        }
+        ~ScopedUiNotifyTimeout() {
+            g_ui_notify_timeout_ms = prev_timeout_ms;
+            g_ui_notify_timed_out = prev_timed_out;
+        }
+        bool timed_out() const { return g_ui_notify_timed_out; }
+    };
+
+    // Serializes Emulator::Pause()/Resume() off the Android UI thread so a
+    // slow audio/GPU fence can never trigger a 5 s UI-thread ANR while
+    // guaranteeing Pause and Resume execute strictly in FIFO order without racing.
+    class LifecyclePauseController {
+     public:
+        static LifecyclePauseController& Instance() {
+            // Immortal singleton matching single-session emulator lifetime.
+            static LifecyclePauseController* instance =
+                new LifecyclePauseController();
+            return *instance;
+        }
+
+        bool Request(xe::Emulator* emu, bool pause, int64_t timeout_ms) {
+            if (!emu) return true;
+            uint64_t ticket = 0;
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                ticket = ++enqueued_seq_;
+                queue_.push_back(Command{emu, pause, ticket});
+            }
+            worker_cv_.notify_one();
+
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(timeout_ms);
+            std::unique_lock<std::mutex> lk(mutex_);
+            const bool done = done_cv_.wait_until(
+                lk, deadline, [&]() { return completed_seq_ >= ticket; });
+            if (!done) {
+                XELOGW(
+                    "ae::{}: timed out after {} ms waiting for Emulator::{} "
+                    "(ticket={}, completed={}); continuing asynchronously to "
+                    "avoid Android UI-thread ANR",
+                    pause ? "pause" : "resume", timeout_ms,
+                    pause ? "Pause" : "Resume", ticket, completed_seq_);
+                __android_log_print(
+                    ANDROID_LOG_WARN, "XendroidLifecycle",
+                    "ae::%s timed out after %lld ms (ticket=%llu completed=%llu)",
+                    pause ? "pause" : "resume", static_cast<long long>(timeout_ms),
+                    static_cast<unsigned long long>(ticket),
+                    static_cast<unsigned long long>(completed_seq_));
+            }
+            return done;
+        }
+
+     private:
+        struct Command {
+            xe::Emulator* emu;
+            bool pause;
+            uint64_t seq;
+        };
+
+        LifecyclePauseController() {
+            std::thread([this]() { WorkerLoop(); }).detach();
+        }
+
+        void WorkerLoop() {
+            prctl(PR_SET_NAME, "xe_lifecycle", 0, 0, 0);
+            for (;;) {
+                Command cmd = {};
+                {
+                    std::unique_lock<std::mutex> lk(mutex_);
+                    worker_cv_.wait(lk, [&]() { return !queue_.empty(); });
+                    cmd = queue_.front();
+                    queue_.pop_front();
+                }
+                if (cmd.pause) {
+                    cmd.emu->Pause();
+                } else {
+                    cmd.emu->Resume();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    completed_seq_ = cmd.seq;
+                }
+                done_cv_.notify_all();
+            }
+        }
+
+        std::mutex mutex_;
+        std::condition_variable worker_cv_;
+        std::condition_variable done_cv_;
+        std::deque<Command> queue_;
+        uint64_t enqueued_seq_ = 0;
+        uint64_t completed_seq_ = 0;
+    };
 }
 void AndroidWindowedAppContext::NotifyUILoopOfPendingFunctions() {
-    // Only ever called from non-UI threads (emu_thr at boot, binder thread for
-    // surface ops) -- NEVER the GPU present thread -- so blocking here cannot
-    // recreate the request_paint() AB-BA deadlock. Preserves the fork's
-    // synchronous CallInUIThread contract that boot relies on.
+    // Only ever called from non-UI threads (emu_thr at boot, binder/UI thread
+    // for surface ops) -- NEVER the GPU present thread -- so blocking here
+    // cannot recreate the request_paint() AB-BA deadlock. Preserves the fork's
+    // synchronous CallInUIThread contract that boot relies on, while bounding
+    // wait duration when the caller sets ScopedUiNotifyTimeout (surface
+    // lifecycle paths on the Android UI thread) so main_thr stalls never cause
+    // a 5 s Android ANR.
     assert(WindowedAppContext::ui_thread_id_!=std::this_thread::get_id());
+    const int64_t timeout_ms = ae::g_ui_notify_timeout_ms;
     pthread_mutex_lock(&mutex);
     uint64_t ticket = ++exec_requested;
     pending_events |= EVENT_EXECUTE_PENDING_FUNCTIONS;
-    while(exec_completed < ticket && !ui_loop_exited){
-        pthread_cond_wait(&cond, &mutex);
+    if (timeout_ms <= 0) {
+        while(exec_completed < ticket && !ui_loop_exited){
+            pthread_cond_wait(&cond, &mutex);
+        }
+    } else {
+        const auto start = std::chrono::steady_clock::now();
+        while(exec_completed < ticket && !ui_loop_exited){
+            const int64_t elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+            if (elapsed_ms >= timeout_ms) {
+                ae::g_ui_notify_timed_out = true;
+                XELOGW(
+                    "AndroidWindowedAppContext::NotifyUILoopOfPendingFunctions: "
+                    "timed out after {} ms (budget={} ms, ticket={}, "
+                    "exec_completed={})",
+                    elapsed_ms, timeout_ms, ticket, exec_completed);
+                __android_log_print(
+                    ANDROID_LOG_WARN, "XendroidLifecycle",
+                    "NotifyUILoopOfPendingFunctions timed out after %lld ms "
+                    "(ticket=%llu exec_completed=%llu)",
+                    static_cast<long long>(elapsed_ms),
+                    static_cast<unsigned long long>(ticket),
+                    static_cast<unsigned long long>(exec_completed));
+                break;
+            }
+            const int64_t remaining_ms = timeout_ms - elapsed_ms;
+            struct timespec ts = {};
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += remaining_ms / 1000;
+            ts.tv_nsec += (remaining_ms % 1000) * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += ts.tv_nsec / 1000000000L;
+                ts.tv_nsec %= 1000000000L;
+            }
+            int rc = pthread_cond_timedwait(&cond, &mutex, &ts);
+            if (rc != 0 && rc != ETIMEDOUT && rc != EINTR) {
+                ae::g_ui_notify_timed_out = true;
+                XELOGW(
+                    "AndroidWindowedAppContext::NotifyUILoopOfPendingFunctions: "
+                    "pthread_cond_timedwait failed with rc={}",
+                    rc);
+                break;
+            }
+        }
     }
     pthread_mutex_unlock(&mutex);
 }
@@ -974,24 +1138,23 @@ namespace ae{
         return emulator->patcher()->ModuleHashes(emulator->title_id());
     }
     void pause(){
-        // DIRECT call on the calling (Android main) thread. Emulator::Pause() is
-        // idempotent and blocks internally on the audio pause_fence_ + the GPU-worker
-        // fence; the only requirement is the caller is not the audio worker, the GPU
-        // worker, or a guest XThread -- the main thread satisfies all three. Do NOT
-        // marshal via CallInUIThread (that is the surface-marshaling path; redundant +
-        // would stall the paint pump). g_windowed_app_ref->emu is null until the detached
-        // boot thread populates it, so guard exactly like is_paused()/is_running().
-        // Only once the subsystems are up (subsystems_ready): a pause before that,
-        // during setup or after a boot failure, would wait for good on the pause fence
-        // of an audio system whose worker never started.
+        // Serialized off-UI-thread pause with a bounded ANR-safe timeout
+        // (kLifecyclePauseTimeoutMs). The dedicated worker is never the audio
+        // worker, GPU worker, or a guest XThread, and executes Pause/Resume in
+        // strict FIFO order so an async pause that outlives the UI-thread
+        // budget can never race with a subsequent Resume().
         if(g_windowed_app_ref && g_windowed_app_ref->emu &&
-           subsystems_ready.load(std::memory_order_acquire))
-            g_windowed_app_ref->emu->Pause();
+           subsystems_ready.load(std::memory_order_acquire)) {
+            LifecyclePauseController::Instance().Request(
+                g_windowed_app_ref->emu.get(), true, kLifecyclePauseTimeoutMs);
+        }
     }
     void resume(){
         if(g_windowed_app_ref && g_windowed_app_ref->emu &&
-           subsystems_ready.load(std::memory_order_acquire))
-            g_windowed_app_ref->emu->Resume();
+           subsystems_ready.load(std::memory_order_acquire)) {
+            LifecyclePauseController::Instance().Request(
+                g_windowed_app_ref->emu.get(), false, kLifecyclePauseTimeoutMs);
+        }
     }
     void quit(){
     }
@@ -1004,26 +1167,59 @@ namespace ae{
         {
             std::lock_guard<std::mutex> lk(window_mutex);
             old = window;
+            // Clear window immediately so no concurrent surface query or
+            // re-attach can grab the dying ANativeWindow.
+            window = nullptr;
         }
-        // Marshal the teardown to main_thr and BLOCK until it finishes (the
-        // fork's CallInUIThread is synchronous via the pump). Only after the
-        // GPU drain + vkDestroySurfaceKHR is it safe to release the window.
+        // Marshal the teardown to main_thr with a bounded ANR-safe wait
+        // (kSurfaceDetachTimeoutMs). Retain an extra ANativeWindow reference
+        // inside the queued closure so that even if the UI thread returns on
+        // timeout before main_thr finishes GPU drain + vkDestroySurfaceKHR,
+        // the ANativeWindow stays alive until async detach actually completes
+        // (zero use-after-free, zero leak).
         if(g_app_context && g_windowed_app_ref){
             // The real AndroidWindow is emu_window->window() (emu_window is an
             // EmulatorWindow, not an AndroidWindow). See the EVENT_PAINT note above.
             AndroidWindow* win = g_windowed_app_ref->emu_window
                 ? static_cast<AndroidWindow*>(g_windowed_app_ref->emu_window->window()) : nullptr;
             if(win){
-                XELOGI("ae::surface_detach: marshalling DetachSurface to main_thr");
-                g_app_context->CallInUIThread([win]{ win->DetachSurface(); });
+                std::shared_ptr<ANativeWindow> async_window_ref;
+                if (old) {
+                    ANativeWindow_acquire(old);
+                    async_window_ref.reset(old, [](ANativeWindow* w) {
+                        if (w) {
+                            XELOGI("ae::surface_detach: async ANativeWindow_release ({})",
+                                   static_cast<void*>(w));
+                            ANativeWindow_release(w);
+                        }
+                    });
+                }
+                XELOGI("ae::surface_detach: marshalling DetachSurface to main_thr (timeout={} ms)",
+                       kSurfaceDetachTimeoutMs);
+                ScopedUiNotifyTimeout timeout_guard(kSurfaceDetachTimeoutMs);
+                g_app_context->CallInUIThread(
+                    [win, retained = std::move(async_window_ref)]() mutable {
+                        win->DetachSurface();
+                        retained.reset();
+                    });
+                if (timeout_guard.timed_out()) {
+                    XELOGW(
+                        "ae::surface_detach: timed out after {} ms waiting for "
+                        "main_thr DetachSurface; retaining ANativeWindow {} "
+                        "until async completion",
+                        kSurfaceDetachTimeoutMs, static_cast<void*>(old));
+                    __android_log_print(
+                        ANDROID_LOG_WARN, "XendroidLifecycle",
+                        "ae::surface_detach timed out after %lld ms; retaining "
+                        "ANativeWindow %p until async detach completes",
+                        static_cast<long long>(kSurfaceDetachTimeoutMs),
+                        static_cast<void*>(old));
+                }
             }
         }
-        {
-            std::lock_guard<std::mutex> lk(window_mutex);
-            if(window == old) window = nullptr;
-        }
         if(old){
-            XELOGI("ae::surface_detach: ANativeWindow_release");
+            XELOGI("ae::surface_detach: caller ANativeWindow_release ({})",
+                   static_cast<void*>(old));
             ANativeWindow_release(old);
         }
     }
@@ -1045,15 +1241,24 @@ namespace ae{
         }
         // Pre-boot: just stash the window; main_thr snapshots it during
         // SetupGraphicsSystemPresenterPainting. Post-boot: marshal a recreate
-        // (async is fine -- the new swapchain comes up on the next paint tick).
+        // with a bounded ANR-safe wait (pending_functions_ is FIFO so any
+        // prior in-flight DetachSurface finishes before UpdateSurface runs).
         if(!g_app_context || !g_windowed_app_ref) return;
         // The real AndroidWindow is emu_window->window() (emu_window is an
         // EmulatorWindow, not an AndroidWindow). See the EVENT_PAINT note above.
         AndroidWindow* win = g_windowed_app_ref->emu_window
             ? static_cast<AndroidWindow*>(g_windowed_app_ref->emu_window->window()) : nullptr;
         if(!win) return;
-        XELOGI("ae::surface_attach: marshalling UpdateSurface to main_thr");
+        XELOGI("ae::surface_attach: marshalling UpdateSurface to main_thr (timeout={} ms)",
+               kSurfaceDetachTimeoutMs);
+        ScopedUiNotifyTimeout timeout_guard(kSurfaceDetachTimeoutMs);
         g_app_context->CallInUIThread([win]{ win->UpdateSurface(); });
+        if (timeout_guard.timed_out()) {
+            XELOGW(
+                "ae::surface_attach: timed out after {} ms waiting for "
+                "main_thr UpdateSurface; continuing asynchronously",
+                kSurfaceDetachTimeoutMs);
+        }
     }
 
     void surface_resize(int width, int height){

@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -91,6 +92,44 @@ private data class GpuCounter(
     val busy: Long,
     val total: Long,
 )
+
+/**
+ * Reads `/sys/class/kgsl/kgsl/page_alloc` and permanently caches unavailability for the session
+ * after the first read/permission error (e.g. Android 15 SELinux `EACCES`), preventing repeated
+ * 1 Hz audit denials.
+ */
+internal class KgslMemoryReader(
+    private val readText: () -> String = { File(KgslMemory.PATH).readText() },
+) {
+    @Volatile
+    private var unavailable: Boolean = false
+
+    val isUnavailable: Boolean
+        get() = unavailable
+
+    fun readBytes(): Long? {
+        if (unavailable) return null
+        val text = try {
+            readText()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            unavailable = true
+            return null
+        }
+        return KgslMemory.parse(text)
+    }
+
+    internal fun resetForTest() {
+        unavailable = false
+    }
+}
+
+internal object SessionKgslMemoryReader {
+    private val delegate = KgslMemoryReader()
+
+    fun readBytes(): Long? = delegate.readBytes()
+}
 
 private data class GpuSource(
     val directPercentFile: File? = null,
@@ -384,6 +423,7 @@ fun FpsOverlay(
         var previousPresentNs = previousWallNs
         var previousGpu: GpuCounter? = null
         var gpuSource: GpuSource? = null
+        var gpuSourceProbed = false
         var tick = 0L
         var previousGenerated = -1L
         var previousGeneratedNs = 0L
@@ -430,8 +470,9 @@ fun FpsOverlay(
             var nextGpuMemory = gpuMemory
             var nextControllerBattery = controllerBattery
             val stats = withContext(Dispatchers.IO) {
-                if (HudMetric.GPU in metrics && gpuSource == null) {
+                if (HudMetric.GPU in metrics && !gpuSourceProbed) {
                     gpuSource = findGpuSource()
+                    gpuSourceProbed = true
                 }
 
                 val newCpuMs = if (HudMetric.CPU in metrics) Process.getElapsedCpuTime() else previousCpuMs
@@ -481,9 +522,9 @@ fun FpsOverlay(
                         PowerReading(BatteryReadout.watts(it.currentRaw, it.voltageRaw), it.percent, it.pluggedIn, left, it.minutesToFull)
                     }
                 }
-                // 15g: KGSL's total once a second (one small sysfs read).
+                // 15g: KGSL's total once a second (cached unavailable on first SELinux/IO denial).
                 if (HudMetric.GPU_MEMORY in metrics && tick % pollHz.coerceIn(1, 10) == 0L) {
-                    nextGpuMemory = runCatching { KgslMemory.parse(File(KgslMemory.PATH).readText()) }.getOrNull()
+                    nextGpuMemory = SessionKgslMemoryReader.readBytes()
                 }
                 if (HudMetric.CONTROLLER_BATTERY in metrics && tick % pollHz.coerceIn(1, 10) == 0L) {
                     nextControllerBattery = readControllerBatteryPercent()

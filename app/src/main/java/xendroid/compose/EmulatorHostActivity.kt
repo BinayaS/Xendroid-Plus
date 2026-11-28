@@ -2401,7 +2401,12 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         pauseForLifecycle()
 
+        val detachStartMs = SystemClock.elapsedRealtime()
         session.detachSurface()
+        val detachElapsedMs = SystemClock.elapsedRealtime() - detachStartMs
+        if (detachElapsedMs >= 1500L) {
+            recordEvent("surface", "detachSurface slow/timed-out (${detachElapsedMs} ms)", flush = true)
+        }
     }
 
     override fun onPause() {
@@ -2455,11 +2460,17 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (!session.booted) return
         releaseGuestInput()
         if (!session.isPaused()) {
+            val pauseStartMs = SystemClock.elapsedRealtime()
             session.pause()
+            val pauseElapsedMs = SystemClock.elapsedRealtime() - pauseStartMs
             pausedByLifecycle = true
-            recordEvent("pause", "guest paused by the app lifecycle")
+            if (pauseElapsedMs >= 1500L) {
+                recordEvent("pause", "guest lifecycle pause slow/timed-out (${pauseElapsedMs} ms)", flush = true)
+            } else {
+                recordEvent("pause", "guest paused by the app lifecycle")
+            }
         }
-        menuPaused.value = session.isPaused()
+        menuPaused.value = session.isPaused() || pausedByLifecycle
     }
 
     private fun resumeForLifecycle() {

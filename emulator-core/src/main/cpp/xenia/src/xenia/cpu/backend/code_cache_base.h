@@ -193,10 +193,14 @@ class CodeCacheBase : public CodeCache {
   };
 
   ScopedCodeEmitter EnterCodeEmitter() {
+    compilation_epoch_.fetch_add(1, std::memory_order_release);
     return ScopedCodeEmitter(active_emitters_);
   }
-  uint32_t active_emitters() const {
+  uint32_t active_emitters() const override {
     return active_emitters_.load(std::memory_order_acquire);
+  }
+  uint64_t compilation_epoch() const override {
+    return compilation_epoch_.load(std::memory_order_acquire);
   }
 
   bool has_indirection_table() { return indirection_table_base_ != nullptr; }
@@ -649,9 +653,18 @@ class CodeCacheBase : public CodeCache {
       }
 #endif
 
-      // Flush I-cache in a single contiguous call covering any pre-entry
-      // alignment padding, emitted machine code, and trailing trap/unwind fill.
-      const size_t flush_size = generated_code_offset_ - pad_start_offset;
+      // Flush I-cache in a single contiguous call covering only the bytes
+      // actually written (pre-entry alignment padding, emitted machine code,
+      // and trailing trap/unwind fill when present) — skipping unwritten
+      // alignment slack past func_info.code_size.total when no unwind tail was
+      // written.
+      const size_t written_end_offset =
+          (end_write_address > tail_write_address)
+              ? generated_code_offset_
+              : (aligned_entry_offset + func_info.code_size.total);
+      const size_t flush_size = written_end_offset > pad_start_offset
+                                    ? (written_end_offset - pad_start_offset)
+                                    : 0;
       if (flush_size > 0) {
         auto flush_write_address =
             generated_code_write_base_ + pad_start_offset;
@@ -668,6 +681,7 @@ class CodeCacheBase : public CodeCache {
           self().FlushCodeRange(flush_write_address, flush_size);
         }
       }
+      compilation_epoch_.fetch_add(1, std::memory_order_release);
     }
 
     // Post-placement hook (e.g. VTune notification).
@@ -796,6 +810,7 @@ class CodeCacheBase : public CodeCache {
   size_t generated_code_offset_ = 0;
   std::atomic<size_t> generated_code_offset_hint_ = {0};
   std::atomic<uint32_t> active_emitters_{0};
+  std::atomic<uint64_t> compilation_epoch_{0};
   std::mutex committed_indirection_mutex_;
   std::vector<std::pair<uint32_t, uint32_t>> committed_indirection_ranges_;
   // Last 64 MiB step logged by CheckCapacity.

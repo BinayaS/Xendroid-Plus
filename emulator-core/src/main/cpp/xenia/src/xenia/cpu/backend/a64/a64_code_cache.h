@@ -10,15 +10,19 @@
 #ifndef XENIA_CPU_BACKEND_A64_A64_CODE_CACHE_H_
 #define XENIA_CPU_BACKEND_A64_A64_CODE_CACHE_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
+#if !defined(XENIA_CPU_BACKEND_A64_CODE_CACHE_PURE_LOGIC_ONLY)
 #include "xenia/cpu/backend/a64/a64_direct_call.h"
 #include "xenia/cpu/backend/code_cache_base.h"
+#endif
 
 namespace xe {
 namespace cpu {
@@ -50,6 +54,32 @@ inline constexpr size_t ComputeLoopHeaderAlignmentPaddingForPage(
   }
   return (32u - (page_off & 31u)) & 31u;
 }
+
+// Computes the exact cache-line-aligned [out_start, out_end) maintenance span
+// covering [addr, addr + size) for ARM64 DC CVAU / IC IVAU loops. Returns false
+// for zero-size spans, non-power-of-two line sizes, or address-space overflow
+// so FlushCodeRange can never walk beyond the written range.
+inline constexpr bool ComputeExactCodeCacheFlushSpan(uintptr_t addr,
+                                                     size_t size,
+                                                     size_t line_size,
+                                                     uintptr_t* out_start,
+                                                     uintptr_t* out_end) {
+  if (!out_start || !out_end || addr == 0 || size == 0 || line_size == 0 ||
+      (line_size & (line_size - 1u)) != 0) {
+    return false;
+  }
+  if (size > (std::numeric_limits<uintptr_t>::max() - addr)) {
+    return false;
+  }
+  const uintptr_t mask = static_cast<uintptr_t>(line_size - 1u);
+  const uintptr_t start = addr & ~mask;
+  const uintptr_t end = addr + size;
+  *out_start = start;
+  *out_end = end;
+  return start < end;
+}
+
+#if !defined(XENIA_CPU_BACKEND_A64_CODE_CACHE_PURE_LOGIC_ONLY)
 
 class A64CodeCache : public CodeCacheBase<A64CodeCache> {
  public:
@@ -134,6 +164,8 @@ class A64CodeCache : public CodeCacheBase<A64CodeCache> {
   std::unordered_map<uintptr_t, uint32_t> pic_caller_by_gate_;
   std::unordered_map<uint32_t, std::vector<uintptr_t>> pic_sites_by_caller_;
 };
+
+#endif  // !defined(XENIA_CPU_BACKEND_A64_CODE_CACHE_PURE_LOGIC_ONLY)
 
 }  // namespace a64
 }  // namespace backend

@@ -35,6 +35,12 @@ class CodeCache {
 
   // Finds platform-specific function unwind info for the given host PC.
   virtual void* LookupUnwindInfo(uint64_t host_pc) = 0;
+
+  // Number of emitters currently translating code into this cache.
+  virtual uint32_t active_emitters() const { return 0; }
+  // Monotonic counter bumped when code emission begins or code is placed, used
+  // to distinguish active initial precompilation from a frame-0 deadlock.
+  virtual uint64_t compilation_epoch() const { return 0; }
 };
 
 }  // namespace backend

@@ -129,26 +129,32 @@ void A64CodeCache::FlushCodeRange(void* write_address, void* execute_address,
   void* target = execute_address ? execute_address : write_address;
   FlushInstructionCache(GetCurrentProcess(), target, size);
 #elif XE_ARCH_ARM64 && !XE_PLATFORM_MAC
-  uint64_t ctr_el0 = 0;
-  asm volatile("mrs %0, ctr_el0" : "=r"(ctr_el0));
+  // Linux/Android normalizes CTR_EL0 across heterogeneous cores to the system
+  // minimum DminLine/IminLine, so caching it avoids repeated MRS overhead.
+  static const uint64_t ctr_el0 = []() -> uint64_t {
+    uint64_t val = 0;
+    asm volatile("mrs %0, ctr_el0" : "=r"(val));
+    return val;
+  }();
   const size_t dline = size_t(4) << ((ctr_el0 >> 16) & 0xFu);
   const size_t iline = size_t(4) << (ctr_el0 & 0xFu);
 
-  if (write_address) {
-    const uintptr_t d_start =
-        reinterpret_cast<uintptr_t>(write_address) & ~(dline - 1);
-    const uintptr_t d_end = reinterpret_cast<uintptr_t>(write_address) + size;
+  uintptr_t d_start = 0;
+  uintptr_t d_end = 0;
+  if (ComputeExactCodeCacheFlushSpan(
+          reinterpret_cast<uintptr_t>(write_address), size, dline, &d_start,
+          &d_end)) {
     for (uintptr_t p = d_start; p < d_end; p += dline) {
       asm volatile("dc cvau, %0" : : "r"(p) : "memory");
     }
   }
   asm volatile("dsb ish" : : : "memory");
 
-  if (execute_address) {
-    const uintptr_t i_start =
-        reinterpret_cast<uintptr_t>(execute_address) & ~(iline - 1);
-    const uintptr_t i_end =
-        reinterpret_cast<uintptr_t>(execute_address) + size;
+  uintptr_t i_start = 0;
+  uintptr_t i_end = 0;
+  if (ComputeExactCodeCacheFlushSpan(
+          reinterpret_cast<uintptr_t>(execute_address), size, iline, &i_start,
+          &i_end)) {
     for (uintptr_t p = i_start; p < i_end; p += iline) {
       asm volatile("ic ivau, %0" : : "r"(p) : "memory");
     }

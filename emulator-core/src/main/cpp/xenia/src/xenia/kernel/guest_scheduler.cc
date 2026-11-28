@@ -21,6 +21,9 @@
 #include <unistd.h>
 #include <cerrno>
 #endif
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
@@ -28,9 +31,11 @@
 #include "xenia/base/math.h"
 #include "xenia/base/mutex.h"
 #include "xenia/cpu/backend/backend.h"
+#include "xenia/cpu/backend/code_cache.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/stack_walker.h"
+#include "xenia/emulator.h"
 #include "xenia/kernel/kernel_flags.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/xobject.h"
@@ -72,6 +77,13 @@ DEFINE_uint32(
     "per further call instead of returning at once, giving the host core "
     "back. Delays the spinner's reaction to new work by up to as much. 0 - "
     "off. Read at run time (debug.xendroid.yield_sleep_us on Android).",
+    "Kernel");
+DEFINE_int32(
+    guest_io_thread_nice, 10,
+    "POSIX nice priority [-20, 19] applied to GuestScheduler background I/O "
+    "worker threads. Default 10 keeps background I/O off big cores; set 0 to "
+    "bisect nice +10 vs 0 on mobile SoCs. Overridable on Android via "
+    "debug.xendroid.guest_io_nice (read once and cached).",
     "Kernel");
 
 namespace xe {
@@ -131,15 +143,34 @@ struct ScopedGuestIoThread {
   int32_t tid_;
 };
 
+const char* GetCachedGuestIoNiceOverrideProp() {
+#if defined(__ANDROID__)
+  static const std::string cached_prop = []() -> std::string {
+    char prop_val[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.guest_io_nice", prop_val) > 0) {
+      return std::string(prop_val);
+    }
+    return {};
+  }();
+  return cached_prop.empty() ? nullptr : cached_prop.c_str();
+#else
+  return nullptr;
+#endif
+}
+
 void ApplyBackgroundIoPriority(const char* what) {
 #if XE_PLATFORM_LINUX
   static constexpr int kIoNice = 10;
+  const int io_nice = ResolveGuestIoThreadNice(
+      cvars::guest_io_thread_nice, GetCachedGuestIoNiceOverrideProp());
   errno = 0;
-  if (setpriority(PRIO_PROCESS, 0, kIoNice) != 0) {
+  const int res = (io_nice == kIoNice) ? setpriority(PRIO_PROCESS, 0, kIoNice)
+                                       : setpriority(PRIO_PROCESS, 0, io_nice);
+  if (res != 0) {
     static std::atomic<bool> failed_once{false};
     bool expected = false;
     if (failed_once.compare_exchange_strong(expected, true)) {
-      XELOGW("{}: setpriority({}) failed: errno {} ({})", what, kIoNice, errno,
+      XELOGW("{}: setpriority({}) failed: errno {} ({})", what, io_nice, errno,
              std::strerror(errno));
     }
     return;
@@ -1953,7 +1984,7 @@ void GuestScheduler::RunLoop(int cpu_index) {
                           std::chrono::seconds(1));
       cpu.parked.store(false);
       bool warned = false;
-      if (!dispatched_any_.load() &&
+      if (!dispatched_any_.load() && !IsPausedOrInitialPrecompiling() &&
           never_dispatched_warned_.compare_exchange_strong(warned, true)) {
         XELOGW(
             "GuestScheduler: no guest fiber dispatched after 1s, every guest "
@@ -2209,12 +2240,39 @@ std::string FormatWaitShape(const XThread::SchedulerLinks& links) {
 }
 }  // namespace
 
+WatchdogTickInput GuestScheduler::SampleWatchdogInput() const {
+  WatchdogTickInput input{};
+  input.guest_time_hold_count = Clock::GuestTimeHoldCount();
+  input.dispatched_any = dispatched_any_.load(std::memory_order_acquire);
+  input.frame_number = xe::logging::GetFrameNumber();
+  if (kernel_state_) {
+    if (Emulator* emu = kernel_state_->emulator()) {
+      input.is_paused = emu->is_paused();
+      if (cpu::Processor* proc = emu->processor()) {
+        if (cpu::backend::Backend* backend = proc->backend()) {
+          if (cpu::backend::CodeCache* cache = backend->code_cache()) {
+            input.active_code_emitters = cache->active_emitters();
+            input.code_compile_epoch = cache->compilation_epoch();
+          }
+        }
+      }
+    }
+  }
+  return input;
+}
+
+bool GuestScheduler::IsPausedOrInitialPrecompiling() const {
+  const WatchdogTickInput input = SampleWatchdogInput();
+  return input.is_paused || input.guest_time_hold_count > 0 ||
+         (input.frame_number == 0 && input.active_code_emitters > 0);
+}
+
 void GuestScheduler::ReportNoProgress() {
   XELOGW(
       "GuestScheduler: no guest frame presented in {} watchdog ticks while the "
       "dispatch threads keep switching. Every fiber below is waiting on "
       "something none of them is producing:",
-      no_progress_ticks_);
+      watchdog_progress_.no_progress_ticks);
   uint64_t now_ms = Clock::QueryHostUptimeMillis();
   std::lock_guard<std::mutex> lock(lock_);
   for (int i = 0; i < kMaxCpus; ++i) {
@@ -2310,16 +2368,13 @@ void GuestScheduler::WatchdogLoop() {
       break;
     }
     // No-progress detection, outside lock_ (ReportNoProgress takes it).
-    // Only meaningful once something has been dispatched, so a title still
-    // loading is not reported.
-    uint32_t frame = xe::logging::GetFrameNumber();
-    if (frame != last_frame_number_ || !dispatched_any_.load()) {
-      last_frame_number_ = frame;
-      no_progress_ticks_ = 0;
-      no_progress_reported_ = false;
-    } else if (++no_progress_ticks_ >= kNoProgressReportTicks &&
-               !no_progress_reported_) {
-      no_progress_reported_ = true;
+    // Suspended while paused, while guest time is held (e.g. synchronous
+    // pipeline compile), or during active frame-0 JIT precompilation so pauses
+    // and boot precompile bursts do not emit false-positive wedge dumps.
+    const WatchdogTickInput tick_input = SampleWatchdogInput();
+    const WatchdogTickDecision decision = EvaluateWatchdogProgress(
+        watchdog_progress_, tick_input, kNoProgressReportTicks);
+    if (decision.should_report_no_progress) {
       ReportNoProgress();
     }
 
@@ -2327,7 +2382,8 @@ void GuestScheduler::WatchdogLoop() {
     std::lock_guard<std::mutex> lock(lock_);
     for (int i = 0; i < kMaxCpus; ++i) {
       XThread* running = cpus_[i].current_thread;
-      if (running && now >= cpus_[i].quantum_deadline_tick) {
+      if (!decision.paused_or_held && running &&
+          now >= cpus_[i].quantum_deadline_tick) {
         running->thread_state()->context()->preempt_requested = 1;
       }
       // Stall detector: a dispatch count that has not moved for a whole
@@ -2335,16 +2391,12 @@ void GuestScheduler::WatchdogLoop() {
       // never reaches a safepoint or declines each one (see irql_defers and
       // lock_defers), flag cleared means it yields but makes no progress.
       uint64_t seq = cpus_[i].switch_seq.load(std::memory_order_relaxed);
-      if (!running || seq != stall_last_seq_[i]) {
-        stall_last_seq_[i] = seq;
-        stall_ticks_[i] = 0;
-        stall_reported_[i] = false;
+      if (!EvaluateWatchdogCpuStallTick(decision.suspended, running != nullptr,
+                                        seq, stall_last_seq_[i],
+                                        stall_ticks_[i], stall_reported_[i],
+                                        kStallReportTicks)) {
         continue;
       }
-      if (++stall_ticks_[i] < kStallReportTicks || stall_reported_[i]) {
-        continue;
-      }
-      stall_reported_[i] = true;
       auto* context = running->thread_state()->context();
       // In user code r13 is not the KPCR, and the membase is user mode's.
       const std::string irql = WatchdogIrql(running);

@@ -270,6 +270,209 @@ void TestHostCachedCoherentUploadRingPolicy(const fs::path& xenia_src) {
   W7_3A_CHECK(vk_pool_h.find("device_address_out") != std::string::npos);
 }
 
+// -----------------------------------------------------------------------------
+// Task 3A.3: VulkanDevice negotiation for VK_EXT_descriptor_buffer (Turnip +
+// PanVK v9+ only) & VK_KHR_external_memory_fd + deviceUUID/driverUUID.
+// -----------------------------------------------------------------------------
+void TestDescriptorBufferPolicyAndDeviceNegotiation(const fs::path& xenia_src) {
+  namespace vkq = xe::gpu::vulkan;
+
+  // 1. IsPanvkV9OrNewer classification (Valhall v9+/5th-Gen vs Bifrost v6/v7).
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Mali-G615 (Panfrost)", "Mesa 25.1.0"));
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Mali-G710 MC10", "Mesa 25.0.0"));
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Immortalis-G720", "Mesa 25.1.0"));
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Mali-G310", "Mesa 25.1"));
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Mali-G510", "Mesa 25.1"));
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Mali-G610", "Mesa 25.1"));
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Mali-G715", "Mesa 25.1"));
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Mali-G925", "Mesa 25.1"));
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Mali-Unknown", "Mesa 25.1 (v10)"));
+  W7_3A_CHECK(vkq::IsPanvkV9OrNewer("Mali-Unknown", "PanVK v9"));
+  // Bifrost / pre-v9 MUST be rejected!
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer("Mali-G52 (Panfrost)", "Mesa 25.1.0"));
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer("Mali-G76", "Mesa 25.1.0"));
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer("Mali-G78", "Mesa 25.1.0"));
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer("Mali-G71", "Mesa 25.1.0"));
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer("Mali-G57", "Mesa 25.1.0"));
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer("Mali-G68", "Mesa 25.1.0"));
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer("Mali-Unknown", "Mesa 25.1 (v7)"));
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer("Mali-Unknown", "Mesa 25.1 (v6)"));
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer(nullptr, nullptr));
+  W7_3A_CHECK(!vkq::IsPanvkV9OrNewer("Mali-Unknown", "Mesa 25.1"));
+
+  auto make_valid_input = []() {
+    vkq::DescriptorBufferPolicyInput in;
+    in.cvar_enabled = true;
+    in.driver_id = vkq::kVkDriverIdMesaTurnip;
+    in.is_panvk = false;
+    in.is_panvk_v9_or_newer = false;
+    in.ext_enabled = true;
+    in.feature_descriptor_buffer = true;
+    in.feature_buffer_device_address = true;
+    in.pfns_loaded = true;
+    in.max_descriptor_buffer_bindings = 4;
+    in.max_resource_descriptor_buffer_bindings = 4;
+    in.max_sampler_descriptor_buffer_bindings = 2;
+    in.max_resource_descriptor_buffer_range = 16u * 1024u * 1024u;
+    in.max_sampler_descriptor_buffer_range = 256u * 1024u;
+    in.descriptor_buffer_offset_alignment = 64u;
+    in.uniform_buffer_descriptor_size = 16u;
+    in.storage_buffer_descriptor_size = 16u;
+    in.sampled_image_descriptor_size = 64u;
+    in.sampler_descriptor_size = 32u;
+    in.edram_fragment_shader_interlock = false;
+    in.use_shader_objects = false;
+    in.has_shared_memory_bda = true;
+    in.has_shared_memory_host_buffer = false;
+    return in;
+  };
+
+  // 2. Turnip + all caps + cvar=true -> enabled.
+  W7_3A_CHECK(vkq::EvaluateDescriptorBufferPolicy(make_valid_input()).enabled);
+
+  // 3. PanVK v9+ (e.g. Mali-G615/G710/G720) -> enabled.
+  {
+    auto in = make_valid_input();
+    in.driver_id = vkq::kVkDriverIdMesaPanvk;
+    in.is_panvk = true;
+    in.is_panvk_v9_or_newer = true;
+    W7_3A_CHECK(vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // PanVK wrapper with driverID==0 (malisx2/kbase) on v9+ -> enabled.
+  {
+    auto in = make_valid_input();
+    in.driver_id = 0;
+    in.is_panvk = true;
+    in.is_panvk_v9_or_newer = true;
+    W7_3A_CHECK(vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // 4. PanVK Bifrost (< v9) -> rejected.
+  {
+    auto in = make_valid_input();
+    in.driver_id = vkq::kVkDriverIdMesaPanvk;
+    in.is_panvk = true;
+    in.is_panvk_v9_or_newer = false;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // 5. Proprietary Qualcomm (8), Arm Mali (9), Samsung Xclipse (21), RADV (3)
+  //    -> rejected EVEN IF driver advertises VK_EXT_descriptor_buffer!
+  for (uint32_t blocked_id :
+       {vkq::kVkDriverIdQualcommProprietary, vkq::kVkDriverIdArmProprietary,
+        vkq::kVkDriverIdSamsungProprietary, vkq::kVkDriverIdMesaRadv, 0u}) {
+    auto in = make_valid_input();
+    in.driver_id = blocked_id;
+    in.is_panvk = false;
+    in.is_panvk_v9_or_newer = false;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+
+  // 6. CVar=false -> disabled.
+  {
+    auto in = make_valid_input();
+    in.cvar_enabled = false;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // Missing BDA -> disabled.
+  {
+    auto in = make_valid_input();
+    in.feature_buffer_device_address = false;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // Missing PFNs -> disabled.
+  {
+    auto in = make_valid_input();
+    in.pfns_loaded = false;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // Low maxSamplerDescriptorBufferRange (< 64 KiB) -> disabled.
+  {
+    auto in = make_valid_input();
+    in.max_sampler_descriptor_buffer_range = 32u * 1024u;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // Low maxResourceDescriptorBufferRange (< 4 MiB) -> disabled.
+  {
+    auto in = make_valid_input();
+    in.max_resource_descriptor_buffer_range = 2u * 1024u * 1024u;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // Non-power-of-two alignment -> disabled.
+  {
+    auto in = make_valid_input();
+    in.descriptor_buffer_offset_alignment = 48u;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // FSI active -> disabled.
+  {
+    auto in = make_valid_input();
+    in.edram_fragment_shader_interlock = true;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // Shader objects active -> disabled.
+  {
+    auto in = make_valid_input();
+    in.use_shader_objects = true;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // Missing shared memory BDA -> disabled.
+  {
+    auto in = make_valid_input();
+    in.has_shared_memory_bda = false;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+  // Shared memory host_buffer active -> disabled.
+  {
+    auto in = make_valid_input();
+    in.has_shared_memory_host_buffer = true;
+    W7_3A_CHECK(!vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+  }
+
+  // 7. Static source & Refuted Fence checks on VulkanDevice and .inc tables.
+  const std::string vk_device_h =
+      ReadSourceText(xenia_src / "ui" / "vulkan" / "vulkan_device.h");
+  const std::string vk_device_cc =
+      ReadSourceText(xenia_src / "ui" / "vulkan" / "vulkan_device.cc");
+  const std::string dbuf_inc = ReadSourceText(
+      xenia_src / "ui" / "vulkan" / "functions" /
+      "device_ext_descriptor_buffer.inc");
+  const std::string ext_fd_inc = ReadSourceText(
+      xenia_src / "ui" / "vulkan" / "functions" /
+      "device_khr_external_memory_fd.inc");
+
+  // Refuted Fence #15: ZERO VK_EXT_descriptor_heap anywhere in vulkan_device!
+  W7_3A_CHECK(vk_device_h.find("VK_EXT_descriptor_heap") == std::string::npos);
+  W7_3A_CHECK(vk_device_cc.find("VK_EXT_descriptor_heap") == std::string::npos);
+
+  // CVar default false + boot prop override + UUIDs + extensions + PFNs.
+  W7_3A_CHECK(vk_device_cc.find("vulkan_use_descriptor_buffer, false") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_device_cc.find("debug.xendroid.descriptor_buffer") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_device_h.find("ext_EXT_descriptor_buffer") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_device_h.find("ext_KHR_external_memory_fd") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_device_h.find("deviceUUID[VK_UUID_SIZE]") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_device_h.find("driverUUID[VK_UUID_SIZE]") !=
+              std::string::npos);
+  W7_3A_CHECK(vk_device_h.find("isPanvkV9OrNewer") != std::string::npos);
+  W7_3A_CHECK(vk_device_cc.find("VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES") !=
+              std::string::npos);
+  W7_3A_CHECK(dbuf_inc.find("vkGetDescriptorSetLayoutSizeEXT") !=
+              std::string::npos);
+  W7_3A_CHECK(dbuf_inc.find("vkGetDescriptorSetLayoutBindingOffsetEXT") !=
+              std::string::npos);
+  W7_3A_CHECK(dbuf_inc.find("vkGetDescriptorEXT") != std::string::npos);
+  W7_3A_CHECK(dbuf_inc.find("vkCmdBindDescriptorBuffersEXT") !=
+              std::string::npos);
+  W7_3A_CHECK(dbuf_inc.find("vkCmdSetDescriptorBufferOffsetsEXT") !=
+              std::string::npos);
+  W7_3A_CHECK(ext_fd_inc.find("vkGetMemoryFdKHR") != std::string::npos);
+  W7_3A_CHECK(ext_fd_inc.find("vkGetMemoryFdPropertiesKHR") !=
+              std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -285,6 +488,7 @@ int main(int argc, char** argv) {
   TestReplayWaitMsDedupFix(xenia_src);
   TestTurnipPushDescriptorBlacklistAndSmallReadbackRetirement(xenia_src);
   TestHostCachedCoherentUploadRingPolicy(xenia_src);
+  TestDescriptorBufferPolicyAndDeviceNegotiation(xenia_src);
 
   std::printf("wave7_onda3a_vk_desc_rings_test: PASS\n");
   return 0;

@@ -1,0 +1,8 @@
+// VK_EXT_descriptor_buffer functions used in Xenia.
+#ifdef VK_EXT_descriptor_buffer
+XE_UI_VULKAN_FUNCTION(vkGetDescriptorSetLayoutSizeEXT)
+XE_UI_VULKAN_FUNCTION(vkGetDescriptorSetLayoutBindingOffsetEXT)
+XE_UI_VULKAN_FUNCTION(vkGetDescriptorEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdBindDescriptorBuffersEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdSetDescriptorBufferOffsetsEXT)
+#endif

@@ -559,6 +559,7 @@ inline GrowBarrierPlan ResolveGrowBarrierStates(
 
 DECLARE_bool(vulkan_defer_resolve_clears);
 DECLARE_bool(vulkan_depth_unorm24);
+DECLARE_bool(vulkan_depth_unorm24_probe);
 DECLARE_bool(vulkan_normalize_dontcare_keys);
 DECLARE_bool(vulkan_msaa_4x_as_2x2);
 DECLARE_bool(vulkan_msaa_single_sample_storage);

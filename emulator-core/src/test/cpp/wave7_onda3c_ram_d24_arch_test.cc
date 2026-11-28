@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 
+#include "xenia/gpu/vulkan/d24s8_precision_probe.h"
 #include "xenia/guest_ram_opaque_fd.h"
 
 namespace {
@@ -69,7 +70,15 @@ std::string ReadFileText(const fs::path& path) {
   W7_3C_CHECK(in.good());
   std::ostringstream ss;
   ss << in.rdbuf();
-  return ss.str();
+  std::string raw = ss.str();
+  std::string normalized;
+  normalized.reserve(raw.size());
+  for (char c : raw) {
+    if (c != '\r') {
+      normalized.push_back(c);
+    }
+  }
+  return normalized;
 }
 
 std::string ToLowerAscii(const std::string& input) {
@@ -249,6 +258,90 @@ void TestOpaqueFdSourceContracts(const fs::path& repo_root) {
   W7_3C_CHECK(mem_text.find("physical_mapping_") != std::string::npos);
 }
 
+// ============================================================================
+// Task 3C.2: Clean-Room Shader-Less D24S8 Precision Probe Tests
+// ============================================================================
+
+void TestD24S8ProbeValuesAndReadback() {
+  namespace vk = xe::gpu::vulkan;
+
+  W7_3C_CHECK(vk::kD24S8ProbeValueCount == 8u);
+  const uint32_t expected[8] = {
+      0x000001u, 0x000002u, 0x000100u, 0x3FFFFFu,
+      0x7FFFFFu, 0x800000u, 0xFFFFFDu, 0xFFFFFEu,
+  };
+  for (size_t i = 0; i < 8u; ++i) {
+    W7_3C_CHECK(vk::kD24S8ProbeValues[i] == expected[i]);
+    const float f = vk::D24S8ProbeFloatForIndex(i);
+    W7_3C_CHECK(f > 0.0f && f < 1.0f);
+    // Mathematical bijection in IEEE-754 float32 for 24-bit UNORM.
+    const uint32_t reconstructed =
+        static_cast<uint32_t>(std::llround(static_cast<double>(f) * 16777215.0));
+    W7_3C_CHECK(reconstructed == expected[i]);
+  }
+  W7_3C_CHECK(vk::D24S8ProbeFloatForIndex(8u) == 0.0f);
+
+  // Exact match with clean zero upper 8 bits.
+  size_t mismatch = 999u;
+  W7_3C_CHECK(vk::EvaluateD24S8ProbeReadback(expected, 8u, &mismatch));
+
+  // Top 8 bits (undefined / stencil padding from DEPTH_BIT copy) carrying
+  // arbitrary garbage MUST still pass.
+  uint32_t with_upper_garbage[8] = {};
+  for (size_t i = 0; i < 8u; ++i) {
+    with_upper_garbage[i] =
+        (static_cast<uint32_t>(0xAAu ^ (i * 0x13u)) << 24) | expected[i];
+  }
+  W7_3C_CHECK(vk::EvaluateD24S8ProbeReadback(with_upper_garbage, 8u, &mismatch));
+
+  // Off-by-1 LSB at every single index MUST fail and report the exact index.
+  for (size_t bad = 0; bad < 8u; ++bad) {
+    uint32_t perturbed[8] = {};
+    std::memcpy(perturbed, with_upper_garbage, sizeof(perturbed));
+    perturbed[bad] ^= 1u;  // 1 LSB error (e.g. FP16/FP24 quantization)
+    size_t reported = 999u;
+    W7_3C_CHECK(!vk::EvaluateD24S8ProbeReadback(perturbed, 8u, &reported));
+    W7_3C_CHECK(reported == bad);
+  }
+
+  // Null / short buffer MUST fail safely.
+  W7_3C_CHECK(!vk::EvaluateD24S8ProbeReadback(nullptr, 8u, &mismatch));
+  W7_3C_CHECK(!vk::EvaluateD24S8ProbeReadback(expected, 7u, &mismatch));
+}
+
+void TestD24S8ProbeSourceContracts(const fs::path& repo_root) {
+  const fs::path xe_root =
+      repo_root / "emulator-core/src/main/cpp/xenia/src/xenia";
+  const fs::path probe_h = xe_root / "gpu/vulkan/d24s8_precision_probe.h";
+  const fs::path probe_cc = xe_root / "gpu/vulkan/d24s8_precision_probe.cc";
+  const fs::path rtc_cc = xe_root / "gpu/vulkan/vulkan_render_target_cache.cc";
+
+  // Legal hygiene: 100% clean-room, zero kiwi_/PolyForm tokens.
+  AssertCleanRoomHygiene(probe_h);
+  AssertCleanRoomHygiene(probe_cc);
+
+  // Shader-less Vulkan 1.0 core verification: uses vkCmdClearAttachments +
+  // vkCmdCopyImageToBuffer (NO shader module / graphics pipeline!).
+  const std::string probe_text = ReadFileText(probe_cc);
+  W7_3C_CHECK(probe_text.find("vkCmdClearAttachments") != std::string::npos);
+  W7_3C_CHECK(probe_text.find("vkCmdCopyImageToBuffer") != std::string::npos);
+  W7_3C_CHECK(probe_text.find("VK_IMAGE_ASPECT_DEPTH_BIT") !=
+              std::string::npos);
+  W7_3C_CHECK(probe_text.find("vkCreateShaderModule") == std::string::npos);
+  W7_3C_CHECK(probe_text.find("vkCreateGraphicsPipelines") ==
+              std::string::npos);
+
+  // RenderTargetCache opt-in CVar default=false + Android boot prop + fallback.
+  const std::string rtc_text = ReadFileText(rtc_cc);
+  W7_3C_CHECK(rtc_text.find("DEFINE_bool(\n    vulkan_depth_unorm24_probe, false") !=
+                  std::string::npos ||
+              rtc_text.find("DEFINE_bool(vulkan_depth_unorm24_probe, false") !=
+                  std::string::npos);
+  W7_3C_CHECK(rtc_text.find("debug.xendroid.depth_unorm24_probe") !=
+              std::string::npos);
+  W7_3C_CHECK(rtc_text.find("RunD24S8PrecisionProbe") != std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -257,6 +350,8 @@ int main(int argc, char** argv) {
   TestOpaqueFdMemoryTypeKillSwitch();
   TestProcMapsVerification();
   TestOpaqueFdSourceContracts(repo_root);
+  TestD24S8ProbeValuesAndReadback();
+  TestD24S8ProbeSourceContracts(repo_root);
   std::printf("wave7_onda3c_ram_d24_arch_test: PASS\n");
   return 0;
 }

@@ -11,6 +11,151 @@
 #define XENIA_APU_AUDIO_SYSTEM_H_
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+
+namespace xe {
+namespace apu {
+
+// Atomic state machine coordinating AudioSystem::Pause()/Resume() with
+// AudioSystem::WorkerThreadMain() when a guest audio callback stalls longer
+// than the pause acknowledgement budget (e.g. Bullet Witch #153).
+enum class AudioPauseState : uint8_t {
+  kRunning = 0,
+  kPausing = 1,
+  kPaused = 2,
+  kTimedOutPause = 3,
+};
+
+enum class AudioPauseTimeoutOutcome : uint8_t {
+  // Transitioned kPausing -> kTimedOutPause. Worker did not signal
+  // pause_fence_ and will not signal it if it reaches the checkpoint later.
+  kTimedOut = 0,
+  // Worker won kPausing -> kPaused right as WaitFor() expired and is
+  // immediately calling pause_fence_.Signal(); Pause() must consume that
+  // signal via pause_fence_.Wait() to keep the fence clean.
+  kWorkerJustPaused = 1,
+  // State already returned to kRunning concurrently before timeout settled.
+  kResumedConcurrently = 2,
+};
+
+enum class AudioWorkerPauseAction : uint8_t {
+  // Not paused (kRunning); keep pumping.
+  kDoNotPause = 0,
+  // Transitioned kPausing -> kPaused; worker MUST signal pause_fence_ and
+  // park on resume_event_.
+  kParkAndSignalFence = 1,
+  // Transitioned kTimedOutPause -> kPaused (worker exited a slow/stuck
+  // callback after Pause() already timed out); worker MUST NOT signal
+  // pause_fence_ and MUST park on resume_event_.
+  kParkOnly = 2,
+};
+
+enum class AudioResumeAction : uint8_t {
+  // Already kRunning; Resume() is a no-op.
+  kAlreadyRunning = 0,
+  // Transitioned kPaused -> kRunning; worker is parked (or parking) on
+  // resume_event_, so Resume() MUST signal resume_event_.
+  kResumeAndWakeWorker = 1,
+  // Transitioned kTimedOutPause (or kPausing) -> kRunning; worker never
+  // parked on resume_event_, so Resume() MUST NOT signal resume_event_
+  // (prevents leaving a stale auto-reset token for the next Pause()).
+  kResumeWithoutWakeWorker = 2,
+};
+
+class AudioPauseStateMachine {
+ public:
+  static constexpr std::chrono::milliseconds kDefaultPauseTimeout{500};
+
+  AudioPauseStateMachine() = default;
+
+  AudioPauseState state() const {
+    return state_.load(std::memory_order_acquire);
+  }
+
+  bool IsPaused() const { return state() != AudioPauseState::kRunning; }
+
+  // Called by AudioSystem::Pause(). Transitions kRunning -> kPausing.
+  // Returns false if already pausing/paused/timed-out.
+  bool BeginPause() {
+    AudioPauseState expected = AudioPauseState::kRunning;
+    return state_.compare_exchange_strong(expected, AudioPauseState::kPausing,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire);
+  }
+
+  // Called by AudioSystem::Pause() when pause_fence_.WaitFor() times out (or
+  // when no worker loop is active). Settles the race with a worker that may
+  // have just transitioned kPausing -> kPaused.
+  AudioPauseTimeoutOutcome OnPauseWaitTimeout() {
+    AudioPauseState expected = AudioPauseState::kPausing;
+    if (state_.compare_exchange_strong(expected,
+                                       AudioPauseState::kTimedOutPause,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+      return AudioPauseTimeoutOutcome::kTimedOut;
+    }
+    if (expected == AudioPauseState::kPaused) {
+      return AudioPauseTimeoutOutcome::kWorkerJustPaused;
+    }
+    return AudioPauseTimeoutOutcome::kResumedConcurrently;
+  }
+
+  // Called by AudioSystem::WorkerThreadMain() at its pause checkpoint.
+  AudioWorkerPauseAction WorkerTryEnterPause() {
+    AudioPauseState current = state_.load(std::memory_order_acquire);
+    for (;;) {
+      if (current == AudioPauseState::kPausing) {
+        if (state_.compare_exchange_weak(current, AudioPauseState::kPaused,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+          return AudioWorkerPauseAction::kParkAndSignalFence;
+        }
+      } else if (current == AudioPauseState::kTimedOutPause) {
+        if (state_.compare_exchange_weak(current, AudioPauseState::kPaused,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+          return AudioWorkerPauseAction::kParkOnly;
+        }
+      } else {
+        return AudioWorkerPauseAction::kDoNotPause;
+      }
+    }
+  }
+
+  // Called by AudioSystem::Resume(). Transitions back to kRunning and reports
+  // whether resume_event_ must be signaled.
+  AudioResumeAction BeginResume() {
+    AudioPauseState current = state_.load(std::memory_order_acquire);
+    for (;;) {
+      if (current == AudioPauseState::kRunning) {
+        return AudioResumeAction::kAlreadyRunning;
+      }
+      if (current == AudioPauseState::kPaused) {
+        if (state_.compare_exchange_weak(current, AudioPauseState::kRunning,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+          return AudioResumeAction::kResumeAndWakeWorker;
+        }
+      } else {
+        if (state_.compare_exchange_weak(current, AudioPauseState::kRunning,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+          return AudioResumeAction::kResumeWithoutWakeWorker;
+        }
+      }
+    }
+  }
+
+ private:
+  std::atomic<AudioPauseState> state_{AudioPauseState::kRunning};
+};
+
+}  // namespace apu
+}  // namespace xe
+
+#if !defined(XENIA_APU_AUDIO_SYSTEM_PURE_PAUSE_STATE_ONLY)
+
 #include <mutex>
 
 #include "xenia/base/mutex.h"
@@ -72,7 +217,8 @@ class AudioSystem {
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
 
-  bool is_paused() const { return paused_; }
+  bool is_paused() const { return pause_state_.IsPaused(); }
+  AudioPauseState pause_state() const { return pause_state_.state(); }
   void Pause();
   void Resume();
 
@@ -129,13 +275,19 @@ class AudioSystem {
   // Wakes the worker to re-scan clients on register, shutdown, and pause.
   std::unique_ptr<xe::threading::Event> pending_work_event_;
 
-  // The worker's exit from a pause depends on observing this.
-  std::atomic<bool> paused_ = {false};
+  // Serializes Pause()/Resume() callers so driver/XMA pause & resume and
+  // state transitions cannot interleave out of order.
+  std::mutex pause_mutex_;
+  // Coordinates Pause()/Resume() with WorkerThreadMain(), including bounded
+  // 500 ms pause acknowledgement when a guest callback blocks.
+  AudioPauseStateMachine pause_state_;
   threading::Fence pause_fence_;
   std::unique_ptr<threading::Event> resume_event_;
 };
 
 }  // namespace apu
 }  // namespace xe
+
+#endif  // !defined(XENIA_APU_AUDIO_SYSTEM_PURE_PAUSE_STATE_ONLY)
 
 #endif  // XENIA_APU_AUDIO_SYSTEM_H_

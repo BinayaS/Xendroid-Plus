@@ -837,9 +837,47 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
   X_KTHREAD* kthread = WaitEnter(wait_reason, processor_mode, alertable);
   X_STATUS status;
   uint32_t boost_increment = 0;
+  auto format_wait_multiple_handles = [&]() -> std::string {
+    constexpr uint32_t kMaxLoggedHandles = 8;
+    std::string out;
+    const uint32_t logged = std::min(count, kMaxLoggedHandles);
+    for (uint32_t i = 0; i < logged; ++i) {
+      if (i > 0) {
+        out += ", ";
+      }
+      const uint32_t h =
+          objects[i]->handles().empty() ? 0u : objects[i]->handle();
+      out += fmt::format("{:08X}(type={})", h,
+                         static_cast<uint32_t>(objects[i]->type()));
+    }
+    if (count > kMaxLoggedHandles) {
+      out += fmt::format(", ... (+{} more)", count - kMaxLoggedHandles);
+    }
+    return out;
+  };
   if (wait_type) {
-    auto result = xe::threading::WaitAny(wait_handles, count,
-                                         alertable ? true : false, timeout_ms);
+    std::pair<xe::threading::WaitResult, size_t> result;
+    if (timeout_ms == std::chrono::milliseconds::max() && count > 0) {
+      // Infinite host wait, e.g. guest code running on a host thread such as
+      // Audio Worker. Tripwire in 30s slices so a deadlock names its blocked
+      // handles in the log without altering wait semantics.
+      int waited_s = 0;
+      while ((result = xe::threading::WaitAny(wait_handles, count,
+                                              alertable ? true : false,
+                                              std::chrono::seconds(30)))
+                 .first == xe::threading::WaitResult::kTimeout) {
+        waited_s += 30;
+        XELOGW(
+            "XObject::WaitMultiple(WaitAny): host thread has waited {}s on {} "
+            "handle(s) [{}] (tid={:08X})",
+            waited_s, count, format_wait_multiple_handles(),
+            XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id()
+                                  : 0);
+      }
+    } else {
+      result = xe::threading::WaitAny(wait_handles, count,
+                                      alertable ? true : false, timeout_ms);
+    }
     switch (result.first) {
       case xe::threading::WaitResult::kSuccess:
         objects[result.second]->WaitCallback();
@@ -864,8 +902,27 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
         break;
     }
   } else {
-    auto result = xe::threading::WaitAll(wait_handles, count,
-                                         alertable ? true : false, timeout_ms);
+    xe::threading::WaitResult result;
+    if (timeout_ms == std::chrono::milliseconds::max() && count > 0) {
+      // Infinite host wait: tripwire in 30s slices so a deadlock names its
+      // blocked handles in the log without altering wait semantics.
+      int waited_s = 0;
+      while ((result = xe::threading::WaitAll(wait_handles, count,
+                                              alertable ? true : false,
+                                              std::chrono::seconds(30))) ==
+             xe::threading::WaitResult::kTimeout) {
+        waited_s += 30;
+        XELOGW(
+            "XObject::WaitMultiple(WaitAll): host thread has waited {}s on {} "
+            "handle(s) [{}] (tid={:08X})",
+            waited_s, count, format_wait_multiple_handles(),
+            XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id()
+                                  : 0);
+      }
+    } else {
+      result = xe::threading::WaitAll(wait_handles, count,
+                                      alertable ? true : false, timeout_ms);
+    }
     switch (result) {
       case xe::threading::WaitResult::kSuccess:
         status = X_STATUS_SUCCESS;

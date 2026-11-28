@@ -13,12 +13,16 @@
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sys/auxv.h>
+#ifndef HWCAP_ATOMICS
+#define HWCAP_ATOMICS (1UL << 8)
+#endif
 #ifndef HWCAP_LRCPC
 #define HWCAP_LRCPC (1UL << 15)
 #endif
 #endif
 
 #include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #define XBYAK_NO_OP_NAMES
 #include "third_party/xbyak_aarch64/xbyak_aarch64/xbyak_aarch64.h"
@@ -58,11 +62,34 @@ void InitFeatureFlags() {
   }
 
 #if defined(__linux__) || defined(__ANDROID__)
-  // Read AT_HWCAP bit 15 (HWCAP_LRCPC) at runtime so builds stay -march=armv8-a.
+  // Read AT_HWCAP at runtime so default builds stay -march=armv8-a while
+  // logging both compiled ISA target and real CPU LSE/LRCPC support.
   const uint64_t hwcap = static_cast<uint64_t>(getauxval(AT_HWCAP));
+  static_assert(HWCAP_ATOMICS == xe::kArm64HwcapAtomicsBit,
+                "HWCAP_ATOMICS must match bit 8");
   static_assert(HWCAP_LRCPC == kArm64HwcapLrcpcBit,
                 "HWCAP_LRCPC must match bit 15");
+  const bool hwcap_lse = xe::HasArm64LseAtomics(hwcap);
+  const bool hwcap_lrcpc = (hwcap & kArm64HwcapLrcpcBit) != 0;
   feature_flags_ |= DetectLrcpcFeatureFlag(hwcap, cvars::a64_extension_mask);
+#if defined(XENDROID_REQUIRES_ARMV82_LSE)
+  constexpr const char* kCompiledArm64Isa = "armv8.2-a+inline-lse";
+  if (!hwcap_lse) {
+    XELOGE(
+        "ARM64 boot guard: binary was compiled with "
+        "XENDROID_REQUIRES_ARMV82_LSE=1 ({}) but AT_HWCAP (0x{:X}) does NOT "
+        "advertise HWCAP_ATOMICS (bit 8)!",
+        kCompiledArm64Isa, hwcap);
+  }
+#else
+  constexpr const char* kCompiledArm64Isa = "armv8-a+outline-atomics";
+#endif
+  XELOGI(
+      "ARM64 ISA: compiled={} AT_HWCAP=0x{:X} HWCAP_ATOMICS={} HWCAP_LRCPC={} "
+      "jit_lse={} jit_lrcpc={}",
+      kCompiledArm64Isa, hwcap, hwcap_lse, hwcap_lrcpc,
+      (feature_flags_ & kA64EmitLSE) != 0,
+      (feature_flags_ & kA64EmitLRCPC) != 0);
 #elif XE_PLATFORM_MAC
   if ((static_cast<uint64_t>(cvars::a64_extension_mask) & kA64EmitLRCPC) ==
       kA64EmitLRCPC) {

@@ -13,6 +13,8 @@
 #include <sstream>
 #include <string>
 
+#include "xenia/base/platform.h"
+#include "xenia/base/platform_arm64.h"
 #include "xenia/gpu/vulkan/d24s8_precision_probe.h"
 #include "xenia/guest_ram_opaque_fd.h"
 
@@ -342,6 +344,63 @@ void TestD24S8ProbeSourceContracts(const fs::path& repo_root) {
   W7_3C_CHECK(rtc_text.find("RunD24S8PrecisionProbe") != std::string::npos);
 }
 
+// ============================================================================
+// Task 3C.3: Opt-In XENDROID_ARM64_MARCH=armv8.2-a & HWCAP_ATOMICS Guard Tests
+// ============================================================================
+
+void TestArm64HwcapAtomicsGuard() {
+  static_assert(xe::kArm64HwcapAtomicsBit == (1ULL << 8),
+                "Linux ARM64 HWCAP_ATOMICS must be bit 8");
+  W7_3C_CHECK(!xe::HasArm64LseAtomics(0ULL));
+  W7_3C_CHECK(xe::HasArm64LseAtomics(1ULL << 8));
+  W7_3C_CHECK(!xe::HasArm64LseAtomics(1ULL << 15));  // HWCAP_LRCPC only
+  W7_3C_CHECK(xe::HasArm64LseAtomics((1ULL << 8) | (1ULL << 15)));
+  W7_3C_CHECK(!xe::HasArm64LseAtomics(~(1ULL << 8)));
+  W7_3C_CHECK(xe::arm64::HasArm64LseAtomics(1ULL << 8));
+  W7_3C_CHECK(!xe::arm64::HasArm64LseAtomics(0ULL));
+}
+
+void TestArm64BuildPolicyContracts(const fs::path& repo_root) {
+  const fs::path cmake_path =
+      repo_root / "emulator-core/src/main/cpp/CMakeLists.txt";
+  const fs::path gradle_path = repo_root / "emulator-core/build.gradle";
+  const fs::path plat_cc =
+      repo_root /
+      "emulator-core/src/main/cpp/xenia/src/xenia/base/platform_arm64.cc";
+
+  const std::string cmake_text = ReadFileText(cmake_path);
+  // Default MUST stay ARMv8.0-safe "armv8-a" with -moutline-atomics.
+  W7_3C_CHECK(cmake_text.find("set(XENDROID_ARM64_MARCH \"armv8-a\"") !=
+              std::string::npos);
+  W7_3C_CHECK(cmake_text.find("-march=armv8-a") != std::string::npos);
+  W7_3C_CHECK(cmake_text.find("-moutline-atomics") != std::string::npos);
+  // Opt-in "armv8.2-a" with -mno-outline-atomics + XENDROID_REQUIRES_ARMV82_LSE=1
+  // (using variable expansion "-march=${XENDROID_ARM64_MARCH}" so baseline
+  // hotfix_032_test's hardcode guard stays green).
+  W7_3C_CHECK(cmake_text.find("\"armv8.2-a\"") != std::string::npos);
+  W7_3C_CHECK(cmake_text.find("-march=${XENDROID_ARM64_MARCH}") !=
+              std::string::npos);
+  W7_3C_CHECK(cmake_text.find("-mno-outline-atomics") != std::string::npos);
+  W7_3C_CHECK(cmake_text.find("XENDROID_REQUIRES_ARMV82_LSE=1") !=
+              std::string::npos);
+  // hardware_ProcessorInfo MUST remain pinned to -march=armv8-a.
+  W7_3C_CHECK(
+      cmake_text.find(
+          "target_compile_options(hardware_ProcessorInfo PRIVATE -march=armv8-a") !=
+      std::string::npos);
+
+  const std::string gradle_text = ReadFileText(gradle_path);
+  W7_3C_CHECK(gradle_text.find("xendroidArm64March") != std::string::npos);
+  W7_3C_CHECK(gradle_text.find("XENDROID_ARM64_MARCH") != std::string::npos);
+  W7_3C_CHECK(gradle_text.find("-DXENDROID_ARM64_MARCH=") != std::string::npos);
+
+  const std::string plat_text = ReadFileText(plat_cc);
+  W7_3C_CHECK(plat_text.find("HWCAP_ATOMICS") != std::string::npos);
+  W7_3C_CHECK(plat_text.find("HasArm64LseAtomics") != std::string::npos);
+  W7_3C_CHECK(plat_text.find("XENDROID_REQUIRES_ARMV82_LSE") !=
+              std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -352,6 +411,8 @@ int main(int argc, char** argv) {
   TestOpaqueFdSourceContracts(repo_root);
   TestD24S8ProbeValuesAndReadback();
   TestD24S8ProbeSourceContracts(repo_root);
+  TestArm64HwcapAtomicsGuard();
+  TestArm64BuildPolicyContracts(repo_root);
   std::printf("wave7_onda3c_ram_d24_arch_test: PASS\n");
   return 0;
 }

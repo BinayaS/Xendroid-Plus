@@ -1877,13 +1877,17 @@ void SpirvShaderTranslator::ProcessExecInstructionEnd(
     CloseInstructionPredication();
     if (forward_cf_ && !forward_loops_.empty()) {
       // Can't break out of several nested loops at once - stop executing
-      // instead so subsequent labels/loops remain inactive.
+      // instead so subsequent instructions/labels/loops remain inactive.
       if (!builder_->getBuildPoint()->isTerminated()) {
         builder_->createStore(builder_->makeBoolConstant(true),
                               var_forward_ended_);
         builder_->createStore(builder_->makeBoolConstant(false),
                               var_forward_active_);
       }
+      CloseExecConditionals();
+      CloseForwardSection();
+      OpenForwardSection();
+      return;
     } else if (main_forward_segments_) {
       if (!builder_->getBuildPoint()->isTerminated()) {
         builder_->createStore(builder_->makeIntConstant(INT32_MAX),

@@ -391,7 +391,7 @@ bool GetGPUSetting(GPUSetting setting) {
 bool IsMemexportAwaited(bool used_vertex, bool used_pixel) {
   return wave7_spirv::IsMemexportStageAwaited(
       used_vertex, used_pixel, cvars::memexport_await_pixel_exports,
-      cvars::memexport_await_vertex_exports, cvars::memexport_await_fences);
+      cvars::memexport_await_vertex_exports);
 }
 
 // Both mode getters are called on the GPU command processor's per-packet/

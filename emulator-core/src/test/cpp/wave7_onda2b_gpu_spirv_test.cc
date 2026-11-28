@@ -423,20 +423,21 @@ void TestConstantDescriptorSetCache() {
 // 5a. PS-only memexport await policy (has207/xenia-edge @ a7c39fa7d9)
 // -----------------------------------------------------------------------------
 void TestMemexportStageAwaited() {
-  // Default: pixel=true, vertex=false, legacy=false.
-  EXPECT_TRUE(IsMemexportStageAwaited(false, true, true, false, false));
-  EXPECT_FALSE(IsMemexportStageAwaited(true, false, true, false, false));
-  EXPECT_TRUE(IsMemexportStageAwaited(true, true, true, false, false));
-  EXPECT_FALSE(IsMemexportStageAwaited(false, false, true, false, false));
+  // Default: pixel=true, vertex=false (selects stages only; sync vs async
+  // held-signal policy is governed separately by memexport_await_fences).
+  EXPECT_TRUE(IsMemexportStageAwaited(false, true, true, false));
+  EXPECT_FALSE(IsMemexportStageAwaited(true, false, true, false));
+  EXPECT_TRUE(IsMemexportStageAwaited(true, true, true, false));
+  EXPECT_FALSE(IsMemexportStageAwaited(false, false, true, false));
 
-  // Explicit vertex await enabled.
-  EXPECT_TRUE(IsMemexportStageAwaited(true, false, false, true, false));
-  EXPECT_FALSE(IsMemexportStageAwaited(false, true, false, true, false));
+  // Explicit vertex await enabled, pixel disabled.
+  EXPECT_TRUE(IsMemexportStageAwaited(true, false, false, true));
+  EXPECT_FALSE(IsMemexportStageAwaited(false, true, false, true));
 
-  // Legacy memexport_await_fences overrides both stages to awaited.
-  EXPECT_TRUE(IsMemexportStageAwaited(true, false, false, false, true));
-  EXPECT_TRUE(IsMemexportStageAwaited(false, true, false, false, true));
-  EXPECT_FALSE(IsMemexportStageAwaited(false, false, false, false, true));
+  // Both enabled / both disabled.
+  EXPECT_TRUE(IsMemexportStageAwaited(true, false, true, true));
+  EXPECT_TRUE(IsMemexportStageAwaited(false, true, true, true));
+  EXPECT_FALSE(IsMemexportStageAwaited(true, true, false, false));
 }
 
 // -----------------------------------------------------------------------------
@@ -671,28 +672,100 @@ void TestSourceContracts(const std::filesystem::path& repo_root) {
               std::string::npos);
   EXPECT_TRUE(rb_cc.find("GLSLstd450NClamp") != std::string::npos);
 
-  // 5) Structured forward CF emitter gated by opt-in cvar.
+  // 5) Structured forward CF emitter gated by opt-in cvar, and exece inside a
+  // loop closes & reopens the forward section and returns early so subsequent
+  // exec/alloc instructions cannot execute after shader end.
   const std::string spv_cc = ReadWholeFile(gpu / "spirv_shader_translator.cc");
   EXPECT_TRUE(spv_cc.find("cvars::vulkan_spirv_structured_forward_cf") !=
               std::string::npos);
   EXPECT_TRUE(spv_cc.find("IsForwardOnlyControlFlowGraph") !=
               std::string::npos);
+  const size_t exece_loop_pos =
+      spv_cc.find("if (forward_cf_ && !forward_loops_.empty())");
+  EXPECT_TRUE(exece_loop_pos != std::string::npos);
+  if (exece_loop_pos != std::string::npos) {
+    const size_t next_else =
+        spv_cc.find("else if (main_forward_segments_)", exece_loop_pos);
+    EXPECT_TRUE(next_else != std::string::npos);
+    if (next_else != std::string::npos) {
+      const std::string exece_body =
+          spv_cc.substr(exece_loop_pos, next_else - exece_loop_pos);
+      EXPECT_TRUE(exece_body.find("var_forward_ended_") != std::string::npos);
+      EXPECT_TRUE(exece_body.find("var_forward_active_") != std::string::npos);
+      EXPECT_TRUE(exece_body.find("CloseExecConditionals();") !=
+                  std::string::npos);
+      EXPECT_TRUE(exece_body.find("CloseForwardSection();") !=
+                  std::string::npos);
+      EXPECT_TRUE(exece_body.find("OpenForwardSection();") !=
+                  std::string::npos);
+      EXPECT_TRUE(exece_body.find("return;") != std::string::npos);
+    }
+  }
 
-  // 6) Memexport VS coherence preserved when awaited == false.
+  // 6) Memexport VS coherence preserved when awaited == false, and sync wait
+  // points keep cvars::memexport_await_fences gate so default async held-signal
+  // path (31a696a9a + 409ca81a3) stays active.
   const std::string memexport_inc =
       ReadWholeFile(gpu / "command_processor_memexport.inc");
   EXPECT_TRUE(memexport_inc.find("bool awaited = true") != std::string::npos);
   EXPECT_TRUE(memexport_inc.find("memexport_awaited_submission_") !=
               std::string::npos);
+  const std::string pm4_inc =
+      ReadWholeFile(gpu / "pm4_command_processor_implement.h");
+  {
+    size_t pos = 0;
+    int await_fence_gates = 0;
+    while ((pos = pm4_inc.find("cvars::memexport_await_fences ||", pos)) !=
+           std::string::npos) {
+      ++await_fence_gates;
+      pos += 10;
+    }
+    EXPECT_EQ(await_fence_gates, 3);
+  }
 
-  // 7) Vulkan command processor contracts: cache pool-reset hook, minimal-pass
-  // guard against ShrinkRenderAreaToDrawn, zero refuted techniques or PolyForm
+  // 7) Vulkan command processor contracts: dedicated UNIFORM_BUFFER_DYNAMIC
+  // pool allocator (no 8192-pool explosion), cache pool-reset hook, async
+  // held-signal returning memexport_awaited_submission_, minimal-pass guard
+  // against ShrinkRenderAreaToDrawn, zero refuted techniques or PolyForm
   // symbols.
+  const std::string vk_cp_h =
+      ReadWholeFile(gpu / "vulkan/vulkan_command_processor.h");
+  EXPECT_TRUE(vk_cp_h.find("kDescriptorPoolSizeUniformBufferDynamic") !=
+              std::string::npos);
+  EXPECT_TRUE(
+      vk_cp_h.find("transient_descriptor_allocator_uniform_buffer_dynamic_") !=
+      std::string::npos);
+
   const std::string vk_cp_cc =
       ReadWholeFile(gpu / "vulkan/vulkan_command_processor.cc");
   EXPECT_TRUE(
       vk_cp_cc.find("constants_descriptor_set_cache_.ClearOnPoolReset();") !=
       std::string::npos);
+  EXPECT_TRUE(
+      vk_cp_cc.find(
+          "transient_descriptor_allocator_uniform_buffer_dynamic_.Reset();") !=
+      std::string::npos);
+  EXPECT_TRUE(vk_cp_cc.find("return memexport_awaited_submission_;") !=
+              std::string::npos);
+  {
+    const size_t take_pos = vk_cp_cc.find(
+        "VulkanCommandProcessor::TakeMemexportSignalSubmission()");
+    EXPECT_TRUE(take_pos != std::string::npos);
+    if (take_pos != std::string::npos) {
+      const size_t end_pos = vk_cp_cc.find(
+          "VulkanCommandProcessor::EndSubmissionForHeldSignals(", take_pos);
+      EXPECT_TRUE(end_pos != std::string::npos);
+      if (end_pos != std::string::npos) {
+        const std::string take_body =
+            vk_cp_cc.substr(take_pos, end_pos - take_pos);
+        EXPECT_TRUE(take_body.find("cvars::memexport_await_fences || "
+                                   "memexport_readbacks_pending_") !=
+                    std::string::npos);
+        EXPECT_TRUE(take_body.find("return memexport_awaited_submission_;") !=
+                    std::string::npos);
+      }
+    }
+  }
   EXPECT_TRUE(
       vk_cp_cc.find("!current_render_pass_minimal_rasterizer_discard_ &&") !=
       std::string::npos);

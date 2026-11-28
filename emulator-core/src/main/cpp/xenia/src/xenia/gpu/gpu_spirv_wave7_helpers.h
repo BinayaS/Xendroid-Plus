@@ -268,12 +268,14 @@ class ConstantDescriptorSetCache {
 // 5a. PS-only memexport await policy (has207/xenia-edge @ a7c39fa7d9).
 // -----------------------------------------------------------------------------
 
+// Selects which memexport shader stages arm guest fence/interrupt/coherency
+// tracking (has207/xenia-edge @ a7c39fa7d9). Independent of the synchronous
+// wait vs asynchronous held-signal policy controlled by memexport_await_fences.
 inline bool IsMemexportStageAwaited(bool used_vertex, bool used_pixel,
                                     bool await_pixel_exports,
-                                    bool await_vertex_exports,
-                                    bool legacy_await_fences) {
-  return (used_pixel && (await_pixel_exports || legacy_await_fences)) ||
-         (used_vertex && (await_vertex_exports || legacy_await_fences));
+                                    bool await_vertex_exports) {
+  return (used_pixel && await_pixel_exports) ||
+         (used_vertex && await_vertex_exports);
 }
 
 // -----------------------------------------------------------------------------

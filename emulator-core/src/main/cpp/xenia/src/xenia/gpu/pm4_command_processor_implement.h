@@ -1144,9 +1144,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_INTERRUPT(
 
   // The handler runs as if everything before this point in the command stream
   // is done, so export output it may read has to be in guest RAM first.
-  // Gated internally on memexport_await_pending_ || memexport_readbacks_pending_
-  // (populated according to IsMemexportAwaited, has207/xenia-edge a7c39fa7d9).
-  COMMAND_PROCESSOR::AwaitMemexportForFence("interrupt");
+  if (cvars::memexport_await_fences ||
+      COMMAND_PROCESSOR::MemexportReadbacksPending()) {
+    COMMAND_PROCESSOR::AwaitMemexportForFence("interrupt");
+  }
 
   COMMAND_PROCESSOR::DispatchGuestInterrupt(cpu_mask);
   return true;
@@ -1303,7 +1304,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
         // A pending request (non-zero status, cleared by MakeCoherent) is the
         // guest asking for a range to be made visible to it, so any export
         // output landing there has to have reached guest RAM first.
-        if (register_file_->values[XE_GPU_REG_COHER_STATUS_HOST]) {
+        if ((cvars::memexport_await_fences ||
+             COMMAND_PROCESSOR::MemexportReadbacksPending()) &&
+            register_file_->values[XE_GPU_REG_COHER_STATUS_HOST]) {
           COMMAND_PROCESSOR::AwaitMemexportForCoherency(
               register_file_->values[XE_GPU_REG_COHER_BASE_HOST],
               register_file_->values[XE_GPU_REG_COHER_SIZE_HOST]);
@@ -1638,7 +1641,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
 
   // The guest treats this fence as "the GPU is done", so any export output it
   // is about to read has to be in guest RAM first.
-  COMMAND_PROCESSOR::AwaitMemexportForFence("fence");
+  if (cvars::memexport_await_fences ||
+      COMMAND_PROCESSOR::MemexportReadbacksPending()) {
+    COMMAND_PROCESSOR::AwaitMemexportForFence("fence");
+  }
 
   uint32_t data_value;
   if ((initiator >> 31) & 0x1) {

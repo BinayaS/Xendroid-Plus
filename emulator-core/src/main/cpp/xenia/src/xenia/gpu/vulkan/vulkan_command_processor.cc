@@ -1083,6 +1083,12 @@ constexpr VkDescriptorPoolSize
             kLinkedTypeDescriptorPoolSetCount};
 
 constexpr VkDescriptorPoolSize
+    VulkanCommandProcessor::kDescriptorPoolSizeUniformBufferDynamic = {
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+        SpirvShaderTranslator::kConstantBufferCount*
+            kLinkedTypeDescriptorPoolSetCount};
+
+constexpr VkDescriptorPoolSize
     VulkanCommandProcessor::kDescriptorPoolSizeStorageBuffer = {
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kLinkedTypeDescriptorPoolSetCount};
 
@@ -1110,6 +1116,12 @@ VulkanCommandProcessor::VulkanCommandProcessor(
               graphics_system->provider())
               ->vulkan_device(),
           &kDescriptorPoolSizeUniformBuffer, 1,
+          kLinkedTypeDescriptorPoolSetCount),
+      transient_descriptor_allocator_uniform_buffer_dynamic_(
+          static_cast<const ui::vulkan::VulkanProvider*>(
+              graphics_system->provider())
+              ->vulkan_device(),
+          &kDescriptorPoolSizeUniformBufferDynamic, 1,
           kLinkedTypeDescriptorPoolSetCount),
       transient_descriptor_allocator_storage_buffer_(
           static_cast<const ui::vulkan::VulkanProvider*>(
@@ -5984,7 +5996,11 @@ void VulkanCommandProcessor::FlushMemExportBatch() {
       constants_descriptor_count.type = constants_descriptor_type;
       constants_descriptor_count.descriptorCount =
           SpirvShaderTranslator::kConstantBufferCount;
-      constants_set = transient_descriptor_allocator_uniform_buffer_.Allocate(
+      ui::vulkan::LinkedTypeDescriptorSetAllocator& constants_allocator =
+          use_dynamic_constants_
+              ? transient_descriptor_allocator_uniform_buffer_dynamic_
+              : transient_descriptor_allocator_uniform_buffer_;
+      constants_set = constants_allocator.Allocate(
           descriptor_set_layout_constants_, &constants_descriptor_count, 1);
     }
   }
@@ -11193,7 +11209,7 @@ uint64_t VulkanCommandProcessor::TakeMemexportSignalSubmission() {
   if (memexport_compute_batch_.size && !memexport_batch_flushing_) {
     FlushMemExportBatch();
   }
-  if (memexport_await_pending_ || memexport_readbacks_pending_) {
+  if (cvars::memexport_await_fences || memexport_readbacks_pending_) {
     AwaitMemexportForFence("signal");
     return 0;
   }
@@ -11203,7 +11219,7 @@ uint64_t VulkanCommandProcessor::TakeMemexportSignalSubmission() {
     return 0;
   }
   memexport_await_pending_ = false;
-  return memexport_last_submission_;
+  return memexport_awaited_submission_;
 }
 
 void VulkanCommandProcessor::EndSubmissionForHeldSignals(uint64_t submission) {
@@ -13029,6 +13045,7 @@ void VulkanCommandProcessor::ClearTransientDescriptorPools() {
   transient_descriptor_allocator_storage_buffer_.Reset();
   transient_descriptor_allocator_storage_image_.Reset();
   transient_descriptor_allocator_uniform_buffer_.Reset();
+  transient_descriptor_allocator_uniform_buffer_dynamic_.Reset();
 }
 
 void VulkanCommandProcessor::SplitPendingBarrier() {
@@ -14910,21 +14927,22 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
             constants_transient_descriptors_free_.pop_back();
           } else {
             VkDescriptorPoolSize constants_descriptor_count;
-            // For UNIFORM_BUFFER_DYNAMIC this type is NOT present in the shared
-            // allocator's pool sizes (kept at UNIFORM_BUFFER for the compute
-            // uniform path), so LinkedTypeDescriptorSetAllocator::Allocate
-            // falls back to a dedicated VkDescriptorPool per allocation. That
-            // is spec-legal, and bounded: with the dynamic path we allocate
-            // only on page rollover (0-2x/frame), not per draw, so the
-            // dedicated-pool churn is rare. Do NOT retype the shared pool to
-            // fix this - the compute path needs the UNIFORM_BUFFER pool size.
+            // Use the dedicated UNIFORM_BUFFER_DYNAMIC pool allocator for
+            // dynamic constants so caching up to 8192 (VkBuffer, range)[5] sets
+            // shares pooled VkDescriptorPools instead of creating one dedicated
+            // maxSets=1 pool per cache miss, while keeping
+            // transient_descriptor_allocator_uniform_buffer_ untouched for the
+            // compute UNIFORM_BUFFER path.
             constants_descriptor_count.type = constants_descriptor_type;
             constants_descriptor_count.descriptorCount =
                 SpirvShaderTranslator::kConstantBufferCount;
-            constants_descriptor_set =
-                transient_descriptor_allocator_uniform_buffer_.Allocate(
-                    descriptor_set_layout_constants_,
-                    &constants_descriptor_count, 1);
+            ui::vulkan::LinkedTypeDescriptorSetAllocator& constants_allocator =
+                use_dynamic_constants_
+                    ? transient_descriptor_allocator_uniform_buffer_dynamic_
+                    : transient_descriptor_allocator_uniform_buffer_;
+            constants_descriptor_set = constants_allocator.Allocate(
+                descriptor_set_layout_constants_, &constants_descriptor_count,
+                1);
             if (constants_descriptor_set == VK_NULL_HANDLE) {
               return false;
             }

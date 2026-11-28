@@ -1920,7 +1920,8 @@ VkPipeline VulkanPipelineCache::ResolvePipelineForReplay(
 bool VulkanPipelineCache::CanUseShaderObjects(
     const PrimitiveProcessor::ProcessingResult& primitive_processing_result)
     const {
-  if (!cvars::vulkan_shader_object) {
+  if (!cvars::vulkan_shader_object ||
+      command_processor_.use_descriptor_buffer()) {
     return false;
   }
   const ui::vulkan::VulkanDevice* const vulkan_device =
@@ -3920,11 +3921,16 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                           !cvars::vulkan_pipeline_ir_dump.empty() &&
                           !vk_pipeline_cache_path_.empty();
 
+  const VkPipelineCreateFlags descriptor_buffer_flag =
+      command_processor_.use_descriptor_buffer()
+          ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+          : 0;
   VkGraphicsPipelineCreateInfo pipeline_create_info;
   pipeline_create_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
   pipeline_create_info.pNext =
       use_dynamic_rendering ? &pipeline_rendering_create_info : nullptr;
   pipeline_create_info.flags =
+      descriptor_buffer_flag |
       (capture_statistics ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR
                           : 0) |
       (capture_ir ? VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR
@@ -3975,7 +3981,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     // 4. Fragment Output Interface (Color blend + MSAA + attachments)
     const bool retain_lto = !creation_threads_.empty();
     const VkPipelineCreateFlags lib_flags =
-        VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+        descriptor_buffer_flag | VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
         (retain_lto
              ? VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT
              : 0);
@@ -4150,9 +4156,11 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       VkGraphicsPipelineCreateInfo link_ci = {};
       link_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
       link_ci.pNext = &link_info;
-      link_ci.flags = creation_arguments.lto_link_only
-                          ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT
-                          : 0;
+      link_ci.flags =
+          descriptor_buffer_flag |
+          (creation_arguments.lto_link_only
+               ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT
+               : 0);
       link_ci.layout = pipeline_create_info.layout;
       link_ci.basePipelineIndex = -1;
       result = dfn.vkCreateGraphicsPipelines(device, vk_pipeline_cache_, 1,
@@ -4435,6 +4443,9 @@ void VulkanPipelineCache::InitializeShaderStorage(
       std::clamp(cvars::gpu_texture_lod_bias, -2, 4);
   if (clamped_lod_bias != 0) {
     vk_pipeline_cache_name += fmt::format(".lodbias{}", clamped_lod_bias);
+  }
+  if (command_processor_.use_descriptor_buffer()) {
+    vk_pipeline_cache_name += ".dbuf";
   }
   vk_pipeline_cache_path_ =
       shader_storage_local_root / (vk_pipeline_cache_name + ".vk.bin");

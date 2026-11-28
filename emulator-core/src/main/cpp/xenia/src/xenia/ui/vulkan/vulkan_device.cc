@@ -72,11 +72,59 @@ DEFINE_bool(
     "to VK_GOOGLE_display_timing and untimed presentation.",
     "Vulkan");
 
+DEFINE_bool(
+    vulkan_upload_rings_host_cached, false,
+    "Opt-in: prefer HOST_VISIBLE | HOST_COHERENT | HOST_CACHED memory "
+    "(preferring DEVICE_LOCAL on UMA/KGSL) for Vulkan upload/UBO rings. "
+    "Strictly rejects non-coherent HOST_CACHED memory and falls back to the "
+    "standard upload memory type when unavailable. Overridable at boot via "
+    "debug.xendroid.upload_rings_host_cached.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_use_descriptor_buffer, false,
+    "Opt-in: enable VK_EXT_descriptor_buffer on Mesa Turnip and PanVK v9+ "
+    "(Valhall/5th-Gen) instead of per-draw VkDescriptorSet updates. Falls "
+    "back cleanly to traditional descriptor sets on unsupported drivers or "
+    "modes. Overridable at boot via debug.xendroid.descriptor_buffer.",
+    "Vulkan");
+
 namespace xe {
 namespace ui {
 namespace vulkan {
 
 namespace {
+
+void ApplyTrack3ABootPropertiesOnce() {
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  static std::once_flag prop_once;
+  std::call_once(prop_once, []() {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.upload_rings_host_cached",
+                              prop) > 0) {
+      bool parsed = false;
+      if (xe::gpu::vulkan::ParseStrictBinaryBoolProp(prop, parsed)) {
+        cvars::vulkan_upload_rings_host_cached = parsed;
+        XELOGI(
+            "debug.xendroid.upload_rings_host_cached: "
+            "vulkan_upload_rings_host_cached = {}",
+            parsed);
+      }
+    }
+    std::memset(prop, 0, sizeof(prop));
+    if (__system_property_get("debug.xendroid.descriptor_buffer", prop) > 0) {
+      bool parsed = false;
+      if (xe::gpu::vulkan::ParseStrictBinaryBoolProp(prop, parsed)) {
+        cvars::vulkan_use_descriptor_buffer = parsed;
+        XELOGI(
+            "debug.xendroid.descriptor_buffer: "
+            "vulkan_use_descriptor_buffer = {}",
+            parsed);
+      }
+    }
+  });
+#endif
+}
 
 bool IsPresentTimingExtRequested() {
 #if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
@@ -247,6 +295,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     const ZeroFGBackendFeatureRequests backend_requests) {
   assert_not_null(vulkan_instance);
   assert_not_null(physical_device);
+  ApplyTrack3ABootPropertiesOnce();
   // Device B: ZeroFG's own device and the main Surface's WSI producer.
   const bool presenter_device =
       profile == CreationProfile::kZeroFGMainSurfacePresenter;
@@ -547,6 +596,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       // #81. Push descriptors (gated by vulkan_use_push_descriptors and strict
       // driver blacklist in VulkanCommandProcessor).
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_push_descriptor)
+#ifdef VK_EXT_descriptor_buffer
+      // #317. Opt-in descriptor buffers (Turnip + PanVK v9+ only; pruned below
+      // before vkCreateDevice if driver classification or BDA fails).
+      if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0) &&
+          cvars::vulkan_use_descriptor_buffer) {
+        XE_UI_VULKAN_STRUCT_EXTENSION(EXT_descriptor_buffer)
+      }
+#endif
       // #483. Shader objects for zero-PSO draw binding with dynamic rendering.
       if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
         XE_UI_VULKAN_STRUCT_EXTENSION(EXT_shader_object)
@@ -593,6 +650,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
          ReadBoolCvarOrDefault("vulkan_auto_vrs_thermal", false))) {
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_fragment_shading_rate)
     }
+#if defined(VK_KHR_external_memory_fd) && \
+    (XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid || XE_PLATFORM_LINUX)
+    // #75. External POSIX fd memory import/export (consumed by opt-in
+    // OPAQUE_FD guest RAM zero-copy).
+    if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+      XE_UI_VULKAN_STRUCT_EXTENSION(KHR_external_memory_fd)
+    }
+#endif
 #if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
     // ZeroFG's A->B handoff shares Source images with device B as
     // AHardwareBuffers and synchronizes through sync_files. Enable these optional
@@ -918,6 +983,16 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VkPhysicalDevicePushDescriptorPropertiesKHR
       properties_KHR_push_descriptor = {
           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+  VkPhysicalDeviceIDProperties properties_id = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+#ifdef VK_EXT_descriptor_buffer
+  VulkanFeatures<VkPhysicalDeviceDescriptorBufferFeaturesEXT,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT>
+      features_EXT_descriptor_buffer;
+  VkPhysicalDeviceDescriptorBufferPropertiesEXT
+      properties_EXT_descriptor_buffer = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
+#endif
 #ifdef VK_EXT_present_timing
   VulkanFeatures<VkPhysicalDevicePresentTimingFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT>
@@ -1122,6 +1197,21 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       properties_KHR_push_descriptor.pNext = properties_2.pNext;
       properties_2.pNext = &properties_KHR_push_descriptor;
     }
+    if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+      properties_id.pNext = properties_2.pNext;
+      properties_2.pNext = &properties_id;
+    }
+#ifdef VK_EXT_descriptor_buffer
+    if (device->extensions_.ext_EXT_descriptor_buffer) {
+      // Query properties & features only; link .enabled into
+      // device_create_info.pNext only after driver allowlist + BDA pass.
+      properties_EXT_descriptor_buffer.pNext = properties_2.pNext;
+      properties_2.pNext = &properties_EXT_descriptor_buffer;
+      features_EXT_descriptor_buffer.supported.pNext =
+          supported_features_2.pNext;
+      supported_features_2.pNext = &features_EXT_descriptor_buffer.supported;
+    }
+#endif
 #ifdef VK_EXT_present_timing
     if (device->extensions_.ext_EXT_present_timing) {
       // Query support only first; link .enabled into device_create_info.pNext
@@ -1505,6 +1595,13 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   std::strcpy(device->properties_.deviceName, properties.deviceName);
   std::memcpy(device->properties_.pipelineCacheUUID, properties.pipelineCacheUUID,
               VK_UUID_SIZE);
+  if (get_physical_device_properties2_supported &&
+      properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+    std::memcpy(device->properties_.deviceUUID, properties_id.deviceUUID,
+                VK_UUID_SIZE);
+    std::memcpy(device->properties_.driverUUID, properties_id.driverUUID,
+                VK_UUID_SIZE);
+  }
 
   XELOGI(
       "Vulkan device '{}': API {}.{}.{} ({}.{} used), vendor 0x{:04X}, device "
@@ -1638,6 +1735,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
               ? nullptr
               : cvars::vulkan_mali_driver_override.c_str());
   device->properties_.isPanvk = driver_classification.is_panvk;
+  device->properties_.isPanvkV9OrNewer =
+      driver_classification.is_panvk &&
+      xe::gpu::vulkan::IsPanvkV9OrNewer(properties.deviceName,
+                                        device->properties_.driverInfo);
   device->properties_.isMalisx2 = driver_classification.is_malisx2;
   device->properties_.isArmsx2Turnip = driver_classification.is_armsx2_turnip;
   device->properties_.maliDriverMajor = driver_classification.mali_driver_major;
@@ -2078,6 +2179,72 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     device->properties_.maxPushDescriptors = 0;
   }
 
+#ifdef VK_EXT_descriptor_buffer
+  // VK_EXT_descriptor_buffer (#317): strictly opt-in and allowlisted for Mesa
+  // Turnip and PanVK v9+ (Valhall/5th-Gen) with bufferDeviceAddress. Prune from
+  // enabled_extensions before vkCreateDevice on all other drivers so enabling
+  // the cvar on proprietary blobs or Bifrost PanVK has zero device side effect.
+  if (device->extensions_.ext_EXT_descriptor_buffer) {
+    const bool driver_eligible =
+        xe::gpu::vulkan::IsDriverEligibleForDescriptorBufferDeviceCreation(
+            uint32_t(device->properties_.driverID),
+            device->properties_.isPanvk, device->properties_.isPanvkV9OrNewer);
+    if (with_gpu_emulation && cvars::vulkan_use_descriptor_buffer &&
+        driver_eligible &&
+        features_EXT_descriptor_buffer.supported.descriptorBuffer &&
+        device->properties_.bufferDeviceAddress) {
+      features_EXT_descriptor_buffer.enabled.descriptorBuffer = VK_TRUE;
+      features_EXT_descriptor_buffer.enabled.pNext =
+          const_cast<void*>(device_create_info.pNext);
+      device_create_info.pNext = &features_EXT_descriptor_buffer.enabled;
+      device->properties_.descriptorBuffer = true;
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              descriptorBufferOffsetAlignment);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              maxDescriptorBufferBindings);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              maxResourceDescriptorBufferBindings);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              maxSamplerDescriptorBufferBindings);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              uniformBufferDescriptorSize);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              robustUniformBufferDescriptorSize);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              storageBufferDescriptorSize);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              robustStorageBufferDescriptorSize);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              sampledImageDescriptorSize);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              samplerDescriptorSize);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              maxResourceDescriptorBufferRange);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              maxSamplerDescriptorBufferRange);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              samplerDescriptorBufferAddressSpaceSize);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              resourceDescriptorBufferAddressSpaceSize);
+      XE_UI_VULKAN_PROPERTY_2(properties_EXT_descriptor_buffer,
+                              descriptorBufferAddressSpaceSize);
+    } else {
+      XELOGI(
+          "* VK_EXT_descriptor_buffer pruned before vkCreateDevice "
+          "(driver_eligible={}, supported={}, bda={})",
+          driver_eligible ? 1 : 0,
+          features_EXT_descriptor_buffer.supported.descriptorBuffer ? 1 : 0,
+          device->properties_.bufferDeviceAddress ? 1 : 0);
+      device->extensions_.ext_EXT_descriptor_buffer = false;
+      device->properties_.descriptorBuffer = false;
+      erase_enabled_extension(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+      device_create_info.enabledExtensionCount =
+          uint32_t(enabled_extensions.size());
+      device_create_info.ppEnabledExtensionNames = enabled_extensions.data();
+    }
+  }
+#endif
+
 #undef XE_UI_VULKAN_LIMIT
 #undef XE_UI_VULKAN_ENUM_LIMIT
 #undef XE_UI_VULKAN_FEATURE
@@ -2511,6 +2678,48 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       device->properties_.maxPushDescriptors = 0;
     }
   }
+
+#ifdef VK_EXT_descriptor_buffer
+  // Optional VK_EXT_descriptor_buffer (#317) entry points (non-fatal).
+  if (device->extensions_.ext_EXT_descriptor_buffer &&
+      device->properties_.descriptorBuffer) {
+    bool descriptor_buffer_loaded = true;
+#define XE_UI_VULKAN_FUNCTION(name)                                           \
+  descriptor_buffer_loaded &=                                                 \
+      (dfn.name = PFN_##name(ifn.vkGetDeviceProcAddr(device->device_, #name))) \
+      != nullptr;
+#include "xenia/ui/vulkan/functions/device_ext_descriptor_buffer.inc"
+#undef XE_UI_VULKAN_FUNCTION
+    if (!descriptor_buffer_loaded) {
+      XELOGW(
+          "VulkanDevice: VK_EXT_descriptor_buffer entry point missing on '{}', "
+          "disabling descriptor buffers",
+          properties.deviceName);
+      device->extensions_.ext_EXT_descriptor_buffer = false;
+      device->properties_.descriptorBuffer = false;
+    }
+  }
+#endif
+
+#ifdef VK_KHR_external_memory_fd
+  // Optional VK_KHR_external_memory_fd (#75) entry points (non-fatal).
+  if (device->extensions_.ext_KHR_external_memory_fd) {
+    bool ext_mem_fd_loaded = true;
+#define XE_UI_VULKAN_FUNCTION(name)                                      \
+  ext_mem_fd_loaded &=                                                   \
+      (dfn.name = PFN_##name(ifn.vkGetDeviceProcAddr(device->device_, #name))) \
+      != nullptr;
+#include "xenia/ui/vulkan/functions/device_khr_external_memory_fd.inc"
+#undef XE_UI_VULKAN_FUNCTION
+    if (!ext_mem_fd_loaded) {
+      XELOGW(
+          "VulkanDevice: VK_KHR_external_memory_fd entry point missing on '{}', "
+          "disabling external memory fd",
+          properties.deviceName);
+      device->extensions_.ext_KHR_external_memory_fd = false;
+    }
+  }
+#endif
 
   // Optional VK_EXT_shader_object (#483) and its required dynamic state
   // setters (core 1.3 entry points with EXT fallbacks).

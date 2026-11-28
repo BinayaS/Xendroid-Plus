@@ -582,17 +582,19 @@ inline PushDescriptorPolicyResult EvaluatePushDescriptorPolicy(
   constexpr uint32_t kVendorIdQualcomm = 0x5143u;
   constexpr uint32_t kDriverIdQualcommProprietary = 8u;
   constexpr uint32_t kDriverIdArmProprietary = 9u;
+  constexpr uint32_t kDriverIdMesaTurnip = 18u;
 
-  // Strict blacklist: Qualcomm proprietary Adreno blob and Arm Mali proprietary
-  // blob (including pre-1.2 driverID == 0). Mesa Turnip (18) and PanVK /
-  // malisx2 (20) are explicitly permitted.
+  // Strict blacklist: Qualcomm proprietary Adreno blob, Arm Mali proprietary
+  // blob (including pre-1.2 driverID == 0), and Mesa Turnip (18, refuted in
+  // ABBA). PanVK / malisx2 (20) and desktop drivers remain permitted.
   const bool is_qualcomm_proprietary =
       driver_id == kDriverIdQualcommProprietary ||
       (driver_id == 0u && vendor_id == kVendorIdQualcomm);
   const bool is_arm_proprietary =
       driver_id == kDriverIdArmProprietary ||
       (driver_id == 0u && vendor_id == kVendorIdArm);
-  if (is_qualcomm_proprietary || is_arm_proprietary) {
+  const bool is_mesa_turnip = driver_id == kDriverIdMesaTurnip;
+  if (is_qualcomm_proprietary || is_arm_proprietary || is_mesa_turnip) {
     return result;
   }
 
@@ -607,95 +609,28 @@ inline PushDescriptorPolicyResult EvaluatePushDescriptorPolicy(
   return result;
 }
 
-// Asynchronous ring state machine for small UMA resolve readbacks (<= 4 KiB).
-constexpr uint32_t kSmallReadbackMaxBytes = 4096u;
-constexpr uint32_t kSmallReadbackRingSlotCount = 64u;
-
-inline bool IsSmallReadbackRingEligible(uint32_t length_bytes) {
-  return length_bytes > 0u && length_bytes <= kSmallReadbackMaxBytes;
-}
-
-struct SmallReadbackRingSlot {
-  uint64_t submission = 0;
-  uint64_t generation = 0;
-  uint32_t guest_address = 0;
-  uint32_t length = 0;
-  uint32_t slot_index = 0;
-};
-
-class SmallReadbackRingState {
- public:
-  bool empty() const { return count_ == 0u; }
-  bool full() const { return count_ >= kSmallReadbackRingSlotCount; }
-  uint32_t pending_count() const { return count_; }
-  uint64_t current_generation() const { return generation_; }
-
-  uint64_t OldestSubmission() const {
-    return count_ > 0u ? slots_[head_].submission : 0u;
-  }
-
-  uint64_t NewestSubmission() const {
-    if (count_ == 0u) {
-      return 0u;
-    }
-    const uint32_t last_idx =
-        (tail_ + kSmallReadbackRingSlotCount - 1u) %
-        kSmallReadbackRingSlotCount;
-    return slots_[last_idx].submission;
-  }
-
-  // Marks all currently queued slots as discarded (e.g. on InvalidateGpuMemory)
-  // WITHOUT resetting head_/tail_/count_, so in-flight GPU copies still retire
-  // before their ring slots can be reused (preventing WAW on the ring buffer).
-  void InvalidatePending() { ++generation_; }
-
-  bool TryEnqueue(uint64_t submission, uint32_t guest_address, uint32_t length,
-                  uint32_t& slot_index_out) {
-    if (full() || !IsSmallReadbackRingEligible(length)) {
-      return false;
-    }
-    const uint32_t idx = tail_;
-    SmallReadbackRingSlot& slot = slots_[idx];
-    slot.submission = submission;
-    slot.generation = generation_;
-    slot.guest_address = guest_address;
-    slot.length = length;
-    slot.slot_index = idx;
-    tail_ = (tail_ + 1u) % kSmallReadbackRingSlotCount;
-    ++count_;
-    slot_index_out = idx;
+// Pure dedup predicate for deferred graphics pipeline binds in IssueDraw().
+// Re-emits a deferred bind on the same unready pipeline slot whenever a later
+// draw carries a strictly higher replay_wait_ms budget (e.g. depth-only draw
+// with wait=0 followed by a color-writing draw with wait=16), without
+// multiplying stalls across consecutive draws with the same wait budget.
+inline bool ShouldEmitDeferredPipelineBind(
+    bool shader_objects_bound, bool pipeline_slot_changed,
+    bool bind_on_replay, bool defer_bind_to_replay, bool replay_expedite,
+    uint32_t replay_wait_ms, uint32_t bound_replay_wait_ms,
+    bool bound_handle_non_null, bool handle_changed) {
+  if (shader_objects_bound || pipeline_slot_changed) {
     return true;
   }
-
-  template <typename Fn>
-  uint32_t DrainCompleted(uint64_t completed_submission, Fn&& on_slot) {
-    uint32_t drained = 0u;
-    while (count_ > 0u && slots_[head_].submission <= completed_submission) {
-      const SmallReadbackRingSlot slot = slots_[head_];
-      head_ = (head_ + 1u) % kSmallReadbackRingSlotCount;
-      --count_;
-      if (slot.generation == generation_) {
-        on_slot(slot);
-      }
-      ++drained;
-    }
-    return drained;
+  if (defer_bind_to_replay &&
+      (replay_expedite || replay_wait_ms > bound_replay_wait_ms)) {
+    return true;
   }
-
-  void Reset() {
-    head_ = 0u;
-    tail_ = 0u;
-    count_ = 0u;
-    generation_ = 1u;
+  if ((!bind_on_replay || bound_handle_non_null) && handle_changed) {
+    return true;
   }
-
- private:
-  std::array<SmallReadbackRingSlot, kSmallReadbackRingSlotCount> slots_{};
-  uint32_t head_ = 0u;
-  uint32_t tail_ = 0u;
-  uint32_t count_ = 0u;
-  uint64_t generation_ = 1u;
-};
+  return false;
+}
 
 // Guards fixed-size per-submission Vulkan timestamp query/readback rings
 // (frame/resolve/pass pools, 32 slots each) against wraparound and reuse
@@ -817,44 +752,38 @@ class WorkerNiceReapplyTracker {
 };
 
 // Decision policy for VulkanCommandProcessor::PrepareForWait() covering
-// pending non-memexport host writes (small resolve readbacks, ZPD, VIZ).
+// pending non-memexport host writes (ZPD, VIZ).
 struct PrepareForWaitFlushAction {
   bool close_open_submission = false;
   bool drain_submit_worker = false;
   bool poll_completion = false;
-  uint64_t await_submission = 0;
 };
 
 inline PrepareForWaitFlushAction EvaluatePrepareForWaitFlush(
     bool device_lost, bool submission_open, bool async_submit_worker_active,
     uint64_t current_submission, uint64_t submitted_submission,
-    uint64_t completed_submission, bool has_pending_small_readbacks,
-    uint64_t newest_small_readback_submission, bool has_pending_zpd_batch,
-    bool has_in_flight_zpd_resolves, uint64_t newest_zpd_resolve_submission,
-    bool has_pending_zpd_retire, bool has_pending_viz_resolves) {
+    bool has_pending_zpd_batch, bool has_in_flight_zpd_resolves,
+    uint64_t newest_zpd_resolve_submission, bool has_pending_zpd_retire,
+    bool has_pending_viz_resolves) {
   PrepareForWaitFlushAction action{};
   if (device_lost) {
     return action;
   }
   const bool has_non_memexport_pending =
-      has_pending_small_readbacks || has_pending_zpd_batch ||
-      has_in_flight_zpd_resolves || has_pending_zpd_retire ||
-      has_pending_viz_resolves;
+      has_pending_zpd_batch || has_in_flight_zpd_resolves ||
+      has_pending_zpd_retire || has_pending_viz_resolves;
   if (!has_non_memexport_pending) {
     return action;
   }
   const bool pending_in_open_submission =
       submission_open &&
-      ((has_pending_small_readbacks &&
-        newest_small_readback_submission >= current_submission) ||
-       has_pending_zpd_batch ||
+      (has_pending_zpd_batch ||
        (has_in_flight_zpd_resolves &&
         newest_zpd_resolve_submission >= current_submission));
   action.close_open_submission = pending_in_open_submission;
 
-  const uint64_t max_pending_submission = std::max(
-      has_pending_small_readbacks ? newest_small_readback_submission : 0u,
-      has_in_flight_zpd_resolves ? newest_zpd_resolve_submission : 0u);
+  const uint64_t max_pending_submission =
+      has_in_flight_zpd_resolves ? newest_zpd_resolve_submission : 0u;
   const uint64_t effective_target =
       pending_in_open_submission
           ? std::max(max_pending_submission, current_submission)
@@ -867,14 +796,8 @@ inline PrepareForWaitFlushAction EvaluatePrepareForWaitFlush(
        retire_or_viz_unsubmitted)) {
     action.drain_submit_worker = true;
   }
-  if (has_pending_small_readbacks &&
-      newest_small_readback_submission > completed_submission) {
-    action.await_submission = newest_small_readback_submission;
-  }
-  action.poll_completion =
-      action.await_submission == 0 &&
-      (has_pending_small_readbacks || has_in_flight_zpd_resolves ||
-       has_pending_zpd_retire || has_pending_viz_resolves);
+  action.poll_completion = has_in_flight_zpd_resolves ||
+                           has_pending_zpd_retire || has_pending_viz_resolves;
   return action;
 }
 
@@ -905,6 +828,7 @@ inline PrepareForWaitFlushAction EvaluatePrepareForWaitFlush(
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/thermal_vrs_controller.h"
+#include "xenia/gpu/vulkan/vulkan_descriptor_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_graphics_system.h"
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
 #include "xenia/gpu/vulkan/vulkan_primitive_processor.h"
@@ -1319,6 +1243,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void PopDebugMarker();
   void InsertDebugMarker(const char* format, ...);
   bool debug_markers_enabled() const { return debug_markers_enabled_; }
+  bool use_descriptor_buffer() const { return use_descriptor_buffer_; }
 
  protected:
   bool SetupContext() override;
@@ -1458,6 +1383,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
     }
   };
 
+  struct DescriptorBufferTextureLayoutInfo {
+    VkDeviceSize size = 0;
+    std::vector<VkDeviceSize> binding_offsets;
+  };
+
   class PipelineLayout : public VulkanPipelineCache::PipelineLayoutProvider {
    public:
     explicit PipelineLayout(
@@ -1468,7 +1398,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
         VkDescriptorSetLayout descriptor_set_layout_textures_vertex_ref,
         VkDescriptorSetLayout descriptor_set_layout_textures_pixel_ref,
         uint32_t texture_count_vertex, uint32_t sampler_count_vertex,
-        uint32_t texture_count_pixel, uint32_t sampler_count_pixel)
+        uint32_t texture_count_pixel, uint32_t sampler_count_pixel,
+        const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_vertex =
+            nullptr,
+        const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_pixel =
+            nullptr)
         : pipeline_layout_(pipeline_layout),
           descriptor_set_layout_shared_memory_and_edram_ref_(
               descriptor_set_layout_shared_memory_and_edram_ref),
@@ -1481,7 +1415,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
           texture_count_vertex_(texture_count_vertex),
           sampler_count_vertex_(sampler_count_vertex),
           texture_count_pixel_(texture_count_pixel),
-          sampler_count_pixel_(sampler_count_pixel) {}
+          sampler_count_pixel_(sampler_count_pixel),
+          dbuf_layout_textures_vertex_(dbuf_layout_textures_vertex),
+          dbuf_layout_textures_pixel_(dbuf_layout_textures_pixel) {}
     VkPipelineLayout GetPipelineLayout() const override {
       return pipeline_layout_;
     }
@@ -1509,6 +1445,14 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint32_t sampler_count_vertex() const { return sampler_count_vertex_; }
     uint32_t texture_count_pixel() const { return texture_count_pixel_; }
     uint32_t sampler_count_pixel() const { return sampler_count_pixel_; }
+    const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_vertex()
+        const {
+      return dbuf_layout_textures_vertex_;
+    }
+    const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_pixel()
+        const {
+      return dbuf_layout_textures_pixel_;
+    }
 
    private:
     VkPipelineLayout pipeline_layout_;
@@ -1520,6 +1464,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint32_t sampler_count_vertex_;
     uint32_t texture_count_pixel_;
     uint32_t sampler_count_pixel_;
+    const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_vertex_ =
+        nullptr;
+    const DescriptorBufferTextureLayoutInfo* dbuf_layout_textures_pixel_ =
+        nullptr;
   };
 
   struct UsedSingleTransientDescriptor {
@@ -2176,6 +2124,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::unordered_map<TextureDescriptorSetLayoutKey, VkDescriptorSetLayout,
                      TextureDescriptorSetLayoutKey::Hasher>
       descriptor_set_layouts_textures_;
+  // Cached VK_EXT_descriptor_buffer sizes & binding offsets per texture layout.
+  std::unordered_map<TextureDescriptorSetLayoutKey,
+                     DescriptorBufferTextureLayoutInfo,
+                     TextureDescriptorSetLayoutKey::Hasher>
+      descriptor_buffer_texture_layouts_;
   // Pipeline layouts are referenced by VulkanPipelineCache.
   std::unordered_map<PipelineLayoutKey, PipelineLayout,
                      PipelineLayoutKey::Hasher>
@@ -2520,6 +2473,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // The handle the last recorded deferred bind captured; the first draw after
   // the slot fills or swaps re-records with the new handle.
   VkPipeline current_guest_graphics_pipeline_handle_ = VK_NULL_HANDLE;
+  // Highest replay_wait_ms recorded on the currently bound unready deferred
+  // pipeline slot; re-emits only when a later draw raises the wait budget.
+  uint32_t current_guest_graphics_pipeline_replay_wait_ms_ = 0;
   VkPipeline current_external_graphics_pipeline_;
   VkPipeline current_external_compute_pipeline_;
 
@@ -2534,6 +2490,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   const PipelineLayout* current_guest_graphics_pipeline_layout_;
   VkDescriptorBufferInfo current_constant_buffer_infos_
       [SpirvShaderTranslator::kConstantBufferCount];
+  VkDeviceAddress current_constant_buffer_addresses_
+      [SpirvShaderTranslator::kConstantBufferCount] = {};
   // Whether up-to-date data has been written to constant (uniform) buffers, and
   // the buffer infos in current_constant_buffer_infos_ point to them.
   uint32_t current_constant_buffers_up_to_date_;
@@ -2566,6 +2524,89 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // use_dynamic_constants_ (VUID-VkDescriptorSetLayoutCreateInfo-flags-00280).
   bool use_push_descriptors_ = false;
   uint32_t max_push_descriptors_ = 0;
+
+  // VK_EXT_descriptor_buffer opt-in 2-buffer path (Turnip + PanVK v9+).
+  // Buffer 0 (RESOURCE): static Set 0 at offset 0 + Set 1 ring (5x UBO BDA).
+  // Buffer 1 (RESOURCE|SAMPLER): Sets 2 & 3 ring (separate SAMPLED_IMAGE +
+  // SAMPLER descriptors, never COMBINED_IMAGE_SAMPLER).
+  struct DescriptorBufferResource {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceAddress device_address = 0;
+    uint8_t* mapping = nullptr;
+    VkDeviceSize size = 0;
+    VkDeviceSize allocation_size = 0;
+    uint32_t memory_type = UINT32_MAX;
+    bool host_coherent = true;
+    DescriptorBufferRing ring;
+  };
+  static constexpr size_t kMaxCachedDescriptorBytes = 256;
+  struct CachedDescriptorBlob {
+    uint8_t bytes[kMaxCachedDescriptorBytes];
+  };
+  struct SampledImageBlobKey {
+    uint64_t image_view = 0;
+    uint32_t image_layout = 0;
+    bool operator==(const SampledImageBlobKey& other) const {
+      return image_view == other.image_view &&
+             image_layout == other.image_layout;
+    }
+    struct Hasher {
+      size_t operator()(const SampledImageBlobKey& key) const {
+        return std::hash<uint64_t>{}(key.image_view) ^
+               (std::hash<uint32_t>{}(key.image_layout) * 0x9E3779B9u);
+      }
+    };
+  };
+  bool use_descriptor_buffer_ = false;
+  DescriptorBufferResource descriptor_buffer_resource_;
+  DescriptorBufferResource descriptor_buffer_sampler_;
+  bool descriptor_buffers_bound_in_submission_ = false;
+  VkDeviceSize dbuf_set0_size_ = 0;
+  VkDeviceSize dbuf_set0_binding0_offset_ = 0;
+  VkDeviceSize dbuf_set1_size_ = 0;
+  VkDeviceSize dbuf_set1_binding_offsets_
+      [SpirvShaderTranslator::kConstantBufferCount] = {};
+  size_t dbuf_ubo_descriptor_size_ = 0;
+  size_t dbuf_ssbo_descriptor_size_ = 0;
+  size_t dbuf_sampled_image_descriptor_size_ = 0;
+  size_t dbuf_sampler_descriptor_size_ = 0;
+  VkDeviceSize max_seen_texture_set_size_ = 4096;
+  VkDeviceSize current_dbuf_set_offsets_
+      [SpirvShaderTranslator::kDescriptorSetCount] = {};
+  bool current_dbuf_set_valid_[SpirvShaderTranslator::kDescriptorSetCount] = {};
+  std::unordered_map<uint64_t, CachedDescriptorBlob> dbuf_sampler_blob_cache_;
+  uint64_t dbuf_sampler_blob_cache_gen_ = UINT64_MAX;
+  std::unordered_map<SampledImageBlobKey, CachedDescriptorBlob,
+                     SampledImageBlobKey::Hasher>
+      dbuf_image_blob_cache_;
+  uint64_t dbuf_image_blob_cache_gen_ = UINT64_MAX;
+  std::unordered_map<uint64_t, VkDeviceSize> texture_set_dbuf_reuse_;
+  uint64_t texture_set_dbuf_reuse_submission_ = UINT64_MAX;
+
+  bool CreateDescriptorBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                              DescriptorBufferResource& out);
+  void DestroyDescriptorBuffers();
+  void FlushDescriptorBuffersIfNonCoherent();
+  void SealDescriptorBuffersForSubmission(uint64_t submission_index);
+  void ReclaimDescriptorBuffers(uint64_t completed_submission);
+  void EnsureDescriptorBuffersBound();
+  bool EnsureDescriptorBufferHeadroomBeforeDraw();
+  bool AllocateDescriptorBufferSlice(DescriptorBufferResource& res,
+                                     VkDeviceSize size,
+                                     VkDeviceSize& offset_out);
+  bool WriteConstantDescriptorBufferSet(
+      const VkDeviceAddress
+          addresses[SpirvShaderTranslator::kConstantBufferCount],
+      const VkDescriptorBufferInfo
+          infos[SpirvShaderTranslator::kConstantBufferCount],
+      VkDeviceSize& offset_out);
+  bool WriteTextureDescriptorBufferSet(
+      const DescriptorBufferTextureLayoutInfo& layout_info,
+      uint32_t texture_count, uint32_t sampler_count,
+      const VkDescriptorImageInfo* texture_image_infos,
+      const VkDescriptorImageInfo* sampler_image_infos,
+      VkDeviceSize& offset_out);
   // Value-cache for the constants descriptor set (one shared set, 5 bindings).
   // Mirrors the sentinel-free validity discipline of the texture hash caches
   // above: constants_descriptor_set_buffers_[i] records the VkBuffer handle last
@@ -2738,6 +2779,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSet sets[SpirvShaderTranslator::kDescriptorSetCount] = {};
+    VkDeviceSize dbuf_set_offsets[SpirvShaderTranslator::kDescriptorSetCount] =
+        {};
     uint32_t set_count = 0;
     uint32_t size = 0;
     uint32_t capacity = 0;
@@ -2831,19 +2874,6 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Guest frame of each destination's last uma readback, for the bounded
   // fence collection staleness cap.
   std::unordered_map<uint64_t, uint64_t> uma_readback_last_read_frame_;
-  // Asynchronous staging ring for small UMA resolve readbacks (<= 4 KiB),
-  // gated by vulkan_small_readback_async_ring. Avoids first_use and
-  // kMaxFramesInFlight stalls while preserving per-frame exposure readbacks.
-  bool EnsureSmallReadbackRing();
-  void DestroySmallReadbackRing();
-  bool TryEnqueueSmallReadback(uint32_t written_address,
-                               uint32_t written_length);
-  void DrainCompletedSmallReadbacks(uint64_t completed_submission);
-  draw_cuts::SmallReadbackRingState small_readback_ring_;
-  VkBuffer small_readback_ring_buffer_ = VK_NULL_HANDLE;
-  VkDeviceMemory small_readback_ring_memory_ = VK_NULL_HANDLE;
-  const uint8_t* small_readback_ring_mapping_ = nullptr;
-  bool small_readback_ring_coherent_ = false;
   // Per-backend trampoline from the memory read callback into the shared
   // MarkResolvePagesRead.
   static void ResolveReadCallbackThunk(void* context, uint32_t physical_address,

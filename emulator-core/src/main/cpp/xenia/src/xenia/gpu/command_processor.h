@@ -52,6 +52,8 @@ namespace gpu {
 enum class GPUSetting {
   ClearMemoryPageState,
   MemexportAwaitFences,
+  MemexportAwaitPixelExports,
+  MemexportAwaitVertexExports,
 };
 
 enum class ReadbackResolveMode {
@@ -76,6 +78,7 @@ enum class ZPDMode {
 
 void SaveGPUSetting(GPUSetting setting, uint64_t value);
 bool GetGPUSetting(GPUSetting setting);
+bool IsMemexportAwaited(bool used_vertex, bool used_pixel);
 ReadbackResolveMode GetReadbackResolveMode();
 
 // Shared pool capacity for D3D12 and Vulkan.

@@ -51,6 +51,7 @@ DECLARE_bool(vulkan_late_swap_present);
 #include "xenia/cpu/mmio_handler.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/gpu/packet_disassembler.h"
 #include "xenia/gpu/sampler_info.h"
@@ -250,6 +251,22 @@ DEFINE_bool(
     "GPU");
 
 DEFINE_bool(
+    memexport_await_pixel_exports, true,
+    "Wait for the GPU to finish pixel-shader memory exports before signalling "
+    "guest fences, interrupts, or coherency requests (has207/xenia-edge "
+    "a7c39fa7d9). Pixel-shader exports are frequently consumed by the CPU, "
+    "whereas vertex-shader exports are usually GPU-to-GPU.",
+    "GPU");
+
+DEFINE_bool(
+    memexport_await_vertex_exports, false,
+    "Wait for the GPU to finish vertex-shader memory exports before signalling "
+    "guest fences, interrupts, or coherency requests (has207/xenia-edge "
+    "a7c39fa7d9). Off by default to avoid stalling the CPU on GPU-consumed "
+    "vertex memexports while still tracking written pages for GPU routing.",
+    "GPU");
+
+DEFINE_bool(
     precise_interpolation, true,
     "Manually interpolate pixel shader inputs with barycentric coordinates to "
     "exactly match the guest and avoid hardware interpolation precision "
@@ -347,6 +364,12 @@ void SaveGPUSetting(GPUSetting setting, uint64_t value) {
     case GPUSetting::MemexportAwaitFences:
       OVERRIDE_bool(memexport_await_fences, static_cast<bool>(value));
       break;
+    case GPUSetting::MemexportAwaitPixelExports:
+      OVERRIDE_bool(memexport_await_pixel_exports, static_cast<bool>(value));
+      break;
+    case GPUSetting::MemexportAwaitVertexExports:
+      OVERRIDE_bool(memexport_await_vertex_exports, static_cast<bool>(value));
+      break;
   }
 }
 
@@ -356,9 +379,19 @@ bool GetGPUSetting(GPUSetting setting) {
       return cvars::clear_memory_page_state;
     case GPUSetting::MemexportAwaitFences:
       return cvars::memexport_await_fences;
+    case GPUSetting::MemexportAwaitPixelExports:
+      return cvars::memexport_await_pixel_exports;
+    case GPUSetting::MemexportAwaitVertexExports:
+      return cvars::memexport_await_vertex_exports;
     default:
       return false;
   }
+}
+
+bool IsMemexportAwaited(bool used_vertex, bool used_pixel) {
+  return wave7_spirv::IsMemexportStageAwaited(
+      used_vertex, used_pixel, cvars::memexport_await_pixel_exports,
+      cvars::memexport_await_vertex_exports);
 }
 
 // Both mode getters are called on the GPU command processor's per-packet/

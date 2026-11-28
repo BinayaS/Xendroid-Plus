@@ -1086,7 +1086,8 @@ bool VulkanPipelineCache::ConfigurePipeline(
     reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask,
     VulkanRenderTargetCache::RenderPassKey render_pass_key,
-    bool use_interpreter, VulkanPipelineCache::Pipeline** pipeline_out) {
+    bool use_interpreter, VulkanPipelineCache::Pipeline** pipeline_out,
+    bool rasterizer_discard) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -1095,7 +1096,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
   if (!GetCurrentStateDescription(
           vertex_shader, pixel_shader, primitive_processing_result,
           normalized_depth_control, normalized_color_mask, render_pass_key,
-          description)) {
+          description, rasterizer_discard)) {
     return false;
   }
   // Device feature requirements (triangle fans, depth clamp, polygon mode, ...)
@@ -2053,7 +2054,7 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
     reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask,
     VulkanRenderTargetCache::RenderPassKey render_pass_key,
-    ShaderObjectDrawConfig& config_out) {
+    ShaderObjectDrawConfig& config_out, bool rasterizer_discard) {
   if (!CanUseShaderObjects(primitive_processing_result)) {
     return false;
   }
@@ -2065,7 +2066,7 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
   if (!GetCurrentStateDescription(
           vertex_shader, pixel_shader, primitive_processing_result,
           normalized_depth_control, normalized_color_mask, render_pass_key,
-          description)) {
+          description, rasterizer_discard)) {
     return false;
   }
   if (!ArePipelineRequirementsMet(description)) {
@@ -2194,6 +2195,8 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
   config_out.depth_bias_enable =
       (description.render_pass_key.depth_and_color_used & 0b1) ? VK_TRUE
                                                                : VK_FALSE;
+  config_out.rasterizer_discard_enable =
+      description.rasterizer_discard ? VK_TRUE : VK_FALSE;
   return true;
 }
 
@@ -2506,8 +2509,9 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
     reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask,
     VulkanRenderTargetCache::RenderPassKey render_pass_key,
-    PipelineDescription& description_out) const {
+    PipelineDescription& description_out, bool rasterizer_discard) const {
   description_out.Reset();
+  description_out.rasterizer_discard = rasterizer_discard ? 1u : 0u;
 
   const ui::vulkan::VulkanDevice::Properties& device_properties =
       command_processor_.GetVulkanDevice()->properties();
@@ -3549,6 +3553,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
   rasterization_state.depthClampEnable =
       description.depth_clamp_enable ? VK_TRUE : VK_FALSE;
+  rasterization_state.rasterizerDiscardEnable =
+      description.rasterizer_discard ? VK_TRUE : VK_FALSE;
   if (!vulkan_device->properties().fillModeNonSolid) {
     rasterization_state.polygonMode = VK_POLYGON_MODE_FILL;
   } else {
@@ -3960,6 +3966,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   bool gpl_fast_linked = false;
   if (use_graphics_pipeline_library_ && !creating_placeholder &&
       !capture_statistics && !capture_ir && !is_tessellated &&
+      !description.rasterizer_discard &&
       creation_arguments.geometry_shader == VK_NULL_HANDLE) {
     // Clean-room VK_EXT_graphics_pipeline_library 4-part decomposition:
     // 1. Vertex Input Interface

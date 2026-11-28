@@ -3224,10 +3224,13 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       // Output landed in host_buffer_ (guest RAM), already CPU coherent, so no
       // readback. Record the written pages so geometry consumers route to the
       // host buffer and texture loads copy their range into the device buffer.
+      const bool memexport_awaited =
+          IsMemexportAwaited(memexport_used_vertex, memexport_used_pixel);
       for (const draw_util::MemExportRange& memexport_range :
            memexport_ranges_) {
         MarkMemexportPagesWritten(memexport_range.base_address_dwords << 2,
-                                  memexport_range.size_bytes);
+                                  memexport_range.size_bytes,
+                                  memexport_awaited);
       }
     }
   }

@@ -24,6 +24,7 @@
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/texture_util.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
@@ -1032,6 +1033,13 @@ VulkanTextureCache::SamplerParameters VulkanTextureCache::GetSamplerParameters(
     aniso_filter = xenos::AnisoFilter(cvars::anisotropic_override);
   }
   parameters.aniso_filter = std::min(aniso_filter, max_anisotropy_);
+  // Vita3K 7ea876dca: skip anisotropic filtering when the sampler has no
+  // mipmap chain (mip_base_map or maxLod <= minLod), avoiding wasted AF taps.
+  if (wave7_spirv::ShouldSkipSamplerAnisotropy(
+          cvars::vulkan_skip_aniso_without_mipmaps, parameters.mip_base_map,
+          parameters.mip_min_level, parameters.mip_max_level)) {
+    parameters.aniso_filter = xenos::AnisoFilter::kDisabled;
+  }
 
   // Fall back to point sampling for formats the device can't linearly filter.
   // Anisotropy implies linear filtering, so disable it on those too.
@@ -1225,7 +1233,10 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters,
   sampler_create_info.addressModeW =
       kAddressModeMap[uint32_t(parameters.clamp_z)];
   // LOD biasing is performed in shaders.
-  if (parameters.aniso_filter != xenos::AnisoFilter::kDisabled) {
+  if (parameters.aniso_filter != xenos::AnisoFilter::kDisabled &&
+      !wave7_spirv::ShouldSkipSamplerAnisotropy(
+          cvars::vulkan_skip_aniso_without_mipmaps, parameters.mip_base_map,
+          parameters.mip_min_level, parameters.mip_max_level)) {
     sampler_create_info.anisotropyEnable = VK_TRUE;
     sampler_create_info.maxAnisotropy =
         float(UINT32_C(1) << (uint32_t(parameters.aniso_filter) -

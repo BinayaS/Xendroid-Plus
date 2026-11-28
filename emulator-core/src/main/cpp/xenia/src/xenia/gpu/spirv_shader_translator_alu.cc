@@ -14,14 +14,34 @@
 #include <cstdint>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 #include "third_party/glslang/SPIRV/GLSL.std.450.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/math.h"
 #include "xenia/base/cvar.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/spirv_compatibility.h"
 
 DECLARE_bool(spirv_multiply_zero_test_on_bits);
+
+namespace {
+
+bool IsSpirvRtzSoftwareEmulationEnabled() {
+#if defined(__ANDROID__)
+  char prop[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.xendroid.rtz_sw_emu", prop) > 0 &&
+      (prop[0] == '0' || prop[0] == '1') && !prop[1]) {
+    return prop[0] == '1';
+  }
+#endif
+  return cvars::spirv_rtz_software_emulation;
+}
+
+}  // namespace
 
 namespace xe {
 namespace gpu {
@@ -545,6 +565,36 @@ spv::Id SpirvShaderTranslator::ScalarEstimate(ScalarEstimateOp op,
   return builder_->createUnaryOp(spv::OpBitcast, type_float_, result);
 }
 
+spv::Id SpirvShaderTranslator::StepTowardZero(spv::Id rounded, spv::Id step) {
+  spv::Id type = builder_->getTypeId(rounded);
+  int component_count = builder_->getNumComponents(rounded);
+  auto splat = [&](spv::Id vector_type, spv::Id scalar) {
+    if (component_count == 1) {
+      return scalar;
+    }
+    std::vector<spv::Id> components(component_count, scalar);
+    return builder_->makeCompositeConstant(vector_type, components);
+  };
+  // XenDroid (a624d3d43 preserved): the step uses pure float arithmetic rather
+  // than integer bitcast-sub-1. Mesa turns bitcast-sub-1 into an integer add of
+  // the bits, and ir3 then folds the saturate of the guest instruction into the
+  // add as an integer saturation, so the result isn't clamped any more (Forza
+  // Horizon tree impostors). Multiplying by (1 - 2^-24) steps every normal
+  // float 1 ULP toward zero while keeping +-0 exact (never stepping zero to
+  // NaN), and FClamp(-FLT_MAX, +FLT_MAX) saturates overflowed +-INF (where step
+  // is true) to +-FLT_MAX while leaving all finite stepped values untouched.
+  // When step is false, rounded is returned verbatim (preserving true +-INF
+  // and NaN).
+  spv::Id scaled = builder_->createNoContractionBinOp(
+      spv::OpFMul, type, rounded,
+      splat(type, builder_->makeFloatConstant(1.0f - 0x1.0p-24f)));
+  spv::Id stepped = builder_->createTriBuiltinCall(
+      type, ext_inst_glsl_std_450_, GLSLstd450FClamp, scaled,
+      splat(type, builder_->makeFloatConstant(-FLT_MAX)),
+      splat(type, builder_->makeFloatConstant(FLT_MAX)));
+  return builder_->createTriOp(spv::OpSelect, type, step, stepped, rounded);
+}
+
 spv::Id SpirvShaderTranslator::RoundTowardZero(spv::Id rounded, spv::Id error,
                                                spv::Id a, spv::Id b) {
   spv::Id type = builder_->getTypeId(rounded);
@@ -567,37 +617,12 @@ spv::Id SpirvShaderTranslator::RoundTowardZero(spv::Id rounded, spv::Id error,
   };
 
   // Opposite signs mean the rounding went away from zero.
-  // Checking (rounded < 0 ? -error : error) < 0 covers both non-zero opposite
-  // sign cases without extra != 0 predicates: error == +-0 gives +-0 < 0
-  // (false), NaN gives false (ordered compare), and rounded == +-0 gives
-  // (+-0) * (1 - 2^-24) == +-0 with the exact sign preserved.
   spv::Id rounded_neg = compare(spv::OpFOrdLessThan, rounded, const_zero);
   spv::Id signed_error = builder_->createTriOp(
       spv::OpSelect, type, rounded_neg,
       builder_->createNoContractionUnaryOp(spv::OpFNegate, type, error), error);
   spv::Id step = compare(spv::OpFOrdLessThan, signed_error, const_zero);
-  // XenDroid: the step is float arithmetic, unlike upstream's select of the
-  // bits minus 1. Mesa turns that select into an integer add of the bits, and
-  // ir3 then folds the saturate of the guest instruction into the add as an
-  // integer saturation, so the result isn't clamped any more: in Forza
-  // Horizon, the fade of the tree impostors (mul_sat at ucode address 28 of
-  // vertex shader 3BC346726C1C2535) scaled the quads over the sky. The rounded
-  // value times the float below 1, 1 - 2^-24, rounded to nearest even, is the
-  // float one ulp closer to zero: the exact product is more than half an ulp
-  // and less than an ulp below the rounded value, or the float below it
-  // exactly at a power of 2. Except at the smallest normal, whose float below
-  // is a denormal: the product ties, and may round back up to it (it does on
-  // the Adreno 825), where the Xenos would flush to zero. Checked on the
-  // Adreno 825 for every normal float.
-  spv::Id result = builder_->createNoContractionBinOp(
-      spv::OpFMul, type, rounded,
-      builder_->createTriOp(
-          spv::OpSelect, type, step,
-          splat(type, builder_->makeFloatConstant(1.0f - 0x1.0p-24f)),
-          const_float_vectors_1_[component_count - 1]));
-  // Overflow from finite operands saturates to the largest float with the sign
-  // of the infinity. When |rounded| == INF, neither operand can be NaN, so
-  // max(|a|, |b|) < INF holds iff both operands were finite.
+  // Overflow from finite operands saturates to +-FLT_MAX inside StepTowardZero.
   spv::Id const_infinity = splat(type, builder_->makeFloatConstant(INFINITY));
   spv::Id abs_max =
       (a == b) ? absolute(a)
@@ -608,28 +633,31 @@ spv::Id SpirvShaderTranslator::RoundTowardZero(spv::Id rounded, spv::Id error,
       spv::OpLogicalAnd, type_bool,
       compare(spv::OpFOrdEqual, absolute(rounded), const_infinity),
       compare(spv::OpFOrdLessThan, abs_max, const_infinity));
-  spv::Id clamped_overflow = builder_->createTriOp(
-      spv::OpSelect, type, rounded_neg,
-      splat(type, builder_->makeFloatConstant(-FLT_MAX)),
-      splat(type, builder_->makeFloatConstant(FLT_MAX)));
-  return builder_->createTriOp(spv::OpSelect, type, overflowed,
-                               clamped_overflow, result);
+  step = builder_->createBinOp(spv::OpLogicalOr, type_bool, step, overflowed);
+  return StepTowardZero(rounded, step);
 }
 
 bool SpirvShaderTranslator::RoundsTowardZero() const {
   // kMathRelaxationPrecision gives the shader the host's rounding as well, and
   // the error of a sum or product the host may fuse isn't the exact one.
-  return cvars::alu_round_toward_zero && is_vertex_shader() &&
-         !(math_relaxations_ &
-           (kMathRelaxationPrecision | kMathRelaxationContraction)) &&
-         !features_.allow_float_contraction &&
-         (features_.rounding_mode_rtz_float32 ||
-          alu_op_result_rounding_sensitive_);
+  // Hardware RTZ (features_.rounding_mode_rtz_float32) is always preserved;
+  // spirv_rtz_software_emulation only gates software emulation (Kiwi360 BSD).
+  return wave7_spirv::ShouldRoundTowardZero(
+      cvars::alu_round_toward_zero, is_vertex_shader(),
+      (math_relaxations_ &
+       (kMathRelaxationPrecision | kMathRelaxationContraction)) != 0,
+      features_.allow_float_contraction, features_.rounding_mode_rtz_float32,
+      alu_op_result_rounding_sensitive_, IsSpirvRtzSoftwareEmulationEnabled());
 }
 
 bool SpirvShaderTranslator::RoundsTowardZeroInHardware() const {
-  // Whatever the operation, since RoundsTowardZero doesn't look at it then.
-  return RoundsTowardZero() && features_.rounding_mode_rtz_float32;
+  // Independent of alu_op_result_rounding_sensitive_ and
+  // spirv_rtz_software_emulation: hosts with hardware RTZ always keep it.
+  return wave7_spirv::ShouldRoundTowardZeroInHardware(
+      cvars::alu_round_toward_zero, is_vertex_shader(),
+      (math_relaxations_ &
+       (kMathRelaxationPrecision | kMathRelaxationContraction)) != 0,
+      features_.allow_float_contraction, features_.rounding_mode_rtz_float32);
 }
 
 spv::Id SpirvShaderTranslator::AluAdd(spv::Id a, spv::Id b) {
@@ -638,17 +666,28 @@ spv::Id SpirvShaderTranslator::AluAdd(spv::Id a, spv::Id b) {
   if (!RoundsTowardZero() || RoundsTowardZeroInHardware()) {
     return sum;
   }
-  // Two-sum error of the rounded sum, exact unless it overflowed.
-  spv::Id b_rounded =
-      builder_->createNoContractionBinOp(spv::OpFSub, type, sum, a);
+  // XeniOS b31514fbff: sum - a is b plus the rounding error of the sum,
+  // rounded, so subtracting b gives the error's sign or 0 (exact for the
+  // operand of smaller magnitude), and adding the swapped term preserves the
+  // sign of the rounding error (or +-INF on finite overflow, NaN on infinite/
+  // NaN operands). Paired with XenDroid a624d3d43's float-only StepTowardZero,
+  // zero sums also stay zero without extra zero tests.
+  auto subtract = [&](spv::Id x, spv::Id y) {
+    return builder_->createNoContractionBinOp(spv::OpFSub, type, x, y);
+  };
   spv::Id error = builder_->createNoContractionBinOp(
-      spv::OpFAdd, type,
-      builder_->createNoContractionBinOp(
-          spv::OpFSub, type, a,
-          builder_->createNoContractionBinOp(spv::OpFSub, type, sum,
-                                             b_rounded)),
-      builder_->createNoContractionBinOp(spv::OpFSub, type, b, b_rounded));
-  return RoundTowardZero(sum, error, a, b);
+      spv::OpFAdd, type, subtract(subtract(sum, a), b),
+      subtract(subtract(sum, b), a));
+  int component_count = builder_->getNumComponents(sum);
+  spv::Id type_bool = type_bool_vectors_[component_count - 1];
+  spv::Id const_zero = const_float_vectors_0_[component_count - 1];
+  spv::Id error_away = builder_->createTriOp(
+      spv::OpSelect, type,
+      builder_->createBinOp(spv::OpFOrdLessThan, type_bool, sum, const_zero),
+      builder_->createNoContractionUnaryOp(spv::OpFNegate, type, error), error);
+  return StepTowardZero(
+      sum, builder_->createBinOp(spv::OpFOrdGreaterThan, type_bool, error_away,
+                                 const_zero));
 }
 
 spv::Id SpirvShaderTranslator::AluSubtract(spv::Id a, spv::Id b) {

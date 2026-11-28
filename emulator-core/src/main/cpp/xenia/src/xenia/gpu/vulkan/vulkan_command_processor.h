@@ -900,6 +900,7 @@ inline PrepareForWaitFlushAction EvaluatePrepareForWaitFlush(
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
@@ -1214,7 +1215,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Submission must be open.
   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       VkRenderPass render_pass,
-      const VulkanRenderTargetCache::Framebuffer* framebuffer);
+      const VulkanRenderTargetCache::Framebuffer* framebuffer,
+      bool minimal_rasterizer_discard_pass = false);
   // Overload for transfer operations with dynamic rendering.
   // transfer_dest_view is the destination render target view for the transfer.
   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
@@ -1966,6 +1968,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Draws recorded into the currently open submission, for
   // vulkan_mid_frame_submission_draws.
   uint32_t draws_since_submission_ = 0;
+  // Render passes begun in the currently open submission, for
+  // vulkan_max_render_passes_per_submission (PPSSPP 382f64ddd).
+  uint32_t render_passes_since_submission_ = 0;
+  void MaybeSplitSubmissionForRenderPasses();
   // The first submission after the GPU was last awaited until it had nothing
   // left to do (vulkan_drained_submission_draws).
   uint64_t drained_submission_ = 0;
@@ -2179,11 +2185,14 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Direct3D 12 PIX warnings.
   static constexpr uint32_t kLinkedTypeDescriptorPoolSetCount = 32768;
   static const VkDescriptorPoolSize kDescriptorPoolSizeUniformBuffer;
+  static const VkDescriptorPoolSize kDescriptorPoolSizeUniformBufferDynamic;
   static const VkDescriptorPoolSize kDescriptorPoolSizeStorageBuffer;
   static const VkDescriptorPoolSize kDescriptorPoolSizeStorageImage;
   static const VkDescriptorPoolSize kDescriptorPoolSizeTextures[2];
   ui::vulkan::LinkedTypeDescriptorSetAllocator
       transient_descriptor_allocator_uniform_buffer_;
+  ui::vulkan::LinkedTypeDescriptorSetAllocator
+      transient_descriptor_allocator_uniform_buffer_dynamic_;
   ui::vulkan::LinkedTypeDescriptorSetAllocator
       transient_descriptor_allocator_storage_buffer_;
   ui::vulkan::LinkedTypeDescriptorSetAllocator
@@ -2196,6 +2205,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::deque<std::pair<uint64_t, VkDescriptorSet>>
       constants_transient_descriptors_used_;
   std::vector<VkDescriptorSet> constants_transient_descriptors_free_;
+  // Persistent constant descriptor set cache keyed by (VkBuffer, range)[5] for
+  // the UNIFORM_BUFFER_DYNAMIC path (Kiwi360 BSD, gated by
+  // vulkan_cache_constant_descriptor_sets).
+  wave7_spirv::ConstantDescriptorSetCache<VkDescriptorSet>
+      constants_descriptor_set_cache_;
 
   ui::vulkan::LinkedTypeDescriptorSetAllocator
       transient_descriptor_allocator_textures_;
@@ -2483,6 +2497,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   bool resolve_since_pass_end_ = false;
   // True when inside a render pass or dynamic rendering block.
   bool in_render_pass_ = false;
+  // True when the active render pass was entered with a 1x1 renderArea for a
+  // rasterizer-discard / memexport-only draw (DXVK 9fff8aee3).
+  bool current_render_pass_minimal_rasterizer_discard_ = false;
   // Draws since the last vulkan_debug_extra_pass_breaks break.
   uint32_t debug_extra_pass_break_draws_ = 0;
   // adrenotools_turbo_reassert_seconds: the last resume the KGSL power
@@ -2655,6 +2672,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
     bool valid = false;
     bool edram_fsi = false;
     bool gamma_as_unorm16 = false;
+    bool clamp_7e3_render_targets = false;
     bool alpha_to_coverage_as_test = false;
     bool texture_point_snap = false;
     bool primitive_polygonal = false;

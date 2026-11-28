@@ -352,7 +352,8 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
       reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
       VulkanRenderTargetCache::RenderPassKey render_pass_key,
-      bool use_interpreter, Pipeline** pipeline_out);
+      bool use_interpreter, Pipeline** pipeline_out,
+      bool rasterizer_discard = false);
   // The texture sign classes of the pixel shader of the next ConfigurePipeline
   // calls (PipelineDescription::texture_sign_classes).
   void SetTextureSignClasses(uint32_t texture_sign_classes) {
@@ -380,6 +381,7 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
     VkSampleMask sample_mask = UINT32_MAX;
     VkBool32 alpha_to_coverage_enable = VK_FALSE;
     VkBool32 depth_bias_enable = VK_FALSE;
+    VkBool32 rasterizer_discard_enable = VK_FALSE;
   };
   bool CanUseShaderObjects(
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result)
@@ -391,7 +393,7 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
       reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
       VulkanRenderTargetCache::RenderPassKey render_pass_key,
-      ShaderObjectDrawConfig& config_out);
+      ShaderObjectDrawConfig& config_out, bool rasterizer_discard = false);
 
   // True while this draw must be fed the ucode interpreter's inputs (full float
   // constants + ucode location). False once hot-swapped to the real VS.
@@ -526,6 +528,10 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
     // fetches has a zero exponent adjustment (its specialization constant).
     // Zero (handled at runtime) in pipeline storages written before it.
     uint32_t texture_exp_adjust_zero : 1;  // 29
+    // vulkan_rasterizer_discard_minimal_pass (DXVK 815ca35f8): enable
+    // rasterizerDiscardEnable for memexport-only non-rasterizing draws.
+    // Zero (VK_FALSE) in pipeline storages written before it.
+    uint32_t rasterizer_discard : 1;  // 30
     // spirv_texture_iscale_specialization: 32-bit per-slot bitmask of fetch
     // constants with non-zero integer resolution scale / point-snap bits.
     uint32_t texture_integer_scale_used;
@@ -705,7 +711,8 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
       reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
       VulkanRenderTargetCache::RenderPassKey render_pass_key,
-      PipelineDescription& description_out) const;
+      PipelineDescription& description_out,
+      bool rasterizer_discard = false) const;
 
   // Whether the pipeline for the given description is supported by the device.
   bool ArePipelineRequirementsMet(const PipelineDescription& description) const;

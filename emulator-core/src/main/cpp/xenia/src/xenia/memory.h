@@ -10,6 +10,7 @@
 #ifndef XENIA_MEMORY_H_
 #define XENIA_MEMORY_H_
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -24,6 +25,7 @@
 #include "xenia/base/mutex.h"
 #include "xenia/cpu/mmio_handler.h"
 #include "xenia/guest_pointers.h"
+#include "xenia/guest_ram_opaque_fd.h"
 namespace xe {
 class ByteStream;
 }  // namespace xe
@@ -518,6 +520,31 @@ class Memory {
     return mapping_;
   }
 
+  // Optional clean-room OPAQUE_FD backing for the 512 MiB physical RAM views
+  // (>= 0x100000000ull). When inactive, all views share |mapping_|.
+  bool has_external_physical_fd() const {
+    return guest_ram_opaque_fd_ && guest_ram_opaque_fd_->is_valid() &&
+           physical_mapping_ != xe::memory::kFileMappingHandleInvalid;
+  }
+  int external_physical_fd() const {
+    return has_external_physical_fd() ? guest_ram_opaque_fd_->fd() : -1;
+  }
+  size_t external_physical_alloc_size() const {
+    return has_external_physical_fd() ? guest_ram_opaque_fd_->alloc_size() : 0;
+  }
+  const std::array<uint8_t, GuestRamOpaqueFd::kUuidSize>&
+  external_physical_device_uuid() const {
+    static const std::array<uint8_t, GuestRamOpaqueFd::kUuidSize> kEmpty{};
+    return has_external_physical_fd() ? guest_ram_opaque_fd_->device_uuid()
+                                      : kEmpty;
+  }
+  const std::array<uint8_t, GuestRamOpaqueFd::kUuidSize>&
+  external_physical_driver_uuid() const {
+    static const std::array<uint8_t, GuestRamOpaqueFd::kUuidSize> kEmpty{};
+    return has_external_physical_fd() ? guest_ram_opaque_fd_->driver_uuid()
+                                      : kEmpty;
+  }
+
   // Translates a guest physical address to a host address that can be accessed
   // as a normal pointer.
   // Note that the contents at the specified host address are big-endian.
@@ -778,6 +805,8 @@ class Memory {
 #endif
   int MapViews(uint8_t* mapping_base);
   void UnmapViews();
+  xe::memory::FileMappingHandle ResolveMappingHandleAndOffset(
+      uint64_t raw_file_offset, uint64_t* out_offset) const;
   bool ClaimUserWindow(uint8_t* user_membase);
 
   // The file offset the user mode address space shows at an address.
@@ -924,6 +953,9 @@ class Memory {
 
   xe::memory::FileMappingHandle mapping_ =
       xe::memory::kFileMappingHandleInvalid;
+  xe::memory::FileMappingHandle physical_mapping_ =
+      xe::memory::kFileMappingHandleInvalid;
+  std::unique_ptr<GuestRamOpaqueFd> guest_ram_opaque_fd_;
   uint8_t* mapping_base_ = nullptr;
   union {
     struct {

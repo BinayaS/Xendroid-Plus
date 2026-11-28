@@ -680,44 +680,27 @@ bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy() {
 
   const ui::vulkan::VulkanDevice* const vulkan_device =
       command_processor_.GetVulkanDevice();
-  const ui::vulkan::VulkanInstance* const vulkan_instance =
-      vulkan_device->vulkan_instance();
-  const ui::vulkan::VulkanInstance::Functions& ifn =
-      vulkan_instance->functions();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
-  const VkPhysicalDevice physical_device = vulkan_device->physical_device();
 
-  // Verify VK_KHR_external_memory_fd was enabled on this logical device and
-  // confirm deviceUUID/driverUUID match the exporting ICD before importing.
-  // (Stage 2 Integrator may further fast-path via VulkanDevice cached flags.)
-  if (!ifn.vkGetDeviceProcAddr ||
-      !ifn.vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR")) {
+  // Verify VK_KHR_external_memory_fd was negotiated on this VulkanDevice and
+  // confirm cached deviceUUID/driverUUID match the exporting probe ICD before
+  // importing (clean fallback to standard path on mismatch or unavailability).
+  if (!vulkan_device->extensions().ext_KHR_external_memory_fd) {
     XELOGI(
         "Shared memory OPAQUE_FD import: VK_KHR_external_memory_fd not "
         "enabled on VulkanDevice");
     return false;
   }
-  if (!vulkan_instance->extensions()
-           .ext_1_1_KHR_get_physical_device_properties2 ||
-      !ifn.vkGetPhysicalDeviceProperties2) {
-    XELOGW(
-        "Shared memory OPAQUE_FD import: vkGetPhysicalDeviceProperties2 "
-        "unavailable for UUID verification");
-    return false;
-  }
-  VkPhysicalDeviceIDProperties id_props = {};
-  id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
-  VkPhysicalDeviceProperties2 props2 = {};
-  props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-  props2.pNext = &id_props;
-  ifn.vkGetPhysicalDeviceProperties2(physical_device, &props2);
   static_assert(GuestRamOpaqueFd::kUuidSize == VK_UUID_SIZE,
                 "UUID size mismatch");
-  if (std::memcmp(id_props.deviceUUID,
+  const uint8_t zero_uuid[VK_UUID_SIZE] = {};
+  if (std::memcmp(vulkan_device->properties().deviceUUID, zero_uuid,
+                  VK_UUID_SIZE) == 0 ||
+      std::memcmp(vulkan_device->properties().deviceUUID,
                   memory().external_physical_device_uuid().data(),
                   VK_UUID_SIZE) != 0 ||
-      std::memcmp(id_props.driverUUID,
+      std::memcmp(vulkan_device->properties().driverUUID,
                   memory().external_physical_driver_uuid().data(),
                   VK_UUID_SIZE) != 0) {
     XELOGW(

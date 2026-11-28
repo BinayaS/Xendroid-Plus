@@ -382,6 +382,8 @@ void LogPipelineStatistics(const ui::vulkan::VulkanDevice& vulkan_device,
 }  // namespace
 
 struct VulkanPipelineCache::ShaderLoadWatchCacheState {
+  explicit ShaderLoadWatchCacheState(SharedPageWatchRefcount* shared_watch_refs)
+      : cache(shared_watch_refs) {}
   draw_cuts::ShaderLoadWatchCache<VulkanShader> cache;
   void* invalidation_callback_handle = nullptr;
 };
@@ -893,7 +895,8 @@ VulkanShader* VulkanPipelineCache::LoadShaderFromGuestAddress(
     return LoadShader(shader_type, host_address, dword_count);
   }
   if (!shader_load_watch_cache_) {
-    shader_load_watch_cache_ = std::make_unique<ShaderLoadWatchCacheState>();
+    shader_load_watch_cache_ = std::make_unique<ShaderLoadWatchCacheState>(
+        command_processor_.shared_page_watch_refcount());
     shader_load_watch_cache_->invalidation_callback_handle =
         mem->RegisterPhysicalMemoryInvalidationCallback(
             ShaderWatchInvalidationThunk, this);
@@ -921,9 +924,13 @@ VulkanShader* VulkanPipelineCache::LoadShaderFromGuestAddress(
                                              snapshot.byte_length, true, false);
   }
   VulkanShader* shader = LoadShader(shader_type, host_address, dword_count);
-  if (can_watch && shader) {
-    watch_cache.CommitIfUnchanged(type_u32, guest_physical_address, dword_count,
-                                  snapshot, shader);
+  if (can_watch) {
+    if (shader) {
+      watch_cache.CommitIfUnchanged(type_u32, guest_physical_address,
+                                    dword_count, snapshot, shader);
+    } else {
+      watch_cache.AbortArm(snapshot);
+    }
   }
   return shader;
 }

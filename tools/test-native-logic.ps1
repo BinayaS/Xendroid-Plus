@@ -110,7 +110,12 @@ foreach ($Pair in @(
   @("wave7_onda1a_gpu_p0_test", $Cpp),
   @("wave7_onda1b_cpu_wx_test", $Cpp),
   @("wave7_onda2a_cpu_xenios_test", $Cpp),
-  @("wave7_onda2b_gpu_spirv_test", $Root)
+  @("wave7_onda2b_gpu_spirv_test", $Root),
+  @("wave7_onda3a_vk_desc_rings_test", $Cpp),
+  @("wave7_onda3b_mem_watch_tex_test", $Cpp),
+  @("wave7_onda3c_ram_d24_arch_test", $Root),
+  @("wave7_onda3d_content_disc_test", $Root),
+  @("wave7_onda3e_pause_guard_test", $Root)
 )) {
   $TName = $Pair[0]
   $TArg = $Pair[1]

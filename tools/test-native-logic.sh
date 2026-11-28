@@ -114,6 +114,17 @@ done
 "$build/wave7_onda2b_gpu_spirv_test" "$root"
 "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread -I "$cpp/xenia/third_party/Vulkan-Headers/include" -DXE_DISABLE_ANDROID_DLOPEN=1 "$test/wave7_onda2c_platform_hygiene_test.cc" -o "$build/wave7_onda2c_platform_hygiene_test"
 (cd "$root" && "$build/wave7_onda2c_platform_hygiene_test")
+# Wave 7 Onda 3 (3A desc buffer/rings, 3B mem watch/tex XXH3, 3C OPAQUE_FD/D24S8/ARMv8.2, 3D content/disc/UI, 3E #153 pause guard).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda3a_vk_desc_rings_test.cc" -o "$build/wave7_onda3a_vk_desc_rings_test"
+"$build/wave7_onda3a_vk_desc_rings_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda3b_mem_watch_tex_test.cc" -o "$build/wave7_onda3b_mem_watch_tex_test"
+"$build/wave7_onda3b_mem_watch_tex_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda3c_ram_d24_arch_test.cc" -o "$build/wave7_onda3c_ram_d24_arch_test"
+"$build/wave7_onda3c_ram_d24_arch_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda3d_content_disc_test.cc" -o "$build/wave7_onda3d_content_disc_test"
+"$build/wave7_onda3d_content_disc_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda3e_pause_guard_test.cc" -o "$build/wave7_onda3e_pause_guard_test"
+"$build/wave7_onda3e_pause_guard_test" "$root"
 # Host threads and APC delivery (Thread::QueueUserCallback) on the fork's Android
 # path (XE_PLATFORM_xendroid), so only with the NDK; Xenia's headers need clang.
 if [[ -n "${XENDROID_NDK:-}" ]]; then

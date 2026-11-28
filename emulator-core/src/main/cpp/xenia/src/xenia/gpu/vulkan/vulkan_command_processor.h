@@ -21,6 +21,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "xenia/gpu/page_watch_refcount.h"
+
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #elif defined(__SSSE3__)
@@ -354,26 +356,46 @@ struct ShaderWatchSnapshot {
 template <typename ShaderT>
 class ShaderLoadWatchCache {
  public:
-  ShaderLoadWatchCache()
+  explicit ShaderLoadWatchCache(
+      SharedPageWatchRefcount* shared_watch_refs = nullptr)
       : page_epochs_(std::make_unique<std::atomic<uint32_t>[]>(
             kShaderWatchPageCount)),
-        armed_pages_(std::make_unique<std::atomic<uint64_t>[]>(
-            kShaderWatchPageCount / 64u)) {
+        owned_watch_refs_(shared_watch_refs
+                              ? nullptr
+                              : std::make_unique<SharedPageWatchRefcount>()),
+        watch_refs_(shared_watch_refs ? shared_watch_refs
+                                      : owned_watch_refs_.get()) {
     for (uint32_t i = 0; i < kShaderWatchPageCount; ++i) {
       page_epochs_[i].store(0u, std::memory_order_relaxed);
     }
-    for (uint32_t i = 0; i < kShaderWatchPageCount / 64u; ++i) {
-      armed_pages_[i].store(0u, std::memory_order_relaxed);
+  }
+
+  ~ShaderLoadWatchCache() {
+    if (watch_refs_) {
+      watch_refs_->ReleaseAll(PageWatchOwner::kShader);
     }
   }
 
+  void SetSharedPageWatchRefcount(SharedPageWatchRefcount* shared_watch_refs) {
+    InvalidateAll();
+    if (shared_watch_refs) {
+      watch_refs_ = shared_watch_refs;
+      owned_watch_refs_.reset();
+    } else {
+      owned_watch_refs_ = std::make_unique<SharedPageWatchRefcount>();
+      watch_refs_ = owned_watch_refs_.get();
+    }
+  }
+
+  SharedPageWatchRefcount* watch_refs() const { return watch_refs_; }
+
   // Called from Guest CPU fault handler (or trace playback): wait-free,
-  // lock-free, no allocations. Skips non-shader pages via the 16 KiB bitset.
-  // Returns the safe unwatch range (start, length) for Memory's fault handler:
-  // if another armed shader page exists inside Memory's 4 MiB max unwatch
-  // excess window outside [physical_address, physical_address + length), clamps
-  // the unwatch range to (physical_address, length) so adjacent cached shader
-  // pages are never silently unprotected without bumping their epochs.
+  // lock-free, no allocations. Skips non-shader pages via the shared atomic
+  // owner bitmap. Returns the safe unwatch range (start, length) for Memory's
+  // fault handler: if ANY other armed page (shader OR PM4 IB) exists inside
+  // Memory's 4 MiB max unwatch excess window outside
+  // [physical_address, physical_address + length), clamps the unwatch range to
+  // (physical_address, length) so sibling watched pages keep PROT_READ.
   std::pair<uint32_t, uint32_t> OnMemoryInvalidatedForUnwatch(
       uint32_t physical_address, uint32_t length, bool exact_range) {
     if (!length) {
@@ -392,9 +414,7 @@ class ShaderLoadWatchCache {
     const uint32_t last_page =
         static_cast<uint32_t>((end_excl - 1u) >> kShaderWatchPageShift);
     for (uint32_t page = first_page; page <= last_page; ++page) {
-      const uint64_t word =
-          armed_pages_[page >> 6].load(std::memory_order_acquire);
-      if (word & (UINT64_C(1) << (page & 63u))) {
+      if (watch_refs_->IsPageArmedForOwner(PageWatchOwner::kShader, page)) {
         page_epochs_[page].fetch_add(1u, std::memory_order_acq_rel);
       }
     }
@@ -402,8 +422,8 @@ class ShaderLoadWatchCache {
       return {physical_address, length};
     }
     // Check Memory's kMaxUnwatchExcess (4 MiB) window for any OTHER armed
-    // shader page; if present, clamp unwatch to the invalidated range so that
-    // sibling shader pages keep PROT_READ.
+    // page across both kShader and kPm4Ib; if present, clamp unwatch to the
+    // invalidated range so sibling watched pages keep PROT_READ.
     constexpr uint32_t kMaxUnwatchExcess = 4u * 1024u * 1024u;
     const uint32_t win_first_addr = phys & ~(kMaxUnwatchExcess - 1u);
     const uint32_t win_last_addr = std::min<uint32_t>(
@@ -411,27 +431,9 @@ class ShaderLoadWatchCache {
         kShaderWatchPhysicalMemorySize - 1u);
     const uint32_t win_first_word = (win_first_addr >> kShaderWatchPageShift) >> 6;
     const uint32_t win_last_word = (win_last_addr >> kShaderWatchPageShift) >> 6;
-    for (uint32_t w = win_first_word; w <= win_last_word; ++w) {
-      uint64_t armed = armed_pages_[w].load(std::memory_order_acquire);
-      if (!armed) {
-        continue;
-      }
-      const uint32_t word_base_page = w << 6;
-      const uint32_t word_end_page = word_base_page + 63u;
-      if (first_page <= word_end_page && last_page >= word_base_page) {
-        const uint32_t lo_bit =
-            first_page > word_base_page ? first_page - word_base_page : 0u;
-        const uint32_t hi_bit =
-            last_page < word_end_page ? last_page - word_base_page : 63u;
-        const uint32_t span = hi_bit - lo_bit + 1u;
-        const uint64_t invalidated_mask =
-            span >= 64u ? ~UINT64_C(0)
-                        : (((UINT64_C(1) << span) - 1u) << lo_bit);
-        armed &= ~invalidated_mask;
-      }
-      if (armed != 0u) {
-        return {physical_address, length};
-      }
+    if (watch_refs_->AnyOtherArmedInWindow(win_first_word, win_last_word,
+                                           first_page, last_page)) {
+      return {physical_address, length};
     }
     return {0u, UINT32_MAX};
   }
@@ -440,16 +442,19 @@ class ShaderLoadWatchCache {
     OnMemoryInvalidatedForUnwatch(physical_address, length, true);
   }
 
-  // GPU thread only: invalidates all cached entries immediately.
+  // GPU thread only: invalidates all cached entries and releases all kShader
+  // refcounts (preserving kPm4Ib refs in SharedPageWatchRefcount).
   void InvalidateAll() {
     global_epoch_.fetch_add(1u, std::memory_order_acq_rel);
     entries_.clear();
+    watch_refs_->ReleaseAll(PageWatchOwner::kShader);
   }
 
   // GPU thread only: returns cached shader pointer if all watched pages still
-  // match the snapshot epochs recorded before the shader was hashed.
+  // match the snapshot epochs recorded before the shader was hashed. On
+  // invalidation, erases the stale entry and releases its kShader refcounts.
   ShaderT* Lookup(uint32_t shader_type, uint32_t guest_address,
-                  uint32_t dword_count) const {
+                  uint32_t dword_count) {
     if (!dword_count) {
       return nullptr;
     }
@@ -460,19 +465,24 @@ class ShaderLoadWatchCache {
     }
     const Entry& e = it->second;
     if (e.global_epoch != global_epoch_.load(std::memory_order_acquire)) {
+      entries_.erase(it);
       return nullptr;
     }
     for (uint32_t i = 0; i < e.page_count; ++i) {
       if (page_epochs_[e.first_page + i].load(std::memory_order_acquire) !=
           e.page_epochs[i]) {
+        watch_refs_->ReleaseRange(PageWatchOwner::kShader, e.first_page,
+                                  e.page_count);
+        entries_.erase(it);
         return nullptr;
       }
     }
     return e.shader;
   }
 
-  // GPU thread only: prepares a watch snapshot BEFORE arming OS write-watch
-  // and hashing microcode. Returns false if the shader range cannot be cached.
+  // GPU thread only: acquires kShader refcounts and snapshots epochs BEFORE
+  // arming OS write-watch and hashing microcode. Returns false if the shader
+  // range cannot be cached.
   bool BeginArmAndSnapshot(uint32_t guest_address, uint32_t dword_count,
                            ShaderWatchSnapshot& out) {
     if (!dword_count) {
@@ -495,13 +505,9 @@ class ShaderLoadWatchCache {
     out.byte_length = static_cast<uint32_t>(bytes);
     out.first_page = first_page;
     out.page_count = page_count;
-    // Mark pages armed BEFORE reading epochs so any concurrent CPU fault
-    // observes the armed bit and bumps the page epoch.
-    for (uint32_t i = 0; i < page_count; ++i) {
-      const uint32_t p = first_page + i;
-      armed_pages_[p >> 6].fetch_or(UINT64_C(1) << (p & 63u),
-                                    std::memory_order_acq_rel);
-    }
+    // Acquire kShader refcounts (setting armed bits) BEFORE reading epochs so
+    // any concurrent CPU fault observes the armed bit and bumps the page epoch.
+    watch_refs_->AcquireRange(PageWatchOwner::kShader, first_page, page_count);
     out.global_epoch = global_epoch_.load(std::memory_order_acquire);
     for (uint32_t i = 0; i < page_count; ++i) {
       out.page_epochs[i] =
@@ -510,28 +516,64 @@ class ShaderLoadWatchCache {
     return true;
   }
 
+  // GPU thread only: releases temporary refcounts acquired by
+  // BeginArmAndSnapshot() when shader loading fails before CommitIfUnchanged().
+  void AbortArm(const ShaderWatchSnapshot& snap) {
+    if (!snap.page_count) {
+      return;
+    }
+    if (global_epoch_.load(std::memory_order_acquire) != snap.global_epoch) {
+      return;
+    }
+    watch_refs_->ReleaseRange(PageWatchOwner::kShader, snap.first_page,
+                              snap.page_count);
+  }
+
   // GPU thread only: commits `shader` into the watch cache ONLY if zero
-  // invalidations happened across [BeginArmAndSnapshot .. now].
+  // invalidations happened across [BeginArmAndSnapshot .. now]. On rejection,
+  // releases the temporary refcounts acquired by BeginArmAndSnapshot().
   bool CommitIfUnchanged(uint32_t shader_type, uint32_t guest_address,
                          uint32_t dword_count,
                          const ShaderWatchSnapshot& snap, ShaderT* shader) {
-    if (!shader || !snap.page_count) {
+    if (!snap.page_count) {
       return false;
     }
     if (global_epoch_.load(std::memory_order_acquire) != snap.global_epoch) {
       return false;
     }
+    if (!shader) {
+      watch_refs_->ReleaseRange(PageWatchOwner::kShader, snap.first_page,
+                                snap.page_count);
+      return false;
+    }
     for (uint32_t i = 0; i < snap.page_count; ++i) {
       if (page_epochs_[snap.first_page + i].load(std::memory_order_acquire) !=
           snap.page_epochs[i]) {
+        watch_refs_->ReleaseRange(PageWatchOwner::kShader, snap.first_page,
+                                  snap.page_count);
         return false;
       }
     }
-    if (entries_.size() >= kShaderWatchMaxEntries) {
+    const uint32_t phys = guest_address & kShaderWatchPhysicalMemoryMask;
+    const uint64_t key = MakeKey(shader_type, phys, dword_count);
+    auto existing = entries_.find(key);
+    if (existing != entries_.end()) {
+      if (existing->second.global_epoch == snap.global_epoch) {
+        watch_refs_->ReleaseRange(PageWatchOwner::kShader,
+                                  existing->second.first_page,
+                                  existing->second.page_count);
+      }
+    } else if (entries_.size() >= kShaderWatchMaxEntries) {
+      for (const auto& kv : entries_) {
+        if (kv.second.global_epoch == snap.global_epoch) {
+          watch_refs_->ReleaseRange(PageWatchOwner::kShader,
+                                    kv.second.first_page,
+                                    kv.second.page_count);
+        }
+      }
       entries_.clear();
     }
-    const uint32_t phys = guest_address & kShaderWatchPhysicalMemoryMask;
-    Entry& e = entries_[MakeKey(shader_type, phys, dword_count)];
+    Entry& e = entries_[key];
     e.shader = shader;
     e.first_page = snap.first_page;
     e.page_count = snap.page_count;
@@ -557,7 +599,8 @@ class ShaderLoadWatchCache {
   }
 
   std::unique_ptr<std::atomic<uint32_t>[]> page_epochs_;
-  std::unique_ptr<std::atomic<uint64_t>[]> armed_pages_;
+  std::unique_ptr<SharedPageWatchRefcount> owned_watch_refs_;
+  SharedPageWatchRefcount* watch_refs_ = nullptr;
   std::atomic<uint64_t> global_epoch_{1};
   std::unordered_map<uint64_t, Entry> entries_;
 };

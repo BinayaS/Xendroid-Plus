@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <system_error>
 #include <sys/prctl.h>
 #include <thread>
@@ -158,6 +159,8 @@ namespace ae{
     constexpr int64_t kSurfaceDetachTimeoutMs = 2500;
     constexpr int64_t kLifecyclePauseTimeoutMs = 2000;
 
+    static std::atomic<clockid_t> g_ui_cond_clock_id{CLOCK_REALTIME};
+
     thread_local int64_t g_ui_notify_timeout_ms = 0;
     thread_local bool g_ui_notify_timed_out = false;
 
@@ -184,9 +187,27 @@ namespace ae{
      public:
         static LifecyclePauseController& Instance() {
             // Immortal singleton matching single-session emulator lifetime.
-            static LifecyclePauseController* instance =
-                new LifecyclePauseController();
+            static LifecyclePauseController* instance = []() {
+                auto* created = new LifecyclePauseController();
+                instance_ptr_.store(created, std::memory_order_release);
+                return created;
+            }();
             return *instance;
+        }
+
+        static LifecyclePauseController* InstanceIfCreated() {
+            return instance_ptr_.load(std::memory_order_acquire);
+        }
+
+        // Returns the latest queued paused target while any command is still
+        // pending or executing on the serialized worker, preventing
+        // ae::is_paused() from returning stale state after a UI-thread timeout.
+        std::optional<bool> PendingDesiredPaused() {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (completed_seq_ < enqueued_seq_) {
+                return last_enqueued_paused_;
+            }
+            return std::nullopt;
         }
 
         bool Request(xe::Emulator* emu, bool pause, int64_t timeout_ms) {
@@ -195,6 +216,7 @@ namespace ae{
             {
                 std::lock_guard<std::mutex> lk(mutex_);
                 ticket = ++enqueued_seq_;
+                last_enqueued_paused_ = pause;
                 queue_.push_back(Command{emu, pause, ticket});
             }
             worker_cv_.notify_one();
@@ -255,12 +277,14 @@ namespace ae{
             }
         }
 
+        static inline std::atomic<LifecyclePauseController*> instance_ptr_{nullptr};
         std::mutex mutex_;
         std::condition_variable worker_cv_;
         std::condition_variable done_cv_;
         std::deque<Command> queue_;
         uint64_t enqueued_seq_ = 0;
         uint64_t completed_seq_ = 0;
+        bool last_enqueued_paused_ = false;
     };
 }
 void AndroidWindowedAppContext::NotifyUILoopOfPendingFunctions() {
@@ -305,7 +329,8 @@ void AndroidWindowedAppContext::NotifyUILoopOfPendingFunctions() {
             }
             const int64_t remaining_ms = timeout_ms - elapsed_ms;
             struct timespec ts = {};
-            clock_gettime(CLOCK_REALTIME, &ts);
+            clock_gettime(ae::g_ui_cond_clock_id.load(std::memory_order_acquire),
+                          &ts);
             ts.tv_sec += remaining_ms / 1000;
             ts.tv_nsec += (remaining_ms % 1000) * 1000000L;
             if (ts.tv_nsec >= 1000000000L) {
@@ -417,7 +442,21 @@ void AndroidWindowedAppContext::main_loop(){
 
 AndroidWindowedAppContext::AndroidWindowedAppContext() {
     pthread_mutex_init(&mutex, nullptr);
-    pthread_cond_init(&cond, nullptr);
+    pthread_condattr_t cond_attr;
+    if (pthread_condattr_init(&cond_attr) == 0) {
+        if (pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC) == 0) {
+            ae::g_ui_cond_clock_id.store(CLOCK_MONOTONIC,
+                                         std::memory_order_release);
+        } else {
+            ae::g_ui_cond_clock_id.store(CLOCK_REALTIME,
+                                         std::memory_order_release);
+        }
+        pthread_cond_init(&cond, &cond_attr);
+        pthread_condattr_destroy(&cond_attr);
+    } else {
+        ae::g_ui_cond_clock_id.store(CLOCK_REALTIME, std::memory_order_release);
+        pthread_cond_init(&cond, nullptr);
+    }
 }
 
 AndroidWindowedAppContext::~AndroidWindowedAppContext(){
@@ -443,6 +482,13 @@ std::unique_ptr<xe::ui::Surface> AndroidWindow::CreateSurfaceImpl(xe::ui::Surfac
     if(allowed_types&xe::ui::Surface::kTypeFlag_AndroidNativeWindow) {
         std::lock_guard<std::mutex> lk(ae::window_mutex);
         ANativeWindow *window = ae::window;
+        if (!window) {
+            XELOGW(
+                "AndroidWindow::CreateSurfaceImpl: ae::window is null "
+                "(surface detached before UpdateSurface ran); skipping surface "
+                "creation");
+            return nullptr;
+        }
         return std::make_unique<xe::ui::AndroidNativeWindowSurface>(window);
     }
     return nullptr;
@@ -1120,6 +1166,11 @@ namespace ae{
     }
     bool is_paused(){
         if(!g_windowed_app_ref || !g_windowed_app_ref->emu) return false;
+        if (auto* ctrl = LifecyclePauseController::InstanceIfCreated()) {
+            if (auto pending = ctrl->PendingDesiredPaused(); pending.has_value()) {
+                return *pending;
+            }
+        }
         return g_windowed_app_ref->emu->is_paused();
     }
     uint32_t active_title_id() {

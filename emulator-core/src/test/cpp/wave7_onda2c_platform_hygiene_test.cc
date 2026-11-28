@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -657,38 +658,221 @@ void TestSurfaceDetachTimeoutAndZeroUaf() {
     W7_2C_CHECK(!win.uaf_detected.load());
   }
 
-  // Case 3: Serialized Pause -> timeout -> Resume preserves strict FIFO order.
+  // Case 3: Post-timeout surface_attach followed by surface_detach BEFORE
+  // main_thr drains UpdateSurface(): CreateSurfaceImpl MUST observe window ==
+  // nullptr and skip vkCreateAndroidSurfaceKHR (zero null-window VUID / crash),
+  // and DetachSurface still releases the retained ANativeWindow cleanly.
   {
-    std::vector<int> trace;
-    std::mutex trace_mtx;
-    uint64_t t_pause = 0;
-    uint64_t t_resume = 0;
+    FakeNativeWindow win;
+    FakeNativeWindow* active_window = &win;
+    std::mutex window_mtx;
+    std::atomic<int> vk_create_surface_calls{0};
+    std::atomic<bool> saw_null_create_surface{false};
+
+    // Block main_thr temporarily with a slow barrier task.
+    std::atomic<bool> release_stall{false};
     {
       std::lock_guard<std::mutex> lk(harness.mtx);
-      t_pause = ++harness.next_ticket;
-      harness.queue.emplace_back(t_pause, [&]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        std::lock_guard<std::mutex> tl(trace_mtx);
-        trace.push_back(1);  // Pause finished
+      const uint64_t stall_ticket = ++harness.next_ticket;
+      harness.queue.emplace_back(stall_ticket, [&]() {
+        while (!release_stall.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+      });
+    }
+    harness.worker_cv.notify_one();
+
+    // Enqueue UpdateSurface (mirrors surface_attach timing out before drain).
+    uint64_t attach_ticket = 0;
+    {
+      std::lock_guard<std::mutex> lk(harness.mtx);
+      attach_ticket = ++harness.next_ticket;
+      harness.queue.emplace_back(attach_ticket, [&]() {
+        std::lock_guard<std::mutex> wlk(window_mtx);
+        FakeNativeWindow* w = active_window;
+        if (!w) {
+          saw_null_create_surface.store(true, std::memory_order_release);
+          return;  // Mirrors CreateSurfaceImpl returning nullptr when !window.
+        }
+        vk_create_surface_calls.fetch_add(1, std::memory_order_acq_rel);
+        w->UseInDetach();
       });
     }
     harness.worker_cv.notify_one();
     {
       std::unique_lock<std::mutex> lk(harness.mtx);
-      const bool done = harness.done_cv.wait_for(
+      const bool attach_done = harness.done_cv.wait_for(
           lk, std::chrono::milliseconds(25),
-          [&]() { return harness.completed_ticket >= t_pause; });
-      W7_2C_CHECK(!done);
-      t_resume = ++harness.next_ticket;
-      harness.queue.emplace_back(t_resume, [&]() {
-        std::lock_guard<std::mutex> tl(trace_mtx);
-        trace.push_back(2);  // Resume finished strictly after Pause
-      });
+          [&]() { return harness.completed_ticket >= attach_ticket; });
+      W7_2C_CHECK(!attach_done);
+    }
+
+    // Now surface_detach runs on UI thread BEFORE UpdateSurface drains:
+    // clears active_window = nullptr immediately and retains extra ref for
+    // async DetachSurface.
+    FakeNativeWindow* detached_old = nullptr;
+    {
+      std::lock_guard<std::mutex> wlk(window_mtx);
+      detached_old = active_window;
+      active_window = nullptr;
+    }
+    W7_2C_CHECK(detached_old == &win);
+    win.Acquire();
+    std::shared_ptr<FakeNativeWindow> async_ref(
+        detached_old, [](FakeNativeWindow* w) {
+          if (w) w->Release();
+        });
+    {
+      std::lock_guard<std::mutex> lk(harness.mtx);
+      const uint64_t detach_ticket = ++harness.next_ticket;
+      harness.queue.emplace_back(
+          detach_ticket, [detached_old, retained = std::move(async_ref)]() mutable {
+            detached_old->UseInDetach();
+            retained.reset();
+          });
     }
     harness.worker_cv.notify_one();
+    // Caller releases its original ref; window remains alive via retained ref.
+    detached_old->Release();
+    W7_2C_CHECK(win.refcount.load() == 1 && !win.destroyed.load());
+
+    // Unblock main_thr and verify UpdateSurface safely skipped null creation,
+    // followed by clean DetachSurface release.
+    release_stall.store(true, std::memory_order_release);
     harness.WaitIdle();
-    std::lock_guard<std::mutex> tl(trace_mtx);
-    W7_2C_CHECK(trace.size() == 2 && trace[0] == 1 && trace[1] == 2);
+    W7_2C_CHECK(saw_null_create_surface.load());
+    W7_2C_CHECK(vk_create_surface_calls.load() == 0);
+    W7_2C_CHECK(win.refcount.load() == 0 && win.destroyed.load());
+    W7_2C_CHECK(!win.uaf_detected.load());
+  }
+
+  // Case 4: LifecyclePauseController PendingDesiredPaused() synchronization
+  // prevents foreground freeze (Scenario A: Pause queued behind slow Resume)
+  // and background unfreeze (Scenario B: Resume queued behind slow Pause).
+  {
+    struct FakePauseController {
+      std::mutex mtx;
+      std::condition_variable worker_cv;
+      std::condition_variable done_cv;
+      struct Cmd {
+        bool pause;
+        int work_ms;
+        uint64_t seq;
+      };
+      std::deque<Cmd> queue;
+      uint64_t enqueued_seq = 0;
+      uint64_t completed_seq = 0;
+      bool last_enqueued_paused = false;
+      std::atomic<bool> emu_paused{false};
+      std::vector<int> trace;
+      bool stop = false;
+      std::thread worker;
+
+      FakePauseController() {
+        worker = std::thread([this]() {
+          for (;;) {
+            Cmd cmd = {};
+            {
+              std::unique_lock<std::mutex> lk(mtx);
+              worker_cv.wait(lk, [&]() { return stop || !queue.empty(); });
+              if (stop && queue.empty()) return;
+              cmd = queue.front();
+              queue.pop_front();
+            }
+            if (cmd.work_ms > 0) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(cmd.work_ms));
+            }
+            emu_paused.store(cmd.pause, std::memory_order_release);
+            {
+              std::lock_guard<std::mutex> lk(mtx);
+              trace.push_back(cmd.pause ? 1 : 0);
+              completed_seq = cmd.seq;
+            }
+            done_cv.notify_all();
+          }
+        });
+      }
+      ~FakePauseController() {
+        {
+          std::lock_guard<std::mutex> lk(mtx);
+          stop = true;
+        }
+        worker_cv.notify_all();
+        worker.join();
+      }
+      std::optional<bool> PendingDesiredPaused() {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (completed_seq < enqueued_seq) {
+          return last_enqueued_paused;
+        }
+        return std::nullopt;
+      }
+      bool EffectiveIsPaused() {
+        if (auto pending = PendingDesiredPaused(); pending.has_value()) {
+          return *pending;
+        }
+        return emu_paused.load(std::memory_order_acquire);
+      }
+      bool Request(bool pause, int work_ms, int timeout_ms) {
+        uint64_t ticket = 0;
+        {
+          std::lock_guard<std::mutex> lk(mtx);
+          ticket = ++enqueued_seq;
+          last_enqueued_paused = pause;
+          queue.push_back(Cmd{pause, work_ms, ticket});
+        }
+        worker_cv.notify_one();
+        std::unique_lock<std::mutex> lk(mtx);
+        return done_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                [&]() { return completed_seq >= ticket; });
+      }
+      void WaitIdle() {
+        std::unique_lock<std::mutex> lk(mtx);
+        done_cv.wait(lk, [&]() { return completed_seq >= enqueued_seq; });
+      }
+    };
+
+    // Scenario A: Pause queued behind slow Resume times out ->
+    // EffectiveIsPaused() MUST report true so foreground resumeIfPaused()
+    // enqueues Resume and does NOT freeze the game in foreground!
+    {
+      FakePauseController ctrl;
+      ctrl.emu_paused.store(false);
+      // Kick off slow Resume (120 ms) and return on 15 ms timeout.
+      W7_2C_CHECK(!ctrl.Request(false, 120, 15));
+      // Background pause queues Pause behind slow Resume and times out too.
+      W7_2C_CHECK(!ctrl.Request(true, 10, 15));
+      // emu_paused is still false, yet EffectiveIsPaused() MUST be true!
+      W7_2C_CHECK(ctrl.EffectiveIsPaused());
+      // Foreground resumeIfPaused() checks EffectiveIsPaused() -> enqueues Resume.
+      if (ctrl.EffectiveIsPaused()) {
+        ctrl.Request(false, 5, 500);
+      }
+      ctrl.WaitIdle();
+      W7_2C_CHECK(!ctrl.emu_paused.load());
+      W7_2C_CHECK(!ctrl.EffectiveIsPaused());
+      W7_2C_CHECK(ctrl.trace.size() == 3 && ctrl.trace[0] == 0 &&
+                  ctrl.trace[1] == 1 && ctrl.trace[2] == 0);
+    }
+
+    // Scenario B: Resume queued behind slow Pause times out ->
+    // EffectiveIsPaused() MUST report false so background pauseForLifecycle()
+    // (!isPaused()) enqueues Pause and does NOT leave game running in background!
+    {
+      FakePauseController ctrl;
+      ctrl.emu_paused.store(true);
+      W7_2C_CHECK(!ctrl.Request(true, 120, 15));
+      W7_2C_CHECK(!ctrl.Request(false, 10, 15));
+      W7_2C_CHECK(!ctrl.EffectiveIsPaused());
+      if (!ctrl.EffectiveIsPaused()) {
+        ctrl.Request(true, 5, 500);
+      }
+      ctrl.WaitIdle();
+      W7_2C_CHECK(ctrl.emu_paused.load());
+      W7_2C_CHECK(ctrl.EffectiveIsPaused());
+      W7_2C_CHECK(ctrl.trace.size() == 3 && ctrl.trace[0] == 1 &&
+                  ctrl.trace[1] == 0 && ctrl.trace[2] == 1);
+    }
   }
 }
 
@@ -741,8 +925,13 @@ void TestSourceContracts() {
       ReadFileText(root / "emulator-core/src/main/cpp/xendroid_emu.cpp");
   W7_2C_CHECK(xd_emu_cpp.find("kSurfaceDetachTimeoutMs") != std::string::npos);
   W7_2C_CHECK(xd_emu_cpp.find("pthread_cond_timedwait") != std::string::npos);
+  W7_2C_CHECK(xd_emu_cpp.find("pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC)") !=
+              std::string::npos);
   W7_2C_CHECK(xd_emu_cpp.find("ANativeWindow_acquire") != std::string::npos);
   W7_2C_CHECK(xd_emu_cpp.find("LifecyclePauseController") != std::string::npos);
+  W7_2C_CHECK(xd_emu_cpp.find("PendingDesiredPaused()") != std::string::npos);
+  W7_2C_CHECK(xd_emu_cpp.find("CreateSurfaceImpl: ae::window is null") !=
+              std::string::npos);
 
   const std::string host_kt = ReadFileText(
       root / "app/src/main/java/xendroid/compose/EmulatorHostActivity.kt");

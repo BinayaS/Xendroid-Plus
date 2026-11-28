@@ -502,7 +502,8 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       worker_running_(true),
       write_ptr_index_event_(xe::threading::Event::CreateAutoResetEvent(false)),
       pause_resume_event_(xe::threading::Event::CreateAutoResetEvent(false)),
-      write_ptr_index_(0) {
+      write_ptr_index_(0),
+      pm4_ib_cache_(&shared_page_watch_refcount_) {
   assert_not_null(write_ptr_index_event_);
   assert_not_null(pause_resume_event_);
   // Parse and cache readback resolve mode once

@@ -31,6 +31,7 @@
 #include "xenia/emulator.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/shader_storage.h"
 #include "xenia/gpu/spirv_builder.h"
@@ -5458,6 +5459,44 @@ bool VulkanRenderTargetCache::Update(
 
   switch (GetPath()) {
     case Path::kHostRenderTargets: {
+      // DXVK 815ca35f8: for rasterizer-discard / memexport-only draws on the
+      // host render target path, skip binding color/depth attachments and
+      // enter a zero-attachment render pass (opt-in via
+      // vulkan_rasterizer_discard_minimal_pass).
+      if (wave7_spirv::ShouldUseRasterizerDiscardMinimalPass(
+              cvars::vulkan_rasterizer_discard_minimal_pass,
+              is_rasterization_done, true)) {
+        VkRenderPass render_pass =
+            last_update_render_pass_key_ == render_pass_key
+                ? last_update_render_pass_
+                : VK_NULL_HANDLE;
+        const Framebuffer* framebuffer = last_update_framebuffer_;
+        if (render_pass == VK_NULL_HANDLE) {
+          render_pass = GetHostRenderTargetsRenderPass(render_pass_key);
+          if (render_pass == VK_NULL_HANDLE) {
+            return false;
+          }
+          framebuffer = nullptr;
+        }
+        if (framebuffer && last_update_framebuffer_pitch_tiles_at_32bpp_ != 0) {
+          framebuffer = nullptr;
+        }
+        if (!framebuffer) {
+          framebuffer = GetHostRenderTargetsFramebuffer(render_pass_key, 0,
+                                                        nullptr);
+          if (!framebuffer) {
+            return false;
+          }
+        }
+        last_update_render_pass_key_ = render_pass_key;
+        last_update_render_pass_ = render_pass;
+        last_update_framebuffer_pitch_tiles_at_32bpp_ = 0;
+        std::memset(last_update_framebuffer_attachments_, 0,
+                    sizeof(last_update_framebuffer_attachments_));
+        last_update_framebuffer_ = framebuffer;
+        return true;
+      }
+
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
 

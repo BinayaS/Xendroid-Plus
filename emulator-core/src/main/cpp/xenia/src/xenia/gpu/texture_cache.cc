@@ -18,6 +18,7 @@
 #include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/texture_info.h"
 
@@ -309,19 +310,14 @@ void TextureCache::CompletedSubmissionUpdated(
   uint32_t limit_soft_lifetime =
       cvars::texture_cache_memory_limit_soft_lifetime * 1000;
   bool destroyed_any = false;
+  const uint32_t budget_mb = cvars::vulkan_texture_cache_budget_mb;
   while (texture_used_first_ != nullptr) {
-    uint64_t total_host_memory_usage_mb =
-        (textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20;
-    bool limit_hard_exceeded = total_host_memory_usage_mb > limit_hard_mb;
-    if (total_host_memory_usage_mb <= limit_soft_mb && !limit_hard_exceeded) {
-      break;
-    }
     Texture* texture = texture_used_first_;
-    if (texture->last_usage_submission_index() > completed_submission_index) {
-      break;
-    }
-    if (!limit_hard_exceeded &&
-        (texture->last_usage_time() + limit_soft_lifetime) > current_time) {
+    if (!wave7_spirv::ShouldEvictTextureForMemoryBudget(
+            textures_total_host_memory_usage_, budget_mb, limit_soft_mb,
+            limit_hard_mb, texture->last_usage_submission_index(),
+            completed_submission_index, texture->last_usage_time(),
+            current_time, limit_soft_lifetime)) {
       break;
     }
     if (!destroyed_any) {

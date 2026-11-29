@@ -11,12 +11,23 @@
 #define XENIA_EMULATOR_H_
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace xe {
 
@@ -108,6 +119,480 @@ inline std::vector<std::filesystem::path> CollectSiblingDiscCandidates(
   return candidates;
 }
 
+// ============================================================================
+// XSAV v2 resilient versioned envelope + XXH3 integrity pre-validation
+// (pure-logic header so host/WSL2/TSan tests verify exact production framing).
+// ============================================================================
+
+constexpr uint32_t MakeXsavFourCC(char a, char b, char c, char d) {
+  return (static_cast<uint32_t>(static_cast<uint8_t>(a)) << 24) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 16) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 8) |
+         static_cast<uint32_t>(static_cast<uint8_t>(d));
+}
+
+constexpr uint32_t kXsavMagic = MakeXsavFourCC('X', 'S', 'A', 'V');
+constexpr uint32_t kXsavFooterMagic = MakeXsavFourCC('X', 'E', 'N', 'D');
+constexpr uint32_t kXsavSecProc = MakeXsavFourCC('P', 'R', 'O', 'C');
+constexpr uint32_t kXsavSecGrfx = MakeXsavFourCC('G', 'R', 'F', 'X');
+constexpr uint32_t kXsavSecAudi = MakeXsavFourCC('A', 'U', 'D', 'I');
+constexpr uint32_t kXsavSecKrnl = MakeXsavFourCC('K', 'R', 'N', 'L');
+constexpr uint32_t kXsavSecMemo = MakeXsavFourCC('M', 'E', 'M', 'O');
+
+constexpr uint32_t kXsavFormatVersion = 3u;
+constexpr uint32_t kXsavSectionVersion = 1u;
+constexpr uint32_t kXsavExpectedSectionCount = 5u;
+
+enum XsavHeaderFlags : uint32_t {
+  kXsavFlagNone = 0u,
+  kXsavFlagHasTitleId = 1u << 0,
+  kXsavFlagHasSessionJitStacks = 1u << 1,
+};
+
+struct XsavEnvelopeHeader {
+  uint32_t magic = kXsavMagic;
+  uint32_t format_version = kXsavFormatVersion;
+  uint32_t header_size = sizeof(XsavEnvelopeHeader);
+  uint32_t flags = kXsavFlagNone;
+  uint32_t title_id = 0;
+  uint32_t section_count = kXsavExpectedSectionCount;
+  uint64_t total_size = 0;
+  uint64_t payload_xxh3 = 0;
+  uint64_t saved_timestamp_unix = 0;
+  uint64_t session_code_cookie = 0;
+  double clock_time_scalar = 1.0;
+  uint64_t clock_tick_frequency = 50000000;
+  uint64_t clock_system_time_base = 0;
+  uint64_t clock_guest_tick_count = 0;
+  char build_tag[32] = {};
+  uint64_t header_xxh3 = 0;
+};
+static_assert(std::is_trivially_copyable_v<XsavEnvelopeHeader>);
+static_assert(sizeof(XsavEnvelopeHeader) == 128);
+static_assert(offsetof(XsavEnvelopeHeader, header_xxh3) == 120);
+
+struct XsavSectionHeader {
+  uint32_t fourcc = 0;
+  uint32_t section_version = kXsavSectionVersion;
+  uint64_t section_size = 0;
+  uint64_t section_xxh3 = 0;
+};
+static_assert(std::is_trivially_copyable_v<XsavSectionHeader>);
+static_assert(sizeof(XsavSectionHeader) == 24);
+
+struct XsavEnvelopeFooter {
+  uint32_t magic = kXsavFooterMagic;
+  uint32_t section_count = kXsavExpectedSectionCount;
+  uint64_t total_size = 0;
+  uint64_t payload_xxh3 = 0;
+};
+static_assert(std::is_trivially_copyable_v<XsavEnvelopeFooter>);
+static_assert(sizeof(XsavEnvelopeFooter) == 24);
+
+enum class XsavValidationStatus : uint8_t {
+  kOk = 0,
+  kTruncated = 1,
+  kInvalidMagic = 2,
+  kUnsupportedFormatVersion = 3,
+  kInvalidHeader = 4,
+  kHeaderChecksumMismatch = 5,
+  kInvalidSectionCount = 6,
+  kUnexpectedSectionFourCC = 7,
+  kUnsupportedSectionVersion = 8,
+  kTruncatedSection = 9,
+  kSectionChecksumMismatch = 10,
+  kTrailingBytesBeforeFooter = 11,
+  kInvalidFooter = 12,
+  kPayloadChecksumMismatch = 13,
+};
+
+inline const char* XsavValidationStatusName(XsavValidationStatus status) {
+  switch (status) {
+    case XsavValidationStatus::kOk:
+      return "ok";
+    case XsavValidationStatus::kTruncated:
+      return "truncated";
+    case XsavValidationStatus::kInvalidMagic:
+      return "invalid_magic";
+    case XsavValidationStatus::kUnsupportedFormatVersion:
+      return "unsupported_format_version";
+    case XsavValidationStatus::kInvalidHeader:
+      return "invalid_header";
+    case XsavValidationStatus::kHeaderChecksumMismatch:
+      return "header_checksum_mismatch";
+    case XsavValidationStatus::kInvalidSectionCount:
+      return "invalid_section_count";
+    case XsavValidationStatus::kUnexpectedSectionFourCC:
+      return "unexpected_section_fourcc";
+    case XsavValidationStatus::kUnsupportedSectionVersion:
+      return "unsupported_section_version";
+    case XsavValidationStatus::kTruncatedSection:
+      return "truncated_section";
+    case XsavValidationStatus::kSectionChecksumMismatch:
+      return "section_checksum_mismatch";
+    case XsavValidationStatus::kTrailingBytesBeforeFooter:
+      return "trailing_bytes_before_footer";
+    case XsavValidationStatus::kInvalidFooter:
+      return "invalid_footer";
+    case XsavValidationStatus::kPayloadChecksumMismatch:
+      return "payload_checksum_mismatch";
+  }
+  return "unknown";
+}
+
+struct XsavSectionSpan {
+  uint32_t fourcc = 0;
+  uint32_t section_version = 0;
+  size_t payload_offset = 0;
+  size_t payload_size = 0;
+  uint64_t section_xxh3 = 0;
+};
+
+struct XsavParsedEnvelope {
+  XsavEnvelopeHeader header{};
+  std::array<XsavSectionSpan, kXsavExpectedSectionCount> sections{};
+  size_t failed_section_index = 0;
+};
+
+constexpr std::array<uint32_t, kXsavExpectedSectionCount>
+    kXsavCanonicalSectionOrder = {
+        kXsavSecProc, kXsavSecGrfx, kXsavSecAudi, kXsavSecKrnl, kXsavSecMemo,
+};
+
+// Pre-validates the entire XSAV envelope (header magic/version/checksum,
+// section framing/versions/bounds/checksums, footer, and overall payload XXH3)
+// BEFORE touching any live emulator state.
+template <typename HashFn>
+inline XsavValidationStatus PrevalidateXsavEnvelope(
+    const uint8_t* data, size_t size, HashFn&& hash_fn,
+    XsavParsedEnvelope* out = nullptr) {
+  XsavParsedEnvelope local{};
+  XsavParsedEnvelope& parsed = out ? *out : local;
+  parsed = XsavParsedEnvelope{};
+
+  constexpr size_t kMinEnvelopeSize =
+      sizeof(XsavEnvelopeHeader) + sizeof(XsavEnvelopeFooter);
+  if (!data || size < kMinEnvelopeSize) {
+    return XsavValidationStatus::kTruncated;
+  }
+
+  std::memcpy(&parsed.header, data, sizeof(XsavEnvelopeHeader));
+  const XsavEnvelopeHeader& hdr = parsed.header;
+  if (hdr.magic != kXsavMagic) {
+    return XsavValidationStatus::kInvalidMagic;
+  }
+  if (hdr.format_version != kXsavFormatVersion) {
+    return XsavValidationStatus::kUnsupportedFormatVersion;
+  }
+  if (hdr.header_size != sizeof(XsavEnvelopeHeader)) {
+    return XsavValidationStatus::kInvalidHeader;
+  }
+  const uint64_t expected_hdr_hash =
+      hash_fn(data, offsetof(XsavEnvelopeHeader, header_xxh3));
+  if (expected_hdr_hash != hdr.header_xxh3) {
+    return XsavValidationStatus::kHeaderChecksumMismatch;
+  }
+  if (hdr.section_count != kXsavExpectedSectionCount) {
+    return XsavValidationStatus::kInvalidSectionCount;
+  }
+  if (hdr.total_size < kMinEnvelopeSize || hdr.total_size > size) {
+    return XsavValidationStatus::kTruncated;
+  }
+
+  const size_t total_size = static_cast<size_t>(hdr.total_size);
+  const size_t payload_begin = sizeof(XsavEnvelopeHeader);
+  const size_t payload_end = total_size - sizeof(XsavEnvelopeFooter);
+
+  // Verify overall payload XXH3 first, then walk and verify each section.
+  const uint64_t actual_payload_hash =
+      hash_fn(data + payload_begin, payload_end - payload_begin);
+  if (actual_payload_hash != hdr.payload_xxh3) {
+    return XsavValidationStatus::kPayloadChecksumMismatch;
+  }
+
+  size_t cursor = payload_begin;
+  for (size_t i = 0; i < kXsavExpectedSectionCount; ++i) {
+    parsed.failed_section_index = i;
+    if (cursor > payload_end ||
+        payload_end - cursor < sizeof(XsavSectionHeader)) {
+      return XsavValidationStatus::kTruncatedSection;
+    }
+    XsavSectionHeader sec{};
+    std::memcpy(&sec, data + cursor, sizeof(XsavSectionHeader));
+    cursor += sizeof(XsavSectionHeader);
+    if (sec.fourcc != kXsavCanonicalSectionOrder[i]) {
+      return XsavValidationStatus::kUnexpectedSectionFourCC;
+    }
+    if (sec.section_version != kXsavSectionVersion) {
+      return XsavValidationStatus::kUnsupportedSectionVersion;
+    }
+    if (sec.section_size > payload_end - cursor) {
+      return XsavValidationStatus::kTruncatedSection;
+    }
+    const size_t sec_size = static_cast<size_t>(sec.section_size);
+    const uint64_t actual_sec_hash = hash_fn(data + cursor, sec_size);
+    if (actual_sec_hash != sec.section_xxh3) {
+      return XsavValidationStatus::kSectionChecksumMismatch;
+    }
+    parsed.sections[i] = XsavSectionSpan{
+        sec.fourcc, sec.section_version, cursor, sec_size, sec.section_xxh3};
+    cursor += sec_size;
+  }
+
+  if (cursor != payload_end) {
+    return XsavValidationStatus::kTrailingBytesBeforeFooter;
+  }
+
+  XsavEnvelopeFooter ftr{};
+  std::memcpy(&ftr, data + payload_end, sizeof(XsavEnvelopeFooter));
+  if (ftr.magic != kXsavFooterMagic ||
+      ftr.section_count != hdr.section_count ||
+      ftr.total_size != hdr.total_size ||
+      ftr.payload_xxh3 != hdr.payload_xxh3) {
+    return XsavValidationStatus::kInvalidFooter;
+  }
+  return XsavValidationStatus::kOk;
+}
+
+// Atomically writes [data, data + size) to |path| via sibling "<path>.tmp":
+// write -> fflush -> fsync/_commit -> fclose -> atomic rename.
+// On any error (including simulated mid-save failure), deletes "<path>.tmp"
+// and leaves any existing file at |path| completely untouched.
+inline bool WriteFileAtomically(const std::filesystem::path& path,
+                                const void* data, size_t size,
+                                bool fail_before_rename_for_test = false) {
+  if (path.empty() || (size > 0 && !data)) {
+    return false;
+  }
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+      return false;
+    }
+  }
+  std::filesystem::path tmp_path = path;
+  tmp_path += ".tmp";
+
+  auto cleanup_tmp = [&]() {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+  };
+
+#if defined(_WIN32)
+  FILE* file = _wfopen(tmp_path.c_str(), L"wb");
+#else
+  FILE* file = std::fopen(tmp_path.c_str(), "wb");
+#endif
+  if (!file) {
+    return false;
+  }
+
+  bool ok = true;
+  if (size > 0) {
+    ok = (std::fwrite(data, 1, size, file) == size);
+  }
+  if (ok) {
+    ok = (std::fflush(file) == 0);
+  }
+  if (ok) {
+#if defined(_WIN32)
+    ok = (_commit(_fileno(file)) == 0);
+#else
+    ok = (::fsync(fileno(file)) == 0);
+#endif
+  }
+  if (std::fclose(file) != 0) {
+    ok = false;
+  }
+  if (!ok || fail_before_rename_for_test) {
+    cleanup_tmp();
+    return false;
+  }
+
+#if defined(_WIN32)
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    cleanup_tmp();
+    return false;
+  }
+#else
+  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
+    cleanup_tmp();
+    return false;
+  }
+#endif
+  return true;
+}
+
+// ============================================================================
+// Cold-start RestoreFromFile metadata, session-cookie safety & save-slot store
+// ============================================================================
+
+struct XsavMetadata {
+  bool has_title_id = false;
+  uint32_t title_id = 0;
+  uint32_t format_version = 0;
+  uint64_t saved_timestamp_unix = 0;
+  uint64_t session_code_cookie = 0;
+  uint64_t total_size = 0;
+  bool has_session_jit_stacks = false;
+  std::string build_tag;
+};
+
+inline XsavMetadata ExtractXsavMetadata(const XsavEnvelopeHeader& hdr) {
+  XsavMetadata meta{};
+  meta.has_title_id = (hdr.flags & kXsavFlagHasTitleId) != 0u;
+  meta.title_id = hdr.title_id;
+  meta.format_version = hdr.format_version;
+  meta.saved_timestamp_unix = hdr.saved_timestamp_unix;
+  meta.session_code_cookie = hdr.session_code_cookie;
+  meta.total_size = hdr.total_size;
+  meta.has_session_jit_stacks =
+      (hdr.flags & kXsavFlagHasSessionJitStacks) != 0u;
+  size_t tag_len = 0;
+  while (tag_len < sizeof(hdr.build_tag) && hdr.build_tag[tag_len] != '\0') {
+    ++tag_len;
+  }
+  meta.build_tag.assign(hdr.build_tag, tag_len);
+  return meta;
+}
+
+template <typename HashFn>
+inline XsavValidationStatus ReadXsavMetadataFromBuffer(
+    const uint8_t* data, size_t size, HashFn&& hash_fn,
+    XsavMetadata* out_meta) {
+  if (!out_meta) {
+    return XsavValidationStatus::kInvalidHeader;
+  }
+  *out_meta = XsavMetadata{};
+  if (!data || size < sizeof(XsavEnvelopeHeader)) {
+    return XsavValidationStatus::kTruncated;
+  }
+  XsavEnvelopeHeader hdr{};
+  std::memcpy(&hdr, data, sizeof(hdr));
+  if (hdr.magic != kXsavMagic) {
+    return XsavValidationStatus::kInvalidMagic;
+  }
+  if (hdr.format_version != kXsavFormatVersion) {
+    return XsavValidationStatus::kUnsupportedFormatVersion;
+  }
+  if (hdr.header_size != sizeof(XsavEnvelopeHeader)) {
+    return XsavValidationStatus::kInvalidHeader;
+  }
+  if (hash_fn(data, offsetof(XsavEnvelopeHeader, header_xxh3)) !=
+      hdr.header_xxh3) {
+    return XsavValidationStatus::kHeaderChecksumMismatch;
+  }
+  *out_meta = ExtractXsavMetadata(hdr);
+  return XsavValidationStatus::kOk;
+}
+
+// Snapshots containing captured native A64 fiber JIT stacks hold host code
+// addresses tied to the current process/code-cache layout (ASLR). Reject
+// cross-session restores of such snapshots during pre-validation before
+// mutating live emulator state.
+inline bool ValidateXsavSessionCompatibility(
+    const XsavEnvelopeHeader& hdr, uint64_t current_session_cookie) {
+  if ((hdr.flags & kXsavFlagHasSessionJitStacks) == 0u) {
+    return true;
+  }
+  return current_session_cookie != 0u &&
+         hdr.session_code_cookie == current_session_cookie;
+}
+
+// Identifies mutable content:/cache: paths that may be purged or absent across
+// cold-start sessions/APKs and are safe to recreate via kOpenIf when opened for
+// writing during XFile::Restore.
+inline bool IsColdStartRecreateablePath(std::string_view abs_path) {
+  if (abs_path.empty()) {
+    return false;
+  }
+  std::string lower;
+  lower.reserve(abs_path.size());
+  for (char c : abs_path) {
+    if (c >= 'A' && c <= 'Z') {
+      lower.push_back(static_cast<char>(c - 'A' + 'a'));
+    } else if (c == '/') {
+      lower.push_back('\\');
+    } else {
+      lower.push_back(c);
+    }
+  }
+  return lower.starts_with("\\cache\\") ||
+         lower.starts_with("\\device\\cache") ||
+         lower.starts_with("\\device\\harddisk0\\partition1\\content\\") ||
+         lower.starts_with("cache:") || lower.starts_with("content:");
+}
+
+// Thread-safe in-memory XSAV slot store with a dedicated "Undo Last Load"
+// backup slot (PPSSPP-style foundation ready for future JNI binding).
+// Copies data out under mutex so callers never hold the store lock while
+// running Pause()/SaveToStream()/RestoreFromStream().
+class XsavMemorySlotStore {
+ public:
+  void StorePrimary(std::vector<uint8_t>&& data) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    primary_slot_ = std::move(data);
+  }
+
+  bool CopyPrimary(std::vector<uint8_t>& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (primary_slot_.empty()) {
+      out.clear();
+      return false;
+    }
+    out = primary_slot_;
+    return true;
+  }
+
+  bool HasPrimary() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !primary_slot_.empty();
+  }
+
+  size_t PrimarySize() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return primary_slot_.size();
+  }
+
+  void StoreUndo(std::vector<uint8_t>&& data) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    undo_slot_ = std::move(data);
+  }
+
+  bool CopyUndo(std::vector<uint8_t>& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (undo_slot_.empty()) {
+      out.clear();
+      return false;
+    }
+    out = undo_slot_;
+    return true;
+  }
+
+  bool HasUndo() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !undo_slot_.empty();
+  }
+
+  size_t UndoSize() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return undo_slot_.size();
+  }
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    primary_slot_.clear();
+    undo_slot_.clear();
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<uint8_t> primary_slot_;
+  std::vector<uint8_t> undo_slot_;
+};
+
 }  // namespace xe
 
 #ifndef XENIA_EMULATOR_PURE_LOGIC_ONLY
@@ -124,6 +609,7 @@ inline std::vector<std::filesystem::path> CollectSiblingDiscCandidates(
 #include "xenia/apu/audio_media_player.h"
 #include "xenia/base/delegate.h"
 #include "xenia/base/exception_handler.h"
+#include "xenia/base/threading.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/game_info_database.h"
 #include "xenia/kernel/util/xlast.h"
@@ -160,6 +646,8 @@ class Window;
 namespace xe {
 
 constexpr fourcc_t kEmulatorSaveSignature = make_fourcc("XSAV");
+constexpr uint32_t kEmulatorSaveVersion = kXsavFormatVersion;
+static_assert(kEmulatorSaveSignature == kXsavMagic);
 static constexpr std::string_view kDefaultGameSymbolicLink = "GAME:";
 static constexpr std::string_view kDefaultPartitionSymbolicLink = "D:";
 static constexpr std::string_view kDefaultUpdateSymbolicLink = "UPDATE:";
@@ -454,8 +942,21 @@ class Emulator {
   void Pause();
   void Resume();
   bool is_paused() const { return paused_; }
+  bool SaveToStream(ByteStream* stream);
+  bool RestoreFromStream(ByteStream* stream);
+  bool SaveToMemory();
+  bool RestoreFromMemory(bool capture_undo = false);
+  bool SaveUndoSnapshot();
+  bool UndoLastRestore();
+  void ClearInMemorySaves();
+  bool has_in_memory_save() const { return xsav_slots_.HasPrimary(); }
+  bool has_undo_save() const { return xsav_slots_.HasUndo(); }
   bool SaveToFile(const std::filesystem::path& path);
   bool RestoreFromFile(const std::filesystem::path& path);
+  bool ReadXsavFileMetadata(const std::filesystem::path& path,
+                            XsavMetadata* out) const;
+  uint64_t xsav_session_cookie() const { return xsav_session_cookie_; }
+  void EnqueueXsavCommand(const char* raw_cmd);
 
   // Full in-process relaunch: terminates threads, Shutdown(), Setup(),
   // then launches with new params. Must be called from a non-guest thread.
@@ -618,9 +1119,28 @@ class Emulator {
   std::unique_ptr<kernel::util::GameInfoDatabase> game_info_database_;
 
   std::atomic<bool> paused_;
-  bool restoring_;
+  std::atomic<bool> restoring_{false};
   bool relaunching_ = false;
   threading::Fence restore_fence_;  // Fired on restore finish.
+  std::unique_ptr<threading::Event> restore_wake_event_;
+  std::mutex exit_wait_mutex_;
+  std::condition_variable exit_wait_cv_;
+  bool in_main_wait_ = false;
+  uint64_t restore_epoch_ = 0;
+
+  void StartXsavWorker();
+  void StopXsavWorker();
+  void XsavWorkerLoop();
+
+  uint64_t xsav_session_cookie_ = 0;
+  XsavMemorySlotStore xsav_slots_;
+  std::mutex xsav_cmd_mutex_;
+  std::condition_variable xsav_cmd_cv_;
+  std::vector<std::string> xsav_cmd_queue_;
+  std::string last_xsav_cmd_;
+  bool xsav_cmd_stop_ = false;
+  bool xsav_paused_ = false;
+  std::thread xsav_worker_thread_;
 
   // Persisted across Shutdown/Setup for relaunch.
   bool require_cpu_backend_ = false;

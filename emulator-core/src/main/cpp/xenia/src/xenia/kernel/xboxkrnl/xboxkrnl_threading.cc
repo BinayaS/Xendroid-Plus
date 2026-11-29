@@ -321,6 +321,12 @@ dword_result_t NtSuspendThread_entry(dword_t handle,
             (current_pcr->prcb_data.current_thread == thread->guest_object());
 
         if (is_self_suspend) {
+          XThread::ScopedCheckpointYield yield_scope(
+              thread.get(), XThread::CheckpointYieldKind::kSelfSuspend);
+          if (thread->fiber()) {
+            thread->checkpoint_yield().aux_ptr_1 =
+                suspend_count_ptr.guest_address();
+          }
           XELOGD("Thread {:X} self-suspending", thread->handle());
           suspend_count = thread->SelfSuspend();
           result = X_STATUS_SUCCESS;
@@ -542,6 +548,9 @@ dword_result_t NtYieldExecution_entry() {
   if (GuestScheduler::enabled() && XThread::GetCurrentFiberThread()) {
     // NT reports whether anything else ran. Guests fall back to an alertable
     // sleep on no-yield, which is where their pending APCs get pumped.
+    XThread::ScopedCheckpointYield yield_scope(
+        XThread::GetCurrentFiberThread(),
+        XThread::CheckpointYieldKind::kYieldExecution);
     if (!kernel_state()->guest_scheduler()->YieldExecution()) {
       return X_STATUS_NO_YIELD_PERFORMED;
     }
@@ -2024,6 +2033,10 @@ void ExAcquireReadWriteLockExclusive_entry(pointer_t<X_ERWLOCK> lock_ptr,
   lock_ptr->writers_waiting_count++;
 
   xeKeKfReleaseSpinLock(ppc_context, &lock_ptr->spin_lock, old_irql);
+  XThread::ScopedCheckpointYield yield_scope(
+      XThread::GetCurrentFiberThread(),
+      XThread::CheckpointYieldKind::kSingleWait,
+      XThread::CheckpointWaitReturnKind::kVoid);
   xeKeWaitForSingleObject(&lock_ptr->writer_event, 7, 0, 0, nullptr);
 }
 DECLARE_XBOXKRNL_EXPORT2(ExAcquireReadWriteLockExclusive, kThreading,
@@ -2062,6 +2075,10 @@ void ExAcquireReadWriteLockShared_entry(pointer_t<X_ERWLOCK> lock_ptr,
   lock_ptr->readers_waiting_count++;
 
   xeKeKfReleaseSpinLock(ppc_context, &lock_ptr->spin_lock, old_irql);
+  XThread::ScopedCheckpointYield yield_scope(
+      XThread::GetCurrentFiberThread(),
+      XThread::CheckpointYieldKind::kSingleWait,
+      XThread::CheckpointWaitReturnKind::kVoid);
   xeKeWaitForSingleObject(&lock_ptr->reader_semaphore, 7, 0, 0, nullptr);
 }
 DECLARE_XBOXKRNL_EXPORT2(ExAcquireReadWriteLockShared, kThreading, kImplemented,

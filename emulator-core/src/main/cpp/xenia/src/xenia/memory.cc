@@ -21,6 +21,7 @@
 #endif
 
 #include "third_party/fmt/include/fmt/format.h"
+#include "third_party/lz4/lz4.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
@@ -1914,22 +1915,49 @@ void Memory::DumpMap() {
 
 bool Memory::Save(ByteStream* stream) {
   XELOGD("Serializing memory...");
-  heaps_.v00000000.Save(stream);
-  heaps_.v40000000.Save(stream);
-  heaps_.v80000000.Save(stream);
-  heaps_.v90000000.Save(stream);
-  heaps_.physical.Save(stream);
-
+  if (!heaps_.v00000000.Save(stream) || !heaps_.v40000000.Save(stream) ||
+      !heaps_.v80000000.Save(stream) || !heaps_.v90000000.Save(stream) ||
+      !heaps_.physical.Save(stream) ||
+      !heaps_.vA0000000.SavePageTable(stream) ||
+      !heaps_.vC0000000.SavePageTable(stream) ||
+      !heaps_.vE0000000.SavePageTable(stream)) {
+    return false;
+  }
+  stream->Write<uint32_t>(user_page_table_);
   return true;
 }
 
 bool Memory::Restore(ByteStream* stream) {
   XELOGD("Restoring memory...");
-  heaps_.v00000000.Restore(stream);
-  heaps_.v40000000.Restore(stream);
-  heaps_.v80000000.Restore(stream);
-  heaps_.v90000000.Restore(stream);
-  heaps_.physical.Restore(stream);
+  FlushUserPageTable();
+  // The three guest aliases own the write watches; physical is their backing
+  // VirtualHeap and has no watch flags of its own.
+  heaps_.vA0000000.ResetWriteWatches();
+  heaps_.vC0000000.ResetWriteWatches();
+  heaps_.vE0000000.ResetWriteWatches();
+  // Clear the lock-free physical read-watch bitmap after disarming every
+  // physical view so resolve read-watch tracking re-arms cleanly instead of
+  // seeing stale armed bits after restore (#163).
+  physical_read_watch_armed_.ClearAll();
+
+  if (!heaps_.v00000000.Restore(stream) || !heaps_.v40000000.Restore(stream) ||
+      !heaps_.v80000000.Restore(stream) || !heaps_.v90000000.Restore(stream) ||
+      !heaps_.physical.Restore(stream) ||
+      !heaps_.vA0000000.RestorePageTable(stream) ||
+      !heaps_.vC0000000.RestorePageTable(stream) ||
+      !heaps_.vE0000000.RestorePageTable(stream)) {
+    return false;
+  }
+
+  const uint32_t saved_user_page_table = stream->Read<uint32_t>();
+  user_page_table_ = 0;
+  if (saved_user_page_table) {
+    SetUserPageTable(saved_user_page_table);
+  }
+  if (!user_write_watched_.empty()) {
+    std::fill(user_write_watched_.begin(), user_write_watched_.end(),
+              user_write_watches_ ? ~uint64_t(0) : 0);
+  }
 
   return true;
 }
@@ -2046,78 +2074,396 @@ void BaseHeap::DumpMap() {
   }
 }
 
-bool BaseHeap::Save(ByteStream* stream) {
-  XELOGD("Heap {:08X}-{:08X}", heap_base_, heap_base_ + (heap_size_ - 1));
+namespace {
+constexpr uint32_t kHeapLz4Magic = make_fourcc('H', 'P', 'L', '4');
+constexpr uint32_t kHeapPageTableMagic = make_fourcc('H', 'P', 'T', '4');
+constexpr uint32_t kMaxHeapLz4ChunkBytes = 4u * 1024u * 1024u;
 
-  for (size_t i = 0; i < page_table_.size(); i++) {
-    auto& page = page_table_[i];
-    stream->Write(page.qword);
-    if (!page.state) {
-      // Unallocated.
-      continue;
+void WriteLz4Blob(ByteStream* stream, const void* src, size_t raw_bytes,
+                  std::vector<char>& scratch) {
+  if (raw_bytes == 0) {
+    stream->Write<uint32_t>(0);
+    return;
+  }
+  const int raw_int = static_cast<int>(raw_bytes);
+  const int max_comp = LZ4_compressBound(raw_int);
+  if (scratch.size() < static_cast<size_t>(max_comp)) {
+    scratch.resize(static_cast<size_t>(max_comp));
+  }
+  const int comp_size = LZ4_compress_default(
+      reinterpret_cast<const char*>(src), scratch.data(), raw_int, max_comp);
+  if (comp_size > 0 && static_cast<size_t>(comp_size) < raw_bytes) {
+    stream->Write<uint32_t>(static_cast<uint32_t>(comp_size));
+    stream->Write(scratch.data(), static_cast<size_t>(comp_size));
+  } else {
+    stream->Write<uint32_t>(0);  // raw fallback
+    stream->Write(src, raw_bytes);
+  }
+}
+
+bool ReadLz4Blob(ByteStream* stream, void* dst, size_t raw_bytes,
+                 std::vector<char>& scratch) {
+  const uint32_t comp_size = stream->Read<uint32_t>();
+  if (stream->has_error()) {
+    return false;
+  }
+  if (raw_bytes == 0) {
+    return comp_size == 0;
+  }
+  if (comp_size == 0) {
+    if (raw_bytes > stream->remaining()) {
+      stream->set_error();
+      return false;
     }
+    stream->Read(dst, raw_bytes);
+    return stream->ok();
+  }
+  if (comp_size > stream->remaining() || comp_size >= raw_bytes) {
+    stream->set_error();
+    return false;
+  }
+  if (scratch.size() < comp_size) {
+    scratch.resize(comp_size);
+  }
+  stream->Read(scratch.data(), comp_size);
+  if (stream->has_error()) {
+    return false;
+  }
+  const int decoded = LZ4_decompress_safe(
+      scratch.data(), reinterpret_cast<char*>(dst), static_cast<int>(comp_size),
+      static_cast<int>(raw_bytes));
+  return decoded == static_cast<int>(raw_bytes);
+}
+}  // namespace
 
-    // TODO(DrChat): write compressed with snappy.
-    if (page.state & kMemoryAllocationCommit) {
-      void* addr = TranslateRelative(i * page_size_);
+void BaseHeap::ReapplyHostProtectForGuestRange(uint32_t start_page,
+                                               uint32_t page_count) {
+  if (skip_host_protect_ || !page_count) {
+    return;
+  }
+  const uint32_t sys_page_size = uint32_t(xe::memory::page_size());
+  const uint32_t total_pages = uint32_t(page_table_.size());
+  uint64_t host_start_offset = 0;
+  uint64_t host_end_offset = 0;
+  if (!ComputeHostProtectSpan(start_page, page_count, total_pages,
+                              page_size_shift_, host_address_offset_,
+                              sys_page_size, host_start_offset,
+                              host_end_offset)) {
+    return;
+  }
 
-      memory::PageAccess old_access;
-      memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite,
-                      &old_access);
+  auto host_page_access = [&](uint64_t host_off) -> memory::PageAccess {
+    const uint32_t g_begin =
+        host_off > host_address_offset_
+            ? static_cast<uint32_t>((host_off - host_address_offset_) >>
+                                    page_size_shift_)
+            : 0u;
+    const uint64_t host_page_last = host_off + uint64_t(sys_page_size) - 1u;
+    const uint32_t g_end_raw =
+        host_page_last >= host_address_offset_
+            ? static_cast<uint32_t>(
+                  ((host_page_last - host_address_offset_) >>
+                   page_size_shift_) +
+                  1u)
+            : 0u;
+    const uint32_t g_end = std::min(total_pages, g_end_raw);
+    memory::PageAccess eff = memory::PageAccess::kNoAccess;
+    for (uint32_t gp = g_begin; gp < g_end; ++gp) {
+      if (!(page_table_[gp].state & kMemoryAllocationCommit)) {
+        continue;
+      }
+      const uint32_t prot = page_table_[gp].current_protect;
+      if (IsWritableProtect(prot) && (prot & kMemoryProtectRead)) {
+        return memory::PageAccess::kReadWrite;
+      }
+      if (prot & kMemoryProtectRead) {
+        eff = memory::PageAccess::kReadOnly;
+      }
+    }
+    return eff;
+  };
 
-      stream->Write(addr, page_size_);
+  uint64_t run_off = UINT64_MAX;
+  memory::PageAccess run_acc = memory::PageAccess::kNoAccess;
+  for (uint64_t off = host_start_offset; off < host_end_offset;
+       off += sys_page_size) {
+    const memory::PageAccess acc = host_page_access(off);
+    if (run_off == UINT64_MAX) {
+      run_off = off;
+      run_acc = acc;
+    } else if (acc != run_acc) {
+      xe::memory::Protect(membase_ + heap_base_ + run_off,
+                          static_cast<size_t>(off - run_off), run_acc, nullptr);
+      run_off = off;
+      run_acc = acc;
+    }
+  }
+  if (run_off != UINT64_MAX) {
+    xe::memory::Protect(membase_ + heap_base_ + run_off,
+                        static_cast<size_t>(host_end_offset - run_off), run_acc,
+                        nullptr);
+  }
+}
 
-      memory::Protect(addr, page_size_, old_access, nullptr);
+bool BaseHeap::SavePageTable(ByteStream* stream) {
+  stream->Write<uint32_t>(kHeapPageTableMagic);
+  const uint32_t page_count = uint32_t(page_table_.size());
+  stream->Write<uint32_t>(page_count);
+  std::vector<uint64_t> raw_qwords(page_count);
+  for (uint32_t i = 0; i < page_count; ++i) {
+    raw_qwords[i] = page_table_[i].qword;
+  }
+  std::vector<char> scratch;
+  WriteLz4Blob(stream, raw_qwords.data(), page_count * sizeof(uint64_t),
+               scratch);
+  return true;
+}
+
+bool BaseHeap::RestorePageTable(ByteStream* stream,
+                                bool reapply_host_protect) {
+  if (stream->Read<uint32_t>() != kHeapPageTableMagic || stream->has_error()) {
+    XELOGE("BaseHeap::RestorePageTable: bad magic");
+    return false;
+  }
+  const uint32_t page_count = stream->Read<uint32_t>();
+  if (stream->has_error() || page_count != page_table_.size()) {
+    XELOGE("BaseHeap::RestorePageTable: page_count mismatch {} != {}",
+           page_count, page_table_.size());
+    return false;
+  }
+  std::vector<uint64_t> raw_qwords(page_count);
+  std::vector<char> scratch;
+  if (!ReadLz4Blob(stream, raw_qwords.data(), page_count * sizeof(uint64_t),
+                   scratch)) {
+    XELOGE("BaseHeap::RestorePageTable: LZ4 decode failed");
+    return false;
+  }
+
+  std::vector<uint32_t> prev_effective_protect;
+  const bool track_protect_diff = reapply_host_protect && !skip_host_protect_;
+  if (track_protect_diff) {
+    prev_effective_protect.resize(page_count);
+    for (uint32_t i = 0; i < page_count; ++i) {
+      const auto& pe = page_table_[i];
+      prev_effective_protect[i] =
+          (pe.state & kMemoryAllocationCommit)
+              ? (0x80000000u | pe.current_protect)
+              : 0u;
     }
   }
 
+  uint32_t unreserved = 0;
+  for (uint32_t i = 0; i < page_count; ++i) {
+    page_table_[i].qword = raw_qwords[i];
+    if (!page_table_[i].state) {
+      ++unreserved;
+    }
+  }
+  unreserved_page_count_ = unreserved;
+  RebuildFreeBlocks();
+
+  if (track_protect_diff) {
+    const bool skip_commit = ShouldSkipHostCommit(*this);
+    const bool protect_released = cvars::protect_on_release;
+    uint32_t i = 0;
+    while (i < page_count) {
+      const bool was_committed = (prev_effective_protect[i] & 0x80000000u) != 0;
+      const uint32_t old_prot = prev_effective_protect[i] & 0x7FFFFFFFu;
+      const bool now_committed =
+          (page_table_[i].state & kMemoryAllocationCommit) != 0;
+      const uint32_t new_prot = page_table_[i].current_protect;
+      const bool newly_committed = !was_committed && now_committed;
+      const bool protect_changed =
+          now_committed && (newly_committed || old_prot != new_prot);
+      const bool released_protect =
+          was_committed && !now_committed && protect_released;
+      if (!protect_changed && !released_protect) {
+        ++i;
+        continue;
+      }
+      const uint32_t run_start = i;
+      bool any_newly_committed = newly_committed;
+      ++i;
+      while (i < page_count) {
+        const bool wc = (prev_effective_protect[i] & 0x80000000u) != 0;
+        const uint32_t op = prev_effective_protect[i] & 0x7FFFFFFFu;
+        const bool nc = (page_table_[i].state & kMemoryAllocationCommit) != 0;
+        const uint32_t np = page_table_[i].current_protect;
+        const bool new_c = !wc && nc;
+        const bool p_chg = nc && (new_c || op != np);
+        const bool r_prot = wc && !nc && protect_released;
+        if (!p_chg && !r_prot) {
+          break;
+        }
+        any_newly_committed = any_newly_committed || new_c;
+        ++i;
+      }
+      const uint32_t run_pages = i - run_start;
+      if (any_newly_committed && !skip_commit) {
+        xe::memory::AllocFixed(TranslateRelative(size_t(run_start) * page_size_),
+                               size_t(run_pages) * page_size_,
+                               memory::AllocationType::kCommit,
+                               memory::PageAccess::kReadWrite);
+      }
+      ReapplyHostProtectForGuestRange(run_start, run_pages);
+    }
+  }
+  return true;
+}
+
+bool BaseHeap::Save(ByteStream* stream) {
+  XELOGD("Heap {:08X}-{:08X} (LZ4)", heap_base_, heap_base_ + (heap_size_ - 1));
+
+  stream->Write<uint32_t>(kHeapLz4Magic);
+  if (!SavePageTable(stream)) {
+    return false;
+  }
+
+  const uint32_t page_count = uint32_t(page_table_.size());
+  const uint32_t max_run_pages =
+      std::max<uint32_t>(1, kMaxHeapLz4ChunkBytes / page_size_);
+  std::vector<char> comp_scratch;
+
+  uint32_t i = 0;
+  while (i < page_count) {
+    if (!(page_table_[i].state & kMemoryAllocationCommit)) {
+      ++i;
+      continue;
+    }
+    const uint32_t run_start = i;
+    bool needs_unprotect = false;
+    while (i < page_count && (i - run_start) < max_run_pages &&
+           (page_table_[i].state & kMemoryAllocationCommit)) {
+      if (!(page_table_[i].current_protect & kMemoryProtectRead)) {
+        needs_unprotect = true;
+      }
+      ++i;
+    }
+    const uint32_t run_pages = i - run_start;
+    const size_t run_bytes = size_t(run_pages) * page_size_;
+    void* addr = TranslateRelative(run_start * page_size_);
+
+    if (needs_unprotect && !skip_host_protect_) {
+      memory::Protect(addr, run_bytes, memory::PageAccess::kReadOnly, nullptr);
+    }
+
+    stream->Write<uint32_t>(run_start);
+    stream->Write<uint32_t>(run_pages);
+    WriteLz4Blob(stream, addr, run_bytes, comp_scratch);
+
+    if (needs_unprotect && !skip_host_protect_) {
+      ReapplyHostProtectForGuestRange(run_start, run_pages);
+    }
+  }
+
+  // Sentinel end of committed runs.
+  stream->Write<uint32_t>(0);
+  stream->Write<uint32_t>(0);
   return true;
 }
 
 bool BaseHeap::Restore(ByteStream* stream) {
-  XELOGD("Heap {:08X}-{:08X}", heap_base_, heap_base_ + (heap_size_ - 1));
+  XELOGD("Heap {:08X}-{:08X} (LZ4)", heap_base_, heap_base_ + (heap_size_ - 1));
 
-  for (size_t i = 0; i < page_table_.size(); i++) {
-    auto& page = page_table_[i];
-    page.qword = stream->Read<uint64_t>();
-    if (!page.state) {
-      // Unallocated.
-      continue;
+  if (stream->Read<uint32_t>() != kHeapLz4Magic || stream->has_error()) {
+    XELOGE("BaseHeap::Restore: invalid LZ4 heap magic");
+    return false;
+  }
+  const uint32_t page_count = uint32_t(page_table_.size());
+  std::vector<uint8_t> prev_was_rw;
+  std::vector<uint8_t> prev_was_committed;
+  if (!skip_host_protect_) {
+    prev_was_rw.resize(page_count);
+    prev_was_committed.resize(page_count);
+    for (uint32_t p = 0; p < page_count; ++p) {
+      const auto& pe = page_table_[p];
+      const bool committed = (pe.state & kMemoryAllocationCommit) != 0;
+      prev_was_committed[p] = committed ? 1 : 0;
+      prev_was_rw[p] = (committed && IsWritableProtect(pe.current_protect) &&
+                        (pe.current_protect & kMemoryProtectRead))
+                           ? 1
+                           : 0;
+    }
+  }
+  if (!RestorePageTable(stream, /*reapply_host_protect=*/false)) {
+    return false;
+  }
+
+  std::vector<char> decomp_scratch;
+  const bool skip_commit = ShouldSkipHostCommit(*this);
+
+  while (true) {
+    const uint32_t run_start = stream->Read<uint32_t>();
+    const uint32_t run_pages = stream->Read<uint32_t>();
+    if (stream->has_error()) {
+      XELOGE("BaseHeap::Restore: truncated stream in run header");
+      return false;
+    }
+    if (run_pages == 0) {
+      break;
+    }
+    if (run_start > page_count || run_pages > page_count - run_start) {
+      XELOGE("BaseHeap::Restore: out-of-range run {}/{}", run_start, run_pages);
+      return false;
+    }
+    const size_t run_bytes = size_t(run_pages) * page_size_;
+    void* addr = TranslateRelative(run_start * page_size_);
+
+    bool needs_rw_lift = false;
+    bool needs_post_protect = false;
+    if (!skip_host_protect_) {
+      for (uint32_t p = run_start; p < run_start + run_pages; ++p) {
+        if (!prev_was_rw[p]) {
+          needs_rw_lift = true;
+        }
+        const uint32_t prot = page_table_[p].current_protect;
+        if (!IsWritableProtect(prot) || !(prot & kMemoryProtectRead)) {
+          needs_rw_lift = true;
+          needs_post_protect = true;
+        }
+      }
     }
 
-    memory::PageAccess page_access = memory::PageAccess::kNoAccess;
-    if ((page.current_protect & kMemoryProtectRead) &&
-        IsWritableProtect(page.current_protect)) {
-      page_access = memory::PageAccess::kReadWrite;
-    } else if (page.current_protect & kMemoryProtectRead) {
-      page_access = memory::PageAccess::kReadOnly;
-    }
-
-    // Commit the memory if it isn't already. We do not need to reserve any
-    // memory, as the mapping has already taken care of that.
-    if (page.state & kMemoryAllocationCommit) {
-      xe::memory::AllocFixed(TranslateRelative(i * page_size_), page_size_,
-                             memory::AllocationType::kCommit,
+    if (!skip_commit) {
+      xe::memory::AllocFixed(addr, run_bytes, memory::AllocationType::kCommit,
                              memory::PageAccess::kReadWrite);
     }
-
-    // Now read into memory. We'll set R/W protection first, then set the
-    // protection back to its previous state.
-    // TODO(DrChat): read compressed with snappy.
-    if (page.state & kMemoryAllocationCommit) {
-      void* addr = TranslateRelative(i * page_size_);
-      xe::memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite,
+    if (needs_rw_lift && !skip_host_protect_) {
+      xe::memory::Protect(addr, run_bytes, memory::PageAccess::kReadWrite,
                           nullptr);
+    }
 
-      stream->Read(addr, page_size_);
+    if (!ReadLz4Blob(stream, addr, run_bytes, decomp_scratch)) {
+      XELOGE("BaseHeap::Restore: LZ4 decompress failed at page {}", run_start);
+      return false;
+    }
 
-      xe::memory::Protect(addr, page_size_, page_access, nullptr);
+    if ((needs_post_protect || !skip_commit) && !skip_host_protect_) {
+      ReapplyHostProtectForGuestRange(run_start, run_pages);
     }
   }
 
-  RebuildFreeBlocks();
+  // Re-protect pages that were committed before restore and are no longer
+  // committed in the snapshot when protect_on_release is enabled (preserving
+  // skip_host_protect_ / OPAQUE_FD GPU page pins untouched).
+  if (!skip_host_protect_ && cvars::protect_on_release) {
+    uint32_t p = 0;
+    while (p < page_count) {
+      if (!prev_was_committed[p] ||
+          (page_table_[p].state & kMemoryAllocationCommit)) {
+        ++p;
+        continue;
+      }
+      const uint32_t run_start = p;
+      while (p < page_count && prev_was_committed[p] &&
+             !(page_table_[p].state & kMemoryAllocationCommit)) {
+        ++p;
+      }
+      ReapplyHostProtectForGuestRange(run_start, p - run_start);
+    }
+  }
 
-  return true;
+  return stream->ok();
 }
 
 void BaseHeap::RebuildFreeBlocks() {
@@ -3855,6 +4201,66 @@ uint32_t PhysicalHeap::GetPhysicalAddress(uint32_t address) const {
     address += 0x1000;
   }
   return address;
+}
+
+void PhysicalHeap::ResetWriteWatches() {
+  bool any_read_watch = false;
+  if (skip_host_protect_) {
+    for (auto& block : system_page_flags_) {
+      if (block.notify_on_read != 0) {
+        any_read_watch = true;
+      }
+      block.notify_on_invalidation = 0;
+      block.notify_on_read = 0;
+    }
+    if (any_read_watch && memory_) {
+      memory_->ClearPhysicalReadWatchArmed(GetPhysicalAddress(heap_base_),
+                                           heap_size_);
+    }
+    return;
+  }
+  uint8_t* protect_base = membase_ + heap_base_;
+  uint32_t run_start = UINT32_MAX;
+  xe::memory::PageAccess run_access = xe::memory::PageAccess::kNoAccess;
+  for (uint32_t i = 0; i < system_page_count_; ++i) {
+    SystemPageFlagsBlock& blk = system_page_flags_[i >> 6];
+    const uint64_t bit = uint64_t(1) << (i & 63);
+    const bool watched =
+        ((blk.notify_on_invalidation | blk.notify_on_read) & bit) != 0;
+    if (watched) {
+      if (blk.notify_on_read & bit) {
+        any_read_watch = true;
+      }
+      blk.notify_on_invalidation &= ~bit;
+      blk.notify_on_read &= ~bit;
+      const xe::memory::PageAccess access = SystemPageGuestAccess(i);
+      if (run_start == UINT32_MAX) {
+        run_start = i;
+        run_access = access;
+      } else if (access != run_access) {
+        xe::memory::Protect(
+            protect_base + (size_t(run_start) << system_page_shift_),
+            size_t(i - run_start) << system_page_shift_, run_access);
+        run_start = i;
+        run_access = access;
+      }
+    } else if (run_start != UINT32_MAX) {
+      xe::memory::Protect(
+          protect_base + (size_t(run_start) << system_page_shift_),
+          size_t(i - run_start) << system_page_shift_, run_access);
+      run_start = UINT32_MAX;
+    }
+  }
+  if (run_start != UINT32_MAX) {
+    xe::memory::Protect(
+        protect_base + (size_t(run_start) << system_page_shift_),
+        size_t(system_page_count_ - run_start) << system_page_shift_,
+        run_access);
+  }
+  if (any_read_watch && memory_) {
+    memory_->ClearPhysicalReadWatchArmed(GetPhysicalAddress(heap_base_),
+                                         heap_size_);
+  }
 }
 
 }  // namespace xe

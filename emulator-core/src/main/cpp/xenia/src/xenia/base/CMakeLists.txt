@@ -10,7 +10,7 @@ if(_base_exclude AND _base_srcs)
   list(REMOVE_ITEM _base_srcs ${_base_exclude})
   set_target_properties(xenia-base PROPERTIES SOURCES "${_base_srcs}")
 endif()
-target_link_libraries(xenia-base PUBLIC fmt)
+target_link_libraries(xenia-base PUBLIC fmt lz4)
 target_link_libraries(xenia-base PRIVATE zlib-ng boost_context)
 xe_target_defaults(xenia-base)
 

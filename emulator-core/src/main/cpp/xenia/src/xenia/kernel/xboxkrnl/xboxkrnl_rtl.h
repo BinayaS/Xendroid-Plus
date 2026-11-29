@@ -65,6 +65,9 @@ X_STATUS xeRtlInitializeCriticalSectionAndSpinCount(X_RTL_CRITICAL_SECTION* cs,
                                                     uint32_t spin_count);
 
 void xeRtlLeaveCriticalSectionWakeTrampoline(cpu::ppc::PPCContext* ctx);
+void xeRtlCompleteCriticalSectionWait(uint32_t cs_guest_ptr,
+                                      uint32_t object_handle,
+                                      cpu::ppc::PPCContext* ctx);
 
 }  // namespace xboxkrnl
 }  // namespace kernel

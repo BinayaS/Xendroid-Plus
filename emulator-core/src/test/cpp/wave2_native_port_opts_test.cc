@@ -1,4 +1,5 @@
 #include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -52,11 +53,13 @@ using xe::kernel::FilterAliveTids;
 using xe::kernel::GuestCpuTidRegistry;
 
 std::string ReadSourceText(const std::filesystem::path& path) {
-  std::ifstream in(path);
+  std::ifstream in(path, std::ios::binary);
   WAVE2_CHECK(in.good());
   std::ostringstream ss;
   ss << in.rdbuf();
-  return ss.str();
+  std::string out = ss.str();
+  out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+  return out;
 }
 
 // --- Block A: Deferred Resolve Clear Folding ---
@@ -293,7 +296,7 @@ void TestBlockAWiring(const std::filesystem::path& cpp_dir) {
 
   // Verify mandatory flush boundaries on dump / readback / tiling replication.
   const auto dump_pos =
-      rtc_cc.find("void VulkanRenderTargetCache::DumpRenderTargets(");
+      rtc_cc.find("VulkanRenderTargetCache::DumpRenderTargets(");
   WAVE2_CHECK(dump_pos != std::string::npos);
   const auto dump_flush =
       rtc_cc.find("FlushAllDeferredResolveClears();", dump_pos);
@@ -329,7 +332,7 @@ void TestBlockAWiring(const std::filesystem::path& cpp_dir) {
   // Verify discard boundaries without GPU work (RestoreEdramSnapshot)
   // and preservation across EndSubmission.
   const auto restore_pos =
-      rtc_cc.find("void VulkanRenderTargetCache::RestoreEdramSnapshot(");
+      rtc_cc.find("VulkanRenderTargetCache::RestoreEdramSnapshot(");
   WAVE2_CHECK(restore_pos != std::string::npos);
   const auto restore_discard =
       rtc_cc.find("DiscardAllDeferredResolveClears();", restore_pos);

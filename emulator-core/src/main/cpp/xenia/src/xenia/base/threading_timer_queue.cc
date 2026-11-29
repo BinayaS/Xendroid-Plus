@@ -7,7 +7,9 @@
  ******************************************************************************
  */
 
+#include <condition_variable>
 #include <forward_list>
+#include <mutex>
 
 #include "third_party/disruptorplus/include/disruptorplus/blocking_wait_strategy.hpp"
 #include "third_party/disruptorplus/include/disruptorplus/multi_threaded_claim_strategy.hpp"
@@ -92,6 +94,21 @@ class TimerQueue {
 
     while (!shutdown_.load(std::memory_order_relaxed)) {
       {
+        std::unique_lock<std::mutex> pause_lock(pause_mutex_);
+        if (paused_.load(std::memory_order_acquire)) {
+          in_pause_park_ = true;
+          pause_cv_.notify_all();
+          pause_cv_.wait(pause_lock, [this]() {
+            return !paused_.load(std::memory_order_acquire) ||
+                   shutdown_.load(std::memory_order_acquire);
+          });
+          in_pause_park_ = false;
+        }
+      }
+      if (shutdown_.load(std::memory_order_relaxed)) {
+        break;
+      }
+      {
         // Consume new wait items and add them to sorted wait queue
 #if XE_PLATFORM_xendroid
         // A finite deadline for the blocking wait when idle - the loop just
@@ -124,6 +141,10 @@ class TimerQueue {
         std::forward_list<std::shared_ptr<WaitItem>> wait_items;
         while (!wait_queue_.empty() &&
                wait_queue_.front()->due_ <= clock::now()) {
+          if (paused_.load(std::memory_order_acquire) ||
+              shutdown_.load(std::memory_order_acquire)) {
+            break;
+          }
           auto wait_item = std::move(wait_queue_.front());
           wait_queue_.pop_front();
 
@@ -173,6 +194,34 @@ class TimerQueue {
     return wait_item_weak;
   }
 
+  void Pause() {
+    std::unique_lock<std::mutex> lock(pause_mutex_);
+    if (paused_.exchange(true, std::memory_order_acq_rel)) {
+      pause_cv_.wait(lock, [this]() {
+        return in_pause_park_ || shutdown_.load(std::memory_order_acquire);
+      });
+      return;
+    }
+    lock.unlock();
+    auto wake_item = std::make_shared<WaitItem>(
+        nullptr, nullptr, this, clock::time_point::min(),
+        clock::duration::zero());
+    wake_item->Disarm();
+    QueueTimer(std::move(wake_item));
+    lock.lock();
+    pause_cv_.wait(lock, [this]() {
+      return in_pause_park_ || shutdown_.load(std::memory_order_acquire);
+    });
+  }
+
+  void Resume() {
+    std::lock_guard<std::mutex> lock(pause_mutex_);
+    if (!paused_.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    pause_cv_.notify_all();
+  }
+
   const std::thread& dispatch_thread() const { return dispatch_thread_; }
 
  private:
@@ -188,13 +237,20 @@ class TimerQueue {
   // dedicated thread
   std::forward_list<std::shared_ptr<WaitItem>> wait_queue_;
   std::atomic_bool shutdown_;
+  std::atomic_bool paused_{false};
+  bool in_pause_park_{false};
+  std::mutex pause_mutex_;
+  std::condition_variable pause_cv_;
   std::thread dispatch_thread_;
 };
+
+static std::atomic_bool timer_queue_initialized_{false};
 
 // Constructed on first use: the dispatch thread spin-waits while its queue is
 // empty, so a process that never arms a timer must not start one.
 static TimerQueue& timer_queue() {
   static TimerQueue timer_queue_;
+  timer_queue_initialized_.store(true, std::memory_order_release);
   return timer_queue_;
 }
 
@@ -246,6 +302,18 @@ std::weak_ptr<WaitItem> QueueTimerRecurring(
   auto& queue = timer_queue();
   return queue.QueueTimer(std::make_shared<WaitItem>(
       std::move(callback), userdata, &queue, due, interval));
+}
+
+void PauseTimerQueue() {
+  if (timer_queue_initialized_.load(std::memory_order_acquire)) {
+    timer_queue().Pause();
+  }
+}
+
+void ResumeTimerQueue() {
+  if (timer_queue_initialized_.load(std::memory_order_acquire)) {
+    timer_queue().Resume();
+  }
 }
 
 }  // namespace threading

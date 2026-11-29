@@ -179,6 +179,39 @@ inline void ClampSystemPageRangeAvoidingReadWatch(
   }
 }
 
+// Computes the system-page-aligned host offset span [out_host_start,
+// out_host_end) relative to (membase + heap_base) for guest pages
+// [start_page, start_page + page_count). Uses 64-bit arithmetic and never
+// subtracts host_address_offset from the aligned host offset (fixing a
+// 32-bit underflow / off-by-offset bug on vE0000000 where
+// host_address_offset == 0x1000).
+inline bool ComputeHostProtectSpan(uint32_t start_page, uint32_t page_count,
+                                   uint32_t total_pages,
+                                   uint32_t page_size_shift,
+                                   uint32_t host_address_offset,
+                                   uint32_t sys_page_size,
+                                   uint64_t& out_host_start,
+                                   uint64_t& out_host_end) {
+  if (!page_count || !sys_page_size || start_page >= total_pages) {
+    return false;
+  }
+  const uint32_t end_page =
+      std::min<uint32_t>(total_pages, start_page + page_count);
+  if (end_page <= start_page) {
+    return false;
+  }
+  const uint64_t sys_mask = uint64_t(sys_page_size) - 1u;
+  const uint64_t first_guest_offset = uint64_t(start_page) << page_size_shift;
+  const uint64_t last_guest_offset =
+      (uint64_t(end_page) << page_size_shift) - 1u;
+  out_host_start =
+      (first_guest_offset + uint64_t(host_address_offset)) & ~sys_mask;
+  out_host_end =
+      ((last_guest_offset + uint64_t(host_address_offset)) & ~sys_mask) +
+      uint64_t(sys_page_size);
+  return out_host_end > out_host_start;
+}
+
 }  // namespace xe
 
 #if !defined(XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY)
@@ -413,6 +446,8 @@ class BaseHeap {
 
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
+  bool SavePageTable(ByteStream* stream);
+  bool RestorePageTable(ByteStream* stream, bool reapply_host_protect = true);
 
   void Reset();
 
@@ -425,6 +460,8 @@ class BaseHeap {
 
   // Rebuilds free_blocks_ by scanning page_table_. Used after Restore.
   void RebuildFreeBlocks();
+  void ReapplyHostProtectForGuestRange(uint32_t start_page,
+                                       uint32_t page_count);
 
   // Removes (or splits) the free block covering the given page range.
   void RemoveFreeBlock(uint32_t start_page, uint32_t page_count);
@@ -536,6 +573,10 @@ class PhysicalHeap : public BaseHeap {
 
   // The 0-512mb heap every physical allocation is recorded in.
   BaseHeap* parent_heap() const { return parent_heap_; }
+
+  // Clears all write/read watch bits and restores host protection on this
+  // physical view to match guest page_table_ permissions.
+  void ResetWriteWatches();
 
   uint32_t SystemPagenumToGuestPagenum(uint32_t num) const {
     uint32_t system_base = num << system_page_shift_;

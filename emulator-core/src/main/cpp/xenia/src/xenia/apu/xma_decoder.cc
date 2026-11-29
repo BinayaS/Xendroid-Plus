@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
@@ -566,6 +567,66 @@ void XmaDecoder::Resume() {
 
   if (worker_loop_active_.load(std::memory_order_acquire)) {
     resume_fence_.Signal();
+  }
+}
+
+bool XmaDecoder::Save(ByteStream* stream) {
+  stream->Write<uint32_t>(context_data_first_ptr_);
+  stream->Write<uint32_t>(context_data_last_ptr_);
+  stream->Write(register_file_.values, sizeof(register_file_.values));
+
+  const auto& bitmap_words = context_bitmap_.data();
+  stream->Write<uint32_t>(static_cast<uint32_t>(bitmap_words.size()));
+  if (!bitmap_words.empty()) {
+    stream->Write(bitmap_words.data(),
+                  bitmap_words.size() * sizeof(uint64_t));
+  }
+
+  for (uint32_t i = 0; i < kContextCount; ++i) {
+    stream->Write<bool>(contexts_[i] ? contexts_[i]->is_allocated() : false);
+    stream->Write<bool>(contexts_[i] ? contexts_[i]->is_enabled() : false);
+  }
+  return true;
+}
+
+bool XmaDecoder::Restore(ByteStream* stream) {
+  context_data_first_ptr_ = stream->Read<uint32_t>();
+  context_data_last_ptr_ = stream->Read<uint32_t>();
+  stream->Read(register_file_.values, sizeof(register_file_.values));
+
+  for (uint32_t i = 0; i < kEnabledContextMaskWords; ++i) {
+    enabled_context_mask_[i].store(0, std::memory_order_seq_cst);
+  }
+  for (uint32_t i = 0; i < kContextCount; ++i) {
+    if (contexts_[i]) {
+      contexts_[i]->Disable();
+      contexts_[i]->Clear();
+      contexts_[i]->CancelPendingKicks();
+      contexts_[i]->set_is_allocated(false);
+    }
+  }
+
+  const uint32_t bitmap_word_count = stream->Read<uint32_t>();
+  context_bitmap_.Resize(bitmap_word_count * 64);
+  if (bitmap_word_count > 0) {
+    stream->Read(context_bitmap_.data().data(),
+                 bitmap_word_count * sizeof(uint64_t));
+  }
+
+  for (uint32_t i = 0; i < kContextCount; ++i) {
+    const bool allocated = stream->Read<bool>();
+    const bool enabled = stream->Read<bool>();
+    if (contexts_[i]) {
+      contexts_[i]->set_is_allocated(allocated);
+      contexts_[i]->set_is_enabled(enabled);
+    }
+  }
+  return true;
+}
+
+void XmaDecoder::RebindHostThreadHandle(kernel::KernelState* kernel_state) {
+  if (kernel_state && worker_thread_) {
+    kernel_state->RebindHostThreadHandle(worker_thread_.get());
   }
 }
 

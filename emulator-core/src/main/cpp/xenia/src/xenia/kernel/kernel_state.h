@@ -338,6 +338,14 @@ class KernelState {
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
 
+  void PauseForCheckpoint();
+  void ResumeFromCheckpoint();
+  void PrepareForRestore();
+  void PostMemoryRestore();
+  object_ref<UserModule> TakeRetainedUserModuleForRestore(
+      const std::string_view path);
+  void RebindHostThreadHandle(XHostThread* thread);
+
   uint32_t notification_position_ = 2;
   XDeploymentType deployment_type_ = XDeploymentType::kOther;
   // Launch media mount path, titles can repoint GAME: and D: but not this.
@@ -448,6 +456,7 @@ class KernelState {
   object_ref<UserModule> executable_module_;
   std::vector<object_ref<KernelModule>> kernel_modules_;
   std::vector<object_ref<UserModule>> user_modules_;
+  std::vector<object_ref<UserModule>> retained_user_modules_;
   // DLLs waiting for DLL_PROCESS_ATTACH in the order they finished loading,
   // which puts imports ahead of their importers. Thread ID 0 is a load made
   // before any guest thread ran.
@@ -467,6 +476,9 @@ class KernelState {
   // cancel holding the global lock can be waiting for it.
   std::mutex dispatch_mutex_;
   std::condition_variable dispatch_cond_;
+  std::condition_variable dispatch_idle_cv_;
+  bool dispatch_paused_ = false;
+  bool dispatch_busy_ = false;
   std::list<std::function<void()>> dispatch_queue_;
   // KDPCs queued on the dispatch thread that haven't started.
   std::vector<uint32_t> dispatch_dpcs_;

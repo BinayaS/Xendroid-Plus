@@ -183,6 +183,16 @@ class GuestScheduler {
   void EnsureStarted();
   void Shutdown();
 
+  // Cooperatively parks all dispatch threads, the watchdog, and I/O workers
+  // at checkpointable safepoints so XSAV can snapshot memory and fibers race-free.
+  void Pause();
+  void Resume();
+  bool is_paused() const { return world_paused_.load(std::memory_order_acquire); }
+  // Detaches and reclaims all cooperative fibers while paused for in-process restore.
+  void PrepareForRestore();
+  // Re-links a restored cooperative fiber into ready/suspended queues post-memory restore.
+  void EnqueueRestoredThread(XThread* thread);
+
   // Adds |thread| to its CPU's ready queue by guest affinity and wakes that
   // CPU. Idempotent and safe to call from any host thread. A thread already
   // running, queued, blocked or suspended is left alone.
@@ -526,6 +536,19 @@ class GuestScheduler {
   // Set once Shutdown has joined the dispatch threads and reclaimed every
   // leftover fiber. TerminateThread then frees threads directly.
   std::atomic<bool> stopped_{false};
+  // Cooperative stop-the-world pause state for XSAV / Emulator::Pause.
+  std::atomic<bool> world_paused_{false};
+  std::atomic<bool> stop_world_requested_{false};
+  std::atomic<bool> watchdog_paused_{false};
+  std::atomic<bool> io_paused_{false};
+  std::atomic<uint32_t> pause_parked_count_{0};
+  std::atomic<bool> io_worker_busy_{false};
+  std::atomic<bool> io_worker_parked_{false};
+  bool watchdog_in_pause_{false};
+  std::atomic<size_t> io_pool_parked_{0};
+  std::mutex pause_mutex_;
+  std::condition_variable pause_cv_;
+  bool HasUncheckpointableOnCpuLocked(int cpu_index) const;
   // Until something has been dispatched, idle CPUs poll slowly instead of
   // sleeping so a title that never starts can be reported.
   std::atomic<bool> dispatched_any_{false};

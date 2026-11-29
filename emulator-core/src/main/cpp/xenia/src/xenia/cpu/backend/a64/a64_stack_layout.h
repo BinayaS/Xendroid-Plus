@@ -34,12 +34,14 @@ class StackLayout {
    *  | q10, q11         | sp + 0x080
    *  | q12, q13         | sp + 0x0A0
    *  | q14, q15         | sp + 0x0C0
-   *  | host FPCR        | sp + 0x0E0  (HostToGuestThunk, 16 bytes)
+   *  | host FPCR        | sp + 0x0E0  (HostToGuestThunk, 8 bytes)
+   *  | prev h2g_sp      | sp + 0x0E8  (HostToGuestThunk, 8 bytes)
    *  +------------------+
    *  Total: 0xF0 = 240 bytes (16-byte aligned)
    */
   static constexpr size_t THUNK_STACK_SIZE = 240;
   static constexpr size_t THUNK_HOST_FPCR = 0xE0;
+  static constexpr size_t THUNK_PREV_HOST_TO_GUEST_SP = 0xE8;
 
   /**
    * ARM64 Guest Stack Layout

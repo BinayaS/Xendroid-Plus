@@ -95,6 +95,10 @@ dword_result_t XMsgCancelIORequest_entry(
     auto ev =
         kernel_state()->object_table()->LookupObject<XEvent>(event_handle);
     if (ev) {
+      XThread::ScopedCheckpointYield yield_scope(
+          XThread::GetCurrentFiberThread(),
+          XThread::CheckpointYieldKind::kSingleWait,
+          XThread::CheckpointWaitReturnKind::kZero);
       ev->Wait(0, 0, true, nullptr);
     }
   }
@@ -122,6 +126,14 @@ dword_result_t XamGetOverlappedResult_entry(
   } else if (wait && overlapped_ptr->event) {
     auto ev = kernel_state()->object_table()->LookupObject<XEvent>(
         overlapped_ptr->event);
+    XThread* self = XThread::GetCurrentFiberThread();
+    XThread::ScopedCheckpointYield yield_scope(
+        self, XThread::CheckpointYieldKind::kXamGetOverlappedResult);
+    if (self) {
+      auto& d = self->checkpoint_yield();
+      d.aux_ptr_1 = overlapped_ptr.guest_address();
+      d.aux_ptr_2 = length_ptr.guest_address();
+    }
     result = ev->Wait(3, 1, 0, nullptr);
   } else {
     result = X_STATUS_TIMEOUT;

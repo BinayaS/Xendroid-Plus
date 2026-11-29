@@ -12,12 +12,16 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
 
 namespace xe {
 
 class ByteStream {
  public:
   ByteStream(uint8_t* data, size_t data_length, size_t offset = 0);
+  explicit ByteStream(std::vector<uint8_t>* storage, size_t offset = 0);
   ~ByteStream();
 
   void Advance(size_t num_bytes);
@@ -31,40 +35,69 @@ class ByteStream {
     return Write(reinterpret_cast<const uint8_t*>(buf), len);
   }
 
-  const uint8_t* data() const { return data_; }
-  uint8_t* data() { return data_; }
-  size_t data_length() const { return data_length_; }
+  const uint8_t* data() const { return storage_ ? storage_->data() : data_; }
+  uint8_t* data() { return storage_ ? storage_->data() : data_; }
+  size_t data_length() const {
+    return storage_ ? storage_->size() : data_length_;
+  }
+  size_t remaining() const {
+    const size_t len = data_length();
+    return offset_ <= len ? (len - offset_) : 0;
+  }
+  bool has_error() const { return has_error_; }
+  bool ok() const { return !has_error_; }
+  void set_error() { has_error_ = true; }
 
   size_t offset() const { return offset_; }
   void set_offset(size_t offset) { offset_ = offset; }
 
   template <typename T>
   T Read() {
-    T data;
+    static_assert(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>,
+                  "ByteStream::Read<T> requires a trivially copyable non-pointer type");
+    T data{};
     Read(reinterpret_cast<uint8_t*>(&data), sizeof(T));
 
     return data;
   }
 
-  template <typename T>
+  template <typename T,
+            std::enable_if_t<
+                std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>, int> = 0>
   void Write(T data) {
-    Write(reinterpret_cast<uint8_t*>(&data), sizeof(T));
+    Write(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
   }
 
   void Write(const std::string_view str) {
     Write(uint32_t(str.length()));
-    Write(str.data(), str.length() * sizeof(char));
+    if (!str.empty()) {
+      Write(str.data(), str.length() * sizeof(char));
+    }
+  }
+
+  void Write(const std::string& str) { Write(std::string_view(str)); }
+
+  void Write(const char* str) {
+    Write(str ? std::string_view(str) : std::string_view());
   }
 
   void Write(const std::u16string_view str) {
     Write(uint32_t(str.length()));
-    Write(str.data(), str.length() * sizeof(char16_t));
+    if (!str.empty()) {
+      Write(str.data(), str.length() * sizeof(char16_t));
+    }
   }
 
+  void Write(const std::u16string& str) { Write(std::u16string_view(str)); }
+
  private:
+  void EnsureWriteCapacity(size_t required_size);
+
+  std::vector<uint8_t>* storage_ = nullptr;
   uint8_t* data_ = nullptr;
   size_t data_length_ = 0;
   size_t offset_ = 0;
+  bool has_error_ = false;
 };
 
 template <>

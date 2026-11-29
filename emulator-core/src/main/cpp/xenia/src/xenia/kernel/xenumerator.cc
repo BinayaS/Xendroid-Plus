@@ -9,6 +9,9 @@
 
 #include "xenia/kernel/xenumerator.h"
 
+#include "xenia/base/byte_stream.h"
+#include "xenia/base/logging.h"
+
 namespace xe {
 namespace kernel {
 
@@ -16,9 +19,240 @@ XEnumerator::XEnumerator(KernelState* kernel_state, size_t items_per_enumerate,
                          size_t item_size)
     : XObject(kernel_state, kObjectType),
       items_per_enumerate_(items_per_enumerate),
-      item_size_(item_size) {}
+      item_size_(item_size),
+      extra_size_(0) {}
+
+XEnumerator::XEnumerator() : XObject(kObjectType) {}
 
 XEnumerator::~XEnumerator() = default;
+
+bool XEnumerator::Save(ByteStream* stream) {
+  stream->Write<uint32_t>(static_cast<uint32_t>(enumerator_kind()));
+  if (!SaveObject(stream)) {
+    return false;
+  }
+  stream->Write<uint64_t>(static_cast<uint64_t>(items_per_enumerate_));
+  stream->Write<uint64_t>(static_cast<uint64_t>(item_size_));
+  stream->Write<uint64_t>(static_cast<uint64_t>(extra_size_));
+  SaveItems(stream);
+  return true;
+}
+
+object_ref<XEnumerator> XEnumerator::Restore(KernelState* kernel_state,
+                                             ByteStream* stream) {
+  const auto kind = static_cast<EnumeratorKind>(stream->Read<uint32_t>());
+  XEnumerator* e = nullptr;
+  switch (kind) {
+    case EnumeratorKind::kStaticUntyped:
+      e = new XStaticUntypedEnumerator();
+      break;
+    case EnumeratorKind::kAchievement:
+      e = new XAchievementEnumerator();
+      break;
+    case EnumeratorKind::kTitle:
+      e = new XTitleEnumerator();
+      break;
+    case EnumeratorKind::kUserStats:
+      e = new XUserStatsEnumerator();
+      break;
+    case EnumeratorKind::kXmpPlaylist:
+      e = new XMPCreateUserPlaylistEnumerator();
+      break;
+    case EnumeratorKind::kProfile:
+      e = new ProfileEnumerator();
+      break;
+    case EnumeratorKind::kContent:
+      e = new ContentEnumerator();
+      break;
+    default:
+      XELOGE("XEnumerator::Restore: unknown kind {}",
+             static_cast<uint32_t>(kind));
+      return nullptr;
+  }
+  e->kernel_state_ = kernel_state;
+  if (!e->RestoreObject(stream)) {
+    delete e;
+    return nullptr;
+  }
+  e->items_per_enumerate_ = static_cast<size_t>(stream->Read<uint64_t>());
+  e->item_size_ = static_cast<size_t>(stream->Read<uint64_t>());
+  e->extra_size_ = static_cast<size_t>(stream->Read<uint64_t>());
+  e->RestoreItems(stream);
+  return object_ref<XEnumerator>(e);
+}
+
+void XStaticUntypedEnumerator::SaveItems(ByteStream* stream) {
+  stream->Write<uint64_t>(static_cast<uint64_t>(item_count_));
+  stream->Write<uint64_t>(static_cast<uint64_t>(current_item_));
+  stream->Write<uint32_t>(static_cast<uint32_t>(buffer_.size()));
+  if (!buffer_.empty()) {
+    stream->Write(buffer_.data(), buffer_.size());
+  }
+}
+
+void XStaticUntypedEnumerator::RestoreItems(ByteStream* stream) {
+  item_count_ = static_cast<size_t>(stream->Read<uint64_t>());
+  current_item_ = static_cast<size_t>(stream->Read<uint64_t>());
+  const uint32_t sz = stream->Read<uint32_t>();
+  buffer_.resize(sz);
+  if (sz > 0) {
+    stream->Read(buffer_.data(), sz);
+  }
+}
+
+void XAchievementEnumerator::SaveItems(ByteStream* stream) {
+  stream->Write<uint32_t>(flags_);
+  stream->Write<uint64_t>(static_cast<uint64_t>(current_item_));
+  stream->Write<uint32_t>(static_cast<uint32_t>(items_.size()));
+  for (const auto& item : items_) {
+    stream->Write<uint32_t>(item.id);
+    stream->Write(std::u16string_view(item.label));
+    stream->Write(std::u16string_view(item.description));
+    stream->Write(std::u16string_view(item.unachieved));
+    stream->Write<uint32_t>(item.image_id);
+    stream->Write<uint32_t>(item.gamerscore);
+    const uint64_t unlock_time =
+        (static_cast<uint64_t>(item.unlock_time.high_part) << 32) |
+        item.unlock_time.low_part;
+    stream->Write<uint64_t>(unlock_time);
+    stream->Write<uint32_t>(item.flags);
+  }
+}
+
+void XAchievementEnumerator::RestoreItems(ByteStream* stream) {
+  flags_ = stream->Read<uint32_t>();
+  current_item_ = static_cast<size_t>(stream->Read<uint64_t>());
+  const uint32_t count = stream->Read<uint32_t>();
+  items_.clear();
+  items_.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t id = stream->Read<uint32_t>();
+    auto label = stream->Read<std::u16string>();
+    auto desc = stream->Read<std::u16string>();
+    auto unach = stream->Read<std::u16string>();
+    const uint32_t image_id = stream->Read<uint32_t>();
+    const uint32_t gamerscore = stream->Read<uint32_t>();
+    const X_FILETIME unlock_time(stream->Read<uint64_t>());
+    const uint32_t flags = stream->Read<uint32_t>();
+    items_.emplace_back(id, std::move(label), std::move(desc), std::move(unach),
+                        image_id, gamerscore, unlock_time, flags);
+  }
+}
+
+void XTitleEnumerator::SaveItems(ByteStream* stream) {
+  stream->Write<uint64_t>(static_cast<uint64_t>(current_item_));
+  stream->Write<uint32_t>(static_cast<uint32_t>(items_.size()));
+  for (const auto& item : items_) {
+    stream->Write(std::u16string_view(item.title_name));
+    stream->Write<uint32_t>(item.id);
+    stream->Write<uint32_t>(item.unlocked_achievements_count);
+    stream->Write<uint32_t>(item.achievements_count);
+    stream->Write<uint32_t>(item.title_earned_gamerscore);
+    stream->Write<uint32_t>(item.gamerscore_amount);
+    stream->Write<uint32_t>(item.flags);
+    stream->Write<uint16_t>(item.online_unlocked_achievements);
+    stream->Write(&item.all_avatar_awards, sizeof(item.all_avatar_awards));
+    stream->Write(&item.male_avatar_awards, sizeof(item.male_avatar_awards));
+    stream->Write(&item.female_avatar_awards,
+                  sizeof(item.female_avatar_awards));
+    stream->Write<int64_t>(item.last_played.time_since_epoch().count());
+  }
+}
+
+void XTitleEnumerator::RestoreItems(ByteStream* stream) {
+  current_item_ = static_cast<size_t>(stream->Read<uint64_t>());
+  const uint32_t count = stream->Read<uint32_t>();
+  items_.resize(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    auto& item = items_[i];
+    item.title_name = stream->Read<std::u16string>();
+    item.id = stream->Read<uint32_t>();
+    item.unlocked_achievements_count = stream->Read<uint32_t>();
+    item.achievements_count = stream->Read<uint32_t>();
+    item.title_earned_gamerscore = stream->Read<uint32_t>();
+    item.gamerscore_amount = stream->Read<uint32_t>();
+    item.flags = stream->Read<uint32_t>();
+    item.online_unlocked_achievements = stream->Read<uint16_t>();
+    stream->Read(&item.all_avatar_awards, sizeof(item.all_avatar_awards));
+    stream->Read(&item.male_avatar_awards, sizeof(item.male_avatar_awards));
+    stream->Read(&item.female_avatar_awards, sizeof(item.female_avatar_awards));
+    item.last_played = std::chrono::sys_time<std::chrono::system_clock::duration>(
+        std::chrono::system_clock::duration(stream->Read<int64_t>()));
+    item.icon = {};
+  }
+}
+
+void XUserStatsEnumerator::SaveItems(ByteStream* stream) {
+  stream->Write<uint32_t>(buffer_size_);
+  stream->Write<bool>(written_);
+  stream->Write<uint32_t>(static_cast<uint32_t>(view_ids_.size()));
+  if (!view_ids_.empty()) {
+    stream->Write(view_ids_.data(), view_ids_.size() * sizeof(uint32_t));
+  }
+}
+
+void XUserStatsEnumerator::RestoreItems(ByteStream* stream) {
+  buffer_size_ = stream->Read<uint32_t>();
+  written_ = stream->Read<bool>();
+  const uint32_t count = stream->Read<uint32_t>();
+  view_ids_.resize(count);
+  if (count > 0) {
+    stream->Read(view_ids_.data(), count * sizeof(uint32_t));
+  }
+}
+
+void XMPCreateUserPlaylistEnumerator::SaveItems(ByteStream* stream) {
+  stream->Write<uint64_t>(static_cast<uint64_t>(current_item_));
+  stream->Write<uint32_t>(static_cast<uint32_t>(items_.size()));
+  if (!items_.empty()) {
+    stream->Write(items_.data(),
+                  items_.size() * sizeof(xam::XMP_USER_PLAYLIST_INFO));
+  }
+}
+
+void XMPCreateUserPlaylistEnumerator::RestoreItems(ByteStream* stream) {
+  current_item_ = static_cast<size_t>(stream->Read<uint64_t>());
+  const uint32_t count = stream->Read<uint32_t>();
+  items_.resize(count);
+  if (count > 0) {
+    stream->Read(items_.data(), count * sizeof(xam::XMP_USER_PLAYLIST_INFO));
+  }
+}
+
+void ProfileEnumerator::SaveItems(ByteStream* stream) {
+  stream->Write<uint64_t>(static_cast<uint64_t>(current_item_));
+  stream->Write<uint32_t>(static_cast<uint32_t>(items_.size()));
+  if (!items_.empty()) {
+    stream->Write(items_.data(),
+                  items_.size() * sizeof(xam::X_PROFILEENUMRESULT));
+  }
+}
+
+void ProfileEnumerator::RestoreItems(ByteStream* stream) {
+  current_item_ = static_cast<size_t>(stream->Read<uint64_t>());
+  const uint32_t count = stream->Read<uint32_t>();
+  items_.resize(count);
+  if (count > 0) {
+    stream->Read(items_.data(), count * sizeof(xam::X_PROFILEENUMRESULT));
+  }
+}
+
+void ContentEnumerator::SaveItems(ByteStream* stream) {
+  stream->Write<uint64_t>(static_cast<uint64_t>(current_item_));
+  stream->Write<uint32_t>(static_cast<uint32_t>(items_.size()));
+  if (!items_.empty()) {
+    stream->Write(items_.data(), items_.size() * sizeof(xam::XCONTENT_DATA));
+  }
+}
+
+void ContentEnumerator::RestoreItems(ByteStream* stream) {
+  current_item_ = static_cast<size_t>(stream->Read<uint64_t>());
+  const uint32_t count = stream->Read<uint32_t>();
+  items_.resize(count);
+  if (count > 0) {
+    stream->Read(items_.data(), count * sizeof(xam::XCONTENT_DATA));
+  }
+}
 
 X_STATUS XEnumerator::Initialize(uint32_t user_index, uint32_t app_id,
                                  uint32_t open_message, uint32_t close_message,

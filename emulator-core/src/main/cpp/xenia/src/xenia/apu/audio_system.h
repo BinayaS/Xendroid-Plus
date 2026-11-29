@@ -74,6 +74,14 @@ class AudioPauseStateMachine {
   }
 
   bool IsPaused() const { return state() != AudioPauseState::kRunning; }
+  bool IsWorkerParked() const { return state() == AudioPauseState::kPaused; }
+  // Serialization (Save/Restore) is only race-free when the worker loop is
+  // either stopped (!worker_active) or strictly parked in kPaused.
+  // kTimedOutPause means Pause() hit its 500 ms cap while a guest callback was
+  // still running concurrently on the audio worker thread.
+  bool CanSerializeSafely(bool worker_active) const {
+    return !worker_active || state() == AudioPauseState::kPaused;
+  }
 
   // Called by AudioSystem::Pause(). Transitions kRunning -> kPausing.
   // Returns false if already pausing/paused/timed-out.
@@ -156,6 +164,7 @@ class AudioPauseStateMachine {
 
 #if !defined(XENIA_APU_AUDIO_SYSTEM_PURE_PAUSE_STATE_ONLY)
 
+#include <condition_variable>
 #include <mutex>
 
 #include "xenia/base/mutex.h"
@@ -216,9 +225,12 @@ class AudioSystem {
 
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
+  void RebindHostThreadHandle(kernel::KernelState* kernel_state);
 
   bool is_paused() const { return pause_state_.IsPaused(); }
   AudioPauseState pause_state() const { return pause_state_.state(); }
+  bool WaitForWorkerParkedForCheckpoint(
+      std::chrono::milliseconds timeout = std::chrono::milliseconds(1000));
   void Pause();
   void Resume();
 
@@ -283,6 +295,10 @@ class AudioSystem {
   AudioPauseStateMachine pause_state_;
   threading::Fence pause_fence_;
   std::unique_ptr<threading::Event> resume_event_;
+  // Notified whenever WorkerThreadMain() parks in kPaused or exits so
+  // Save()/Restore() can safely wait out a kTimedOutPause drain without racing.
+  std::mutex worker_park_mutex_;
+  std::condition_variable worker_park_cv_;
 };
 
 }  // namespace apu

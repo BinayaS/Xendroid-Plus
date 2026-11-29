@@ -93,10 +93,29 @@ class XEnumerator : public XObject {
   size_t items_per_enumerate() const { return items_per_enumerate_; }
   size_t extra_size() const { return extra_size_; }
 
+  enum class EnumeratorKind : uint32_t {
+    kStaticUntyped = 1,
+    kAchievement = 2,
+    kTitle = 3,
+    kUserStats = 4,
+    kXmpPlaylist = 5,
+    kProfile = 6,
+    kContent = 7,
+  };
+  bool Save(ByteStream* stream) override;
+  static object_ref<XEnumerator> Restore(KernelState* kernel_state,
+                                         ByteStream* stream);
+
+ protected:
+  XEnumerator();
+  virtual EnumeratorKind enumerator_kind() const = 0;
+  virtual void SaveItems(ByteStream* stream) = 0;
+  virtual void RestoreItems(ByteStream* stream) = 0;
+
  private:
-  size_t items_per_enumerate_;
-  size_t item_size_;
-  size_t extra_size_;
+  size_t items_per_enumerate_ = 0;
+  size_t item_size_ = 0;
+  size_t extra_size_ = 0;
 };
 
 class XStaticUntypedEnumerator : public XEnumerator {
@@ -114,9 +133,18 @@ class XStaticUntypedEnumerator : public XEnumerator {
   uint32_t WriteItems(uint8_t* buffer_data, uint32_t buffer_size,
                       uint32_t* written_count) override;
 
+ protected:
+  friend class XEnumerator;
+  XStaticUntypedEnumerator() = default;
+  EnumeratorKind enumerator_kind() const override {
+    return EnumeratorKind::kStaticUntyped;
+  }
+  void SaveItems(ByteStream* stream) override;
+  void RestoreItems(ByteStream* stream) override;
+
  private:
-  size_t item_count_;
-  size_t current_item_;
+  size_t item_count_ = 0;
+  size_t current_item_ = 0;
   std::vector<uint8_t> buffer_;
 };
 
@@ -176,8 +204,17 @@ class XAchievementEnumerator : public XEnumerator {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(sb.data - size));
   }
 
+ protected:
+  friend class XEnumerator;
+  XAchievementEnumerator() = default;
+  EnumeratorKind enumerator_kind() const override {
+    return EnumeratorKind::kAchievement;
+  }
+  void SaveItems(ByteStream* stream) override;
+  void RestoreItems(ByteStream* stream) override;
+
  private:
-  uint32_t flags_;
+  uint32_t flags_ = 0;
   std::vector<xam::AchievementDetails> items_;
   size_t current_item_ = 0;
 };
@@ -196,6 +233,15 @@ class XTitleEnumerator : public XEnumerator {
 
   uint32_t WriteItems(uint8_t* buffer_data, uint32_t buffer_size,
                       uint32_t* written_count) override;
+
+ protected:
+  friend class XEnumerator;
+  XTitleEnumerator() = default;
+  EnumeratorKind enumerator_kind() const override {
+    return EnumeratorKind::kTitle;
+  }
+  void SaveItems(ByteStream* stream) override;
+  void RestoreItems(ByteStream* stream) override;
 
  private:
   std::vector<xam::TitleInfo> items_;
@@ -234,10 +280,19 @@ class XUserStatsEnumerator : public XEnumerator {
   uint32_t WriteItems(uint8_t* buffer_data, uint32_t buffer_size,
                       uint32_t* written_count) override;
 
+ protected:
+  friend class XEnumerator;
+  XUserStatsEnumerator() = default;
+  EnumeratorKind enumerator_kind() const override {
+    return EnumeratorKind::kUserStats;
+  }
+  void SaveItems(ByteStream* stream) override;
+  void RestoreItems(ByteStream* stream) override;
+
  private:
   std::vector<uint32_t> view_ids_;
   // The size reported to the title, which leaves room for every row.
-  uint32_t buffer_size_;
+  uint32_t buffer_size_ = 0;
   bool written_ = false;
 };
 
@@ -256,6 +311,15 @@ class XMPCreateUserPlaylistEnumerator : public XEnumerator {
 
   uint32_t WriteItems(uint8_t* buffer_data, uint32_t buffer_size,
                       uint32_t* written_count) override;
+
+ protected:
+  friend class XEnumerator;
+  XMPCreateUserPlaylistEnumerator() = default;
+  EnumeratorKind enumerator_kind() const override {
+    return EnumeratorKind::kXmpPlaylist;
+  }
+  void SaveItems(ByteStream* stream) override;
+  void RestoreItems(ByteStream* stream) override;
 
  private:
   std::vector<xam::XMP_USER_PLAYLIST_INFO> items_;
@@ -277,6 +341,15 @@ class ProfileEnumerator : public XEnumerator {
   uint32_t WriteItems(uint8_t* buffer_data, uint32_t buffer_size,
                       uint32_t* written_count) override;
 
+ protected:
+  friend class XEnumerator;
+  ProfileEnumerator() = default;
+  EnumeratorKind enumerator_kind() const override {
+    return EnumeratorKind::kProfile;
+  }
+  void SaveItems(ByteStream* stream) override;
+  void RestoreItems(ByteStream* stream) override;
+
  private:
   std::vector<xam::X_PROFILEENUMRESULT> items_;
   size_t current_item_ = 0;
@@ -294,6 +367,15 @@ class ContentEnumerator : public XEnumerator {
 
   uint32_t WriteItems(uint8_t* buffer_data, uint32_t buffer_size,
                       uint32_t* written_count) override;
+
+ protected:
+  friend class XEnumerator;
+  ContentEnumerator() = default;
+  EnumeratorKind enumerator_kind() const override {
+    return EnumeratorKind::kContent;
+  }
+  void SaveItems(ByteStream* stream) override;
+  void RestoreItems(ByteStream* stream) override;
 
  private:
   std::vector<xam::XCONTENT_DATA> items_;

@@ -117,7 +117,8 @@ class UserModule : public XModule {
   bool Save(ByteStream* stream) override;
   static object_ref<UserModule> Restore(KernelState* kernel_state,
                                         ByteStream* stream,
-                                        const std::string_view path);
+                                        const std::string_view path,
+                                        uint32_t hmodule_ptr);
 
   // TODO(Gliniak): This shouldn't be required. It is used for initial DLL
   // initialization. Which should happen on main thread before main execution
@@ -125,6 +126,7 @@ class UserModule : public XModule {
   bool is_attached_ = false;
 
  private:
+  UserModule();
   void CalculateHash();
 
   std::string name_;

@@ -176,7 +176,9 @@ bool XMutant::Save(ByteStream* stream) {
   XThread* owner = owning_thread_.load();
   uint32_t owning_thread_handle = owner ? owner->handle() : 0;
   stream->Write<uint32_t>(owning_thread_handle);
-  XELOGD("XMutant {:08X} (owner: {:08X})", handle(), owning_thread_handle);
+  stream->Write<uint32_t>(recursion_count_);
+  XELOGD("XMutant {:08X} (owner: {:08X}, recursion: {})", handle(),
+         owning_thread_handle, recursion_count_);
 
   return true;
 }
@@ -191,16 +193,28 @@ object_ref<XMutant> XMutant::Restore(KernelState* kernel_state,
     return nullptr;
   }
 
-  mutant->Initialize(false);
-
   auto owning_thread_handle = stream->Read<uint32_t>();
-  if (owning_thread_handle) {
-    // Do NOT pre-set owning_thread_: the queued Wait at thread start needs to
-    // hit the first-acquire branch in WaitCallback. Pre-setting it would land
-    // in the recursive branch and skip the chain insert.
+  auto recursion_count = stream->Read<uint32_t>();
+
+  const bool owned = owning_thread_handle != 0;
+  mutant->free_signal_ = xe::threading::Semaphore::Create(owned ? 0 : 1, 1);
+  assert_not_null(mutant->free_signal_);
+
+  if (owned) {
     auto owner_thread = kernel_state->object_table()->LookupObject<XThread>(
         owning_thread_handle);
-    owner_thread->AcquireMutantOnStartup(retain_object(mutant));
+    if (owner_thread) {
+      mutant->owning_thread_.store(owner_thread.get(),
+                                   std::memory_order_release);
+      mutant->recursion_count_ = std::max<uint32_t>(1, recursion_count);
+    } else {
+      XELOGW("XMutant::Restore {:08X}: missing owner thread {:08X}",
+             mutant->handle(), owning_thread_handle);
+      mutant->free_signal_->Release(1, nullptr);
+      mutant->recursion_count_ = 0;
+    }
+  } else {
+    mutant->recursion_count_ = 0;
   }
 
   return object_ref<XMutant>(mutant);

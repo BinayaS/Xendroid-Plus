@@ -11,8 +11,11 @@
 
 #include "xenia/emulator.h"
 
+#include "../../../xe_live_bench_logic.h"
+
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <unordered_set>
 #if XE_PLATFORM_LINUX
 #include <fstream>
@@ -20,11 +23,15 @@
 #if XE_PLATFORM_LINUX || XE_PLATFORM_ANDROID
 #include <sys/resource.h>
 #endif
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #if XE_PLATFORM_xendroid
 #include <queue>
 #endif
 #include "config.h"
 #include "third_party/fmt/include/fmt/format.h"
+#include "third_party/xxhash/xxhash.h"
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_stream.h"
@@ -32,6 +39,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/debugging.h"
 #include "xenia/base/exception_handler.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/frame_stats.h"
 #include "xenia/base/literals.h"
 #include "xenia/base/logging.h"
@@ -188,6 +196,15 @@ DECLARE_int32(console_type);
 namespace xe {
 using namespace xe::literals;
 
+namespace {
+std::atomic<Emulator*> g_active_xsav_emulator{nullptr};
+void XsavLiveCallbackThunk(const char* raw_cmd) {
+  if (Emulator* emu = g_active_xsav_emulator.load(std::memory_order_acquire)) {
+    emu->EnqueueXsavCommand(raw_cmd);
+  }
+}
+}  // namespace
+
 Emulator::Emulator(const std::filesystem::path& command_line,
                    const std::filesystem::path& storage_root,
                    const std::filesystem::path& content_root,
@@ -215,7 +232,19 @@ Emulator::Emulator(const std::filesystem::path& command_line,
       game_info_database_(),
       paused_(false),
       restoring_(false),
-      restore_fence_() {
+      restore_fence_(),
+      restore_wake_event_(xe::threading::Event::CreateAutoResetEvent(false)) {
+  {
+    const uint64_t cookie_seed[3] = {
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)),
+        static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()),
+        static_cast<uint64_t>(
+            reinterpret_cast<uintptr_t>(&XsavLiveCallbackThunk)),
+    };
+    const uint64_t h = XXH3_64bits(cookie_seed, sizeof(cookie_seed));
+    xsav_session_cookie_ = h ? h : 1u;
+  }
   if (cvars::priority_class != 0) {
     if (SetProcessPriorityClass(cvars::priority_class)) {
       XELOGI("Higher priority class request: Successful. New priority: {}",
@@ -251,6 +280,19 @@ Emulator::~Emulator() { Shutdown(); }
 
 void Emulator::Shutdown() {
   XELOGI("Emulator::Shutdown: starting teardown");
+
+  Emulator* expected = this;
+  if (g_active_xsav_emulator.compare_exchange_strong(
+          expected, nullptr, std::memory_order_acq_rel)) {
+    xe::internal::xsav_live_callback().store(nullptr,
+                                             std::memory_order_release);
+  }
+  StopXsavWorker();
+  {
+    std::lock_guard<std::mutex> lock(xsav_memory_mutex_);
+    in_memory_xsav_.clear();
+    in_memory_xsav_.shrink_to_fit();
+  }
 
   // During relaunch, notify listeners before teardown so they can disconnect
   // UI resources while subsystems are still alive. Skip during normal
@@ -451,6 +493,11 @@ X_STATUS Emulator::Setup(
       kernel_state_.get(), storage_root() / "plugins");
 
   ExceptionHandler::Install(Emulator::ExceptionCallbackThunk, this);
+
+  g_active_xsav_emulator.store(this, std::memory_order_release);
+  xe::internal::xsav_live_callback().store(&XsavLiveCallbackThunk,
+                                           std::memory_order_release);
+  StartXsavWorker();
 
 #if XE_PLATFORM_xendroid
   // On in-process relaunch, input_system_ persists across Shutdown/Setup (see
@@ -1660,13 +1707,14 @@ void Emulator::Pause() {
   // Park the subsystems while the guest clock still runs: the vblank pacer on
   // Android derives its deadlines from QueryGuestTickCount(), and a mid-packet
   // WAIT_REG_MEM in the command processor can only drain while vblanks keep
-  // advancing. Holding the guest clock first freezes that pacer, so the packet
-  // never completes, CommandProcessor::Pause() never parks, and the caller
-  // (the Android main thread, for the in-game menu) blocks on the fence until
-  // the system reports an ANR. Audio first so an in-flight guest audio callback
-  // drains while the CP and vblank are live.
+  // advancing. Audio first so an in-flight guest audio callback drains while
+  // CP and vblank are live; then Graphics/CP; then cooperative GuestScheduler,
+  // TimerQueue, and KernelState dispatch thread.
   audio_system_->Pause();
   graphics_system_->Pause();
+  if (kernel_state_) {
+    kernel_state_->PauseForCheckpoint();
+  }
 
   // Only once every thread is parked: the guest time must not advance while
   // paused, but it has to advance until the park has actually happened.
@@ -1686,110 +1734,580 @@ void Emulator::Resume() {
   XELOGI("! EMULATOR RESUMED !");
 
   // Reverse of Pause().
+  if (kernel_state_) {
+    kernel_state_->ResumeFromCheckpoint();
+  }
   graphics_system_->Resume();
   audio_system_->Resume();
 }
 
-bool Emulator::SaveToFile(const std::filesystem::path& path) {
-  Pause();
-
-  filesystem::CreateEmptyFile(path);
-  auto map = MappedMemory::Open(path, MappedMemory::Mode::kReadWrite, 0, 2_GiB);
-  if (!map) {
+bool Emulator::SaveToStream(ByteStream* stream) {
+  if (!stream || !graphics_system_ || !audio_system_ || !kernel_state_ ||
+      !memory_ || !processor_) {
     return false;
   }
-
-  // Save the emulator state to a file
-  ByteStream stream(map->data(), map->size());
-  stream.Write(kEmulatorSaveSignature);
-  stream.Write(title_id_.has_value());
-  if (title_id_.has_value()) {
-    stream.Write(title_id_.value());
+  const bool was_paused = paused_.load(std::memory_order_acquire);
+  if (!was_paused) {
+    Pause();
   }
+
+  auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
+    return XXH3_64bits(data, len);
+  };
+
+  const size_t start_offset = stream->offset();
+  const Clock::SavedState clock_state = Clock::SaveState();
+
+  bool has_session_jit_stacks = false;
+  if (auto* backend = processor_->backend()) {
+    auto threads =
+        kernel_state_->object_table()->GetObjectsByType<kernel::XThread>();
+    for (const auto& thread : threads) {
+      if (thread && thread->fiber() && thread->is_running() &&
+          thread->thread_state() &&
+          backend->HostToGuestNestDepth(thread->thread_state()->context()) >
+              0u) {
+        has_session_jit_stacks = true;
+        break;
+      }
+    }
+  }
+
+  XsavEnvelopeHeader hdr{};
+  hdr.magic = kXsavMagic;
+  hdr.format_version = kXsavFormatVersion;
+  hdr.header_size = sizeof(XsavEnvelopeHeader);
+  hdr.flags = (title_id_.has_value() ? kXsavFlagHasTitleId : kXsavFlagNone) |
+              (has_session_jit_stacks ? kXsavFlagHasSessionJitStacks
+                                      : kXsavFlagNone);
+  hdr.title_id = title_id_.value_or(0u);
+  hdr.section_count = kXsavExpectedSectionCount;
+  const auto unix_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+  hdr.saved_timestamp_unix = unix_sec > 0 ? static_cast<uint64_t>(unix_sec) : 0u;
+  hdr.session_code_cookie = xsav_session_cookie_;
+  hdr.clock_time_scalar = clock_state.time_scalar;
+  hdr.clock_tick_frequency = clock_state.tick_frequency;
+  hdr.clock_system_time_base = clock_state.system_time_base;
+  hdr.clock_guest_tick_count = clock_state.guest_tick_count;
+  static constexpr char kBuildTag[] = "xendroid-xsav-v3";
+  std::memcpy(hdr.build_tag, kBuildTag,
+              std::min(sizeof(hdr.build_tag) - 1, sizeof(kBuildTag)));
+  stream->Write(&hdr, sizeof(hdr));
 
   // It's important we don't hold the global lock here! XThreads need to step
   // forward (possibly through guarded regions) without worry!
-  processor_->Save(&stream);
-  graphics_system_->Save(&stream);
-  audio_system_->Save(&stream);
-  kernel_state_->Save(&stream);
-  memory_->Save(&stream);
-  map->Close(stream.offset());
+  auto write_section = [&](uint32_t fourcc, auto&& save_fn) -> bool {
+    const size_t sec_hdr_off = stream->offset();
+    XsavSectionHeader sec_hdr{};
+    sec_hdr.fourcc = fourcc;
+    sec_hdr.section_version = kXsavSectionVersion;
+    stream->Write(&sec_hdr, sizeof(sec_hdr));
+    const size_t sec_data_off = stream->offset();
+    if (!stream->ok() || !save_fn(stream) || !stream->ok()) {
+      return false;
+    }
+    const size_t sec_end_off = stream->offset();
+    const size_t sec_size = sec_end_off - sec_data_off;
+    sec_hdr.section_size = static_cast<uint64_t>(sec_size);
+    sec_hdr.section_xxh3 =
+        xxh3_hash(stream->data() + sec_data_off, sec_size);
+    stream->set_offset(sec_hdr_off);
+    stream->Write(&sec_hdr, sizeof(sec_hdr));
+    stream->set_offset(sec_end_off);
+    return stream->ok();
+  };
 
-  Resume();
+  bool ok = stream->ok();
+  if (ok) {
+    ok = write_section(kXsavSecProc,
+                       [this](ByteStream* s) { return processor_->Save(s); });
+  }
+  if (ok) {
+    ok = write_section(
+        kXsavSecGrfx,
+        [this](ByteStream* s) { return graphics_system_->Save(s); });
+  }
+  if (ok) {
+    ok = write_section(
+        kXsavSecAudi,
+        [this](ByteStream* s) { return audio_system_->Save(s); });
+  }
+  if (ok) {
+    ok = write_section(
+        kXsavSecKrnl,
+        [this](ByteStream* s) { return kernel_state_->Save(s); });
+  }
+  if (ok) {
+    ok = write_section(kXsavSecMemo,
+                       [this](ByteStream* s) { return memory_->Save(s); });
+  }
+  if (ok) {
+    const size_t payload_begin = start_offset + sizeof(XsavEnvelopeHeader);
+    const size_t payload_end = stream->offset();
+    const uint64_t payload_hash =
+        xxh3_hash(stream->data() + payload_begin, payload_end - payload_begin);
+    const uint64_t total_size = static_cast<uint64_t>(
+        (payload_end - start_offset) + sizeof(XsavEnvelopeFooter));
+
+    XsavEnvelopeFooter ftr{};
+    ftr.magic = kXsavFooterMagic;
+    ftr.section_count = kXsavExpectedSectionCount;
+    ftr.total_size = total_size;
+    ftr.payload_xxh3 = payload_hash;
+    stream->Write(&ftr, sizeof(ftr));
+
+    const size_t end_offset = stream->offset();
+    hdr.total_size = total_size;
+    hdr.payload_xxh3 = payload_hash;
+    hdr.header_xxh3 =
+        xxh3_hash(&hdr, offsetof(XsavEnvelopeHeader, header_xxh3));
+    stream->set_offset(start_offset);
+    stream->Write(&hdr, sizeof(hdr));
+    stream->set_offset(end_offset);
+    ok = stream->ok();
+  }
+
+  if (!was_paused) {
+    Resume();
+  }
+  return ok;
+}
+
+bool Emulator::RestoreFromStream(ByteStream* stream) {
+  if (!stream || !graphics_system_ || !audio_system_ || !kernel_state_ ||
+      !memory_ || !processor_) {
+    return false;
+  }
+
+  // Pre-validate the ENTIRE XSAV envelope (header, version, section bounds,
+  // section versions, footer, and XXH3 checksums) BEFORE pausing or touching
+  // any live emulator state.
+  auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
+    return XXH3_64bits(data, len);
+  };
+  const size_t base_offset = stream->offset();
+  const uint8_t* raw_base = stream->data() + base_offset;
+  XsavParsedEnvelope parsed{};
+  const XsavValidationStatus validation = PrevalidateXsavEnvelope(
+      raw_base, stream->remaining(), xxh3_hash, &parsed);
+  if (validation != XsavValidationStatus::kOk) {
+    XELOGE(
+        "Emulator::RestoreFromStream: pre-validation rejected snapshot "
+        "(status={}, failed_section={}, magic={:08X}, ver={}, size={}/{})",
+        XsavValidationStatusName(validation), parsed.failed_section_index,
+        parsed.header.magic, parsed.header.format_version,
+        parsed.header.total_size, stream->remaining());
+    return false;
+  }
+
+  const bool has_title_id =
+      (parsed.header.flags & kXsavFlagHasTitleId) != 0u;
+  std::optional<uint32_t> title_id;
+  if (has_title_id) {
+    title_id = parsed.header.title_id;
+  }
+  if (title_id_ != title_id) {
+    // Swapping between titles is unsupported at the moment.
+    XELOGE("Emulator::RestoreFromStream: title_id mismatch");
+    return false;
+  }
+  if (!ValidateXsavSessionCompatibility(parsed.header, xsav_session_cookie_)) {
+    XELOGE(
+        "Emulator::RestoreFromStream: rejecting cross-session snapshot with "
+        "session-bound JIT stacks (saved_cookie={:016X}, current={:016X})",
+        parsed.header.session_code_cookie, xsav_session_cookie_);
+    return false;
+  }
+  Clock::SavedState clock_state{};
+  clock_state.time_scalar = parsed.header.clock_time_scalar;
+  clock_state.tick_frequency = parsed.header.clock_tick_frequency;
+  clock_state.system_time_base = parsed.header.clock_system_time_base;
+  clock_state.guest_tick_count = parsed.header.clock_guest_tick_count;
+
+  const bool was_paused = paused_.load(std::memory_order_acquire);
+  if (!was_paused) {
+    Pause();
+  }
+
+  // Wait for Audio Worker to park BEFORE acquiring global_critical_region or
+  // mutating live emulator state. If Pause() hit the 500 ms kTimedOutPause cap
+  // while a guest audio callback was still running, aborting here avoids both
+  // a data race on AudioSystem and a half-torn restore.
+  if (!audio_system_->WaitForWorkerParkedForCheckpoint(
+          std::chrono::milliseconds(1000))) {
+    XELOGE(
+        "Emulator::RestoreFromStream: aborting because audio worker is still "
+        "active (pause_state={})",
+        static_cast<int>(audio_system_->pause_state()));
+    if (!was_paused) {
+      Resume();
+    }
+    return false;
+  }
+
+  {
+    std::unique_lock<std::mutex> lock(exit_wait_mutex_);
+    restoring_.store(true, std::memory_order_release);
+    ++restore_epoch_;
+    main_thread_.reset();
+    if (restore_wake_event_) {
+      restore_wake_event_->Set();
+    }
+    exit_wait_cv_.wait(lock, [this]() { return !in_main_wait_; });
+  }
+
+  auto lock = global_critical_region::AcquireDirect();
+  kernel_state_->PrepareForRestore();
+
+  auto restore_section = [&](size_t idx, const char* name,
+                             auto&& restore_fn) -> bool {
+    const auto& span = parsed.sections[idx];
+    ByteStream sec_stream(const_cast<uint8_t*>(raw_base + span.payload_offset),
+                          span.payload_size);
+    if (!restore_fn(&sec_stream) || sec_stream.has_error()) {
+      XELOGE("Could not restore {}! (sec_off={}/{})", name, sec_stream.offset(),
+             span.payload_size);
+      return false;
+    }
+    return true;
+  };
+
+  bool ok = true;
+  if (!restore_section(0, "processor",
+                       [this](ByteStream* s) { return processor_->Restore(s); })) {
+    ok = false;
+  }
+  if (ok && !restore_section(1, "graphics", [this](ByteStream* s) {
+        return graphics_system_->Restore(s);
+      })) {
+    ok = false;
+  }
+  if (ok && !restore_section(2, "audio", [this](ByteStream* s) {
+        return audio_system_->Restore(s);
+      })) {
+    ok = false;
+  }
+  if (ok && !restore_section(3, "kernel", [this](ByteStream* s) {
+        return kernel_state_->Restore(s);
+      })) {
+    ok = false;
+  }
+  if (ok && !restore_section(4, "memory", [this](ByteStream* s) {
+        return memory_->Restore(s);
+      })) {
+    ok = false;
+  }
+  if (ok) {
+    stream->set_offset(base_offset +
+                       static_cast<size_t>(parsed.header.total_size));
+  }
+
+  if (!ok) {
+    {
+      std::lock_guard<std::mutex> exit_lock(exit_wait_mutex_);
+      restoring_.store(false, std::memory_order_release);
+    }
+    exit_wait_cv_.notify_all();
+    restore_fence_.Signal();
+    return false;
+  }
+
+  Clock::RestoreState(clock_state);
+  if (processor_->backend()) {
+    processor_->backend()->OnPostMemoryRestore(
+        processor_->dynamic_code_enabled());
+  }
+  if (graphics_system_->command_processor()) {
+    graphics_system_->command_processor()->InvalidateGpuMemory();
+  }
+  kernel_state_->PostMemoryRestore();
+  graphics_system_->RebindHostThreadHandle();
+  audio_system_->RebindHostThreadHandle(kernel_state_.get());
+
+  // Update the main thread.
+  {
+    std::lock_guard<std::mutex> exit_lock(exit_wait_mutex_);
+    auto threads =
+        kernel_state_->object_table()->GetObjectsByType<kernel::XThread>();
+    for (auto& thread : threads) {
+      if (thread && thread->main_thread()) {
+        main_thread_ = thread;
+        break;
+      }
+    }
+  }
+
+  if (auto cb = xe::internal::pad_checkpoint_reset_callback().load(
+          std::memory_order_acquire)) {
+    cb();
+  }
+
+  if (!was_paused) {
+    Resume();
+  }
+
+  {
+    std::lock_guard<std::mutex> exit_lock(exit_wait_mutex_);
+    restoring_.store(false, std::memory_order_release);
+  }
+  exit_wait_cv_.notify_all();
+  restore_fence_.Signal();
+  return true;
+}
+
+bool Emulator::SaveToMemory() {
+  std::vector<uint8_t> buf;
+  ByteStream stream(&buf);
+  if (!SaveToStream(&stream)) {
+    return false;
+  }
+  buf.resize(stream.offset());
+  if (buf.empty()) {
+    return false;
+  }
+  xsav_slots_.StorePrimary(std::move(buf));
+  return true;
+}
+
+bool Emulator::SaveUndoSnapshot() {
+  std::vector<uint8_t> buf;
+  ByteStream stream(&buf);
+  if (!SaveToStream(&stream)) {
+    return false;
+  }
+  buf.resize(stream.offset());
+  if (buf.empty()) {
+    return false;
+  }
+  xsav_slots_.StoreUndo(std::move(buf));
+  return true;
+}
+
+bool Emulator::RestoreFromMemory(bool capture_undo) {
+  std::vector<uint8_t> buf;
+  if (!xsav_slots_.CopyPrimary(buf)) {
+    return false;
+  }
+  if (capture_undo) {
+    SaveUndoSnapshot();
+  }
+  ByteStream stream(buf.data(), buf.size());
+  return RestoreFromStream(&stream);
+}
+
+bool Emulator::UndoLastRestore() {
+  std::vector<uint8_t> buf;
+  if (!xsav_slots_.CopyUndo(buf)) {
+    return false;
+  }
+  ByteStream stream(buf.data(), buf.size());
+  return RestoreFromStream(&stream);
+}
+
+void Emulator::ClearInMemorySaves() { xsav_slots_.Clear(); }
+
+bool Emulator::SaveToFile(const std::filesystem::path& path) {
+  std::vector<uint8_t> buf;
+  ByteStream stream(&buf);
+  if (!SaveToStream(&stream)) {
+    return false;
+  }
+  buf.resize(stream.offset());
+  if (!WriteFileAtomically(path, buf.data(), buf.size())) {
+    XELOGE("Emulator::SaveToFile: atomic write failed for {}",
+           xe::path_to_utf8(path));
+    return false;
+  }
   return true;
 }
 
 bool Emulator::RestoreFromFile(const std::filesystem::path& path) {
-  // Restore the emulator state from a file
-  auto map = MappedMemory::Open(path, MappedMemory::Mode::kReadWrite);
+  auto map = MappedMemory::Open(path, MappedMemory::Mode::kRead);
   if (!map) {
     return false;
   }
+  ByteStream stream(const_cast<uint8_t*>(map->data()), map->size());
+  return RestoreFromStream(&stream);
+}
 
-  restoring_ = true;
+bool Emulator::ReadXsavFileMetadata(const std::filesystem::path& path,
+                                    XsavMetadata* out) const {
+  if (!out) {
+    return false;
+  }
+  auto map = MappedMemory::Open(path, MappedMemory::Mode::kRead);
+  if (!map) {
+    return false;
+  }
+  auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
+    return XXH3_64bits(data, len);
+  };
+  return ReadXsavMetadataFromBuffer(map->data(), map->size(), xxh3_hash, out) ==
+         XsavValidationStatus::kOk;
+}
 
-  // Terminate any loaded titles.
-  Pause();
-  kernel_state_->TerminateTitle();
+void Emulator::StartXsavWorker() {
+  std::lock_guard<std::mutex> lock(xsav_cmd_mutex_);
+  if (xsav_worker_thread_.joinable()) {
+    return;
+  }
+  xsav_cmd_stop_ = false;
+  xsav_worker_thread_ = std::thread(&Emulator::XsavWorkerLoop, this);
+}
 
-  auto lock = global_critical_region::AcquireDirect();
-  ByteStream stream(map->data(), map->size());
-  if (stream.Read<uint32_t>() != kEmulatorSaveSignature) {
-    return false;
+void Emulator::StopXsavWorker() {
+  {
+    std::lock_guard<std::mutex> lock(xsav_cmd_mutex_);
+    xsav_cmd_stop_ = true;
+    xsav_cmd_queue_.clear();
   }
+  xsav_cmd_cv_.notify_all();
+  if (xsav_worker_thread_.joinable()) {
+    xsav_worker_thread_.join();
+  }
+}
 
-  auto has_title_id = stream.Read<bool>();
-  std::optional<uint32_t> title_id;
-  if (!has_title_id) {
-    title_id = {};
-  } else {
-    title_id = stream.Read<uint32_t>();
+void Emulator::EnqueueXsavCommand(const char* raw_cmd) {
+  const std::string cmd = raw_cmd ? std::string(raw_cmd) : std::string();
+  std::lock_guard<std::mutex> lock(xsav_cmd_mutex_);
+  if (cmd.empty()) {
+    last_xsav_cmd_.clear();
+    return;
   }
-  if (title_id_.has_value() != title_id.has_value() ||
-      title_id_.value() != title_id.value()) {
-    // Swapping between titles is unsupported at the moment.
-    assert_always();
-    return false;
+  if (cmd == last_xsav_cmd_) {
+    return;
   }
-
-  if (!processor_->Restore(&stream)) {
-    XELOGE("Could not restore processor!");
-    return false;
-  }
-  if (!graphics_system_->Restore(&stream)) {
-    XELOGE("Could not restore graphics system!");
-    return false;
-  }
-  if (!audio_system_->Restore(&stream)) {
-    XELOGE("Could not restore audio system!");
-    return false;
-  }
-  if (!kernel_state_->Restore(&stream)) {
-    XELOGE("Could not restore kernel state!");
-    return false;
-  }
-  if (!memory_->Restore(&stream)) {
-    XELOGE("Could not restore memory!");
-    return false;
-  }
-
-  // Update the main thread.
-  auto threads =
-      kernel_state_->object_table()->GetObjectsByType<kernel::XThread>();
-  for (auto thread : threads) {
-    if (thread->main_thread()) {
-      main_thread_ = thread;
-      break;
+  if (cmd.starts_with("save_mem@")) {
+    const auto spec = xendroid::ParseXsavCommandSpec(cmd);
+    if (spec.valid && xe::logging::GetFrameNumber() < spec.entry_frame) {
+      return;
     }
   }
+  last_xsav_cmd_ = cmd;
+  xsav_cmd_queue_.push_back(cmd);
+  xsav_cmd_cv_.notify_one();
+}
 
-  Resume();
+void Emulator::XsavWorkerLoop() {
+  xe::threading::set_name("XSAV Worker");
+  while (true) {
+    std::string raw_cmd;
+    {
+      std::unique_lock<std::mutex> lock(xsav_cmd_mutex_);
+      while (!xsav_cmd_stop_ && xsav_cmd_queue_.empty()) {
+        if (xsav_paused_) {
+          xsav_cmd_cv_.wait_for(lock, std::chrono::milliseconds(50), [this]() {
+            return xsav_cmd_stop_ || !xsav_cmd_queue_.empty();
+          });
+#if defined(__ANDROID__)
+          if (!xsav_cmd_stop_ && xsav_cmd_queue_.empty()) {
+            char xsav_cmd_value[PROP_VALUE_MAX] = {};
+            const int len = __system_property_get("debug.xendroid.xsav_cmd",
+                                                  xsav_cmd_value);
+            const std::string polled =
+                len > 0 ? std::string(xsav_cmd_value) : std::string();
+            if (polled.empty()) {
+              last_xsav_cmd_.clear();
+            } else if (polled != last_xsav_cmd_) {
+              last_xsav_cmd_ = polled;
+              xsav_cmd_queue_.push_back(polled);
+            }
+          }
+#endif
+        } else {
+          xsav_cmd_cv_.wait(lock, [this]() {
+            return xsav_cmd_stop_ || !xsav_cmd_queue_.empty();
+          });
+        }
+      }
+      if (xsav_cmd_stop_ && xsav_cmd_queue_.empty()) {
+        break;
+      }
+      raw_cmd = std::move(xsav_cmd_queue_.front());
+      xsav_cmd_queue_.erase(xsav_cmd_queue_.begin());
+    }
 
-  restore_fence_.Signal();
-  restoring_ = false;
+    const xendroid::XsavCommandSpec spec =
+        xendroid::ParseXsavCommandSpec(raw_cmd);
+    if (!spec.valid) {
+      XELOGW("XDROID-XSAV: invalid cmd '{}'", raw_cmd);
+      continue;
+    }
 
-  return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = false;
+    const char* status_word = "failed";
+    const char* op_name = "unknown";
+    std::filesystem::path resolved_path;
+
+    switch (spec.kind) {
+      case xendroid::XsavCommandKind::kSaveMem:
+        op_name = "save_mem";
+        ok = SaveToMemory();
+        status_word = ok ? "saved" : "failed";
+        break;
+      case xendroid::XsavCommandKind::kRestoreMem:
+        op_name = "restore_mem";
+        ok = RestoreFromMemory();
+        if (ok && xsav_paused_) {
+          Resume();
+          xsav_paused_ = false;
+        }
+        status_word = ok ? "restored" : "failed";
+        break;
+      case xendroid::XsavCommandKind::kSaveFile:
+        op_name = "save_file";
+        if (xendroid::ResolveSafeXsavPath(storage_root_, spec.path,
+                                          resolved_path)) {
+          ok = SaveToFile(resolved_path);
+        }
+        status_word = ok ? "saved" : "failed";
+        break;
+      case xendroid::XsavCommandKind::kRestoreFile:
+        op_name = "restore_file";
+        if (xendroid::ResolveSafeXsavPath(storage_root_, spec.path,
+                                          resolved_path)) {
+          ok = RestoreFromFile(resolved_path);
+        }
+        if (ok && xsav_paused_) {
+          Resume();
+          xsav_paused_ = false;
+        }
+        status_word = ok ? "restored" : "failed";
+        break;
+      case xendroid::XsavCommandKind::kPause:
+        op_name = "pause";
+        Pause();
+        xsav_paused_ = true;
+        ok = true;
+        status_word = "paused";
+        break;
+      case xendroid::XsavCommandKind::kResume:
+        op_name = "resume";
+        if (xsav_paused_ || paused_.load(std::memory_order_acquire)) {
+          Resume();
+          xsav_paused_ = false;
+        }
+        ok = true;
+        status_word = "resumed";
+        break;
+      case xendroid::XsavCommandKind::kNone:
+      default:
+        break;
+    }
+
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    const size_t mem_bytes = xsav_slots_.PrimarySize();
+    XELOGI("XDROID-XSAV: {} op={} bytes={} elapsed_ms={:.2f} frame={} nonce={}",
+           status_word, op_name, mem_bytes, elapsed_ms,
+           xe::logging::GetFrameNumber(), spec.nonce);
+    xe::FlushLog();
+  }
 }
 
 void Emulator::RelaunchTitle(const std::string& host_path,
@@ -2615,15 +3133,45 @@ bool Emulator::ExceptionCallback(Exception* ex) {
 
 void Emulator::WaitUntilExit() {
   while (true) {
-    if (main_thread_) {
-      // Use wait_handle() rather than thread(): a fiber-backed main thread has
-      // no host thread, only an exit event.
-      xe::threading::Wait(main_thread_->wait_handle(), false);
+    kernel::object_ref<kernel::XThread> waited_thread;
+    uint64_t wait_epoch = 0;
+    {
+      std::lock_guard<std::mutex> lock(exit_wait_mutex_);
+      waited_thread = main_thread_;
+      wait_epoch = restore_epoch_;
+      if (waited_thread) {
+        in_main_wait_ = true;
+      }
+    }
+    if (waited_thread) {
+      xe::threading::WaitHandle* handles[2] = {waited_thread->wait_handle(),
+                                               restore_wake_event_.get()};
+      const size_t count = handles[1] ? 2 : 1;
+      xe::threading::WaitAny(handles, count, false);
+      waited_thread.reset();
+      {
+        std::lock_guard<std::mutex> lock(exit_wait_mutex_);
+        in_main_wait_ = false;
+      }
+      exit_wait_cv_.notify_all();
     }
 
-    if (restoring_) {
-      restore_fence_.Wait();
-    } else if (relaunching_) {
+    bool should_continue_after_restore = false;
+    {
+      std::unique_lock<std::mutex> lock(exit_wait_mutex_);
+      if (restoring_.load(std::memory_order_acquire) ||
+          restore_epoch_ != wait_epoch) {
+        exit_wait_cv_.wait(lock, [this]() {
+          return !restoring_.load(std::memory_order_acquire);
+        });
+        should_continue_after_restore = (main_thread_ != nullptr);
+      }
+    }
+    if (should_continue_after_restore) {
+      continue;
+    }
+
+    if (relaunching_) {
       // RelaunchTitle is running on another thread - wait for it to finish
       // and set the new main_thread_, then loop back to wait on it.
       while (relaunching_) {

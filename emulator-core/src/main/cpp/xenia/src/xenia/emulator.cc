@@ -2179,10 +2179,9 @@ void Emulator::EnqueueXsavCommand(const char* raw_cmd) {
   if (cmd == last_xsav_cmd_) {
     return;
   }
-  if (cmd.starts_with("save_mem@") || cmd.starts_with("pause@")) {
+  if (cmd.starts_with("save_mem@")) {
     const auto spec = xendroid::ParseXsavCommandSpec(cmd);
-    if (spec.valid && spec.entry_frame > 0 &&
-        xe::logging::GetFrameNumber() < spec.entry_frame) {
+    if (spec.valid && xe::logging::GetFrameNumber() < spec.entry_frame) {
       return;
     }
   }

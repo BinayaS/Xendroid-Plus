@@ -1,4 +1,5 @@
 #include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -52,11 +53,13 @@ using xe::kernel::FilterAliveTids;
 using xe::kernel::GuestCpuTidRegistry;
 
 std::string ReadSourceText(const std::filesystem::path& path) {
-  std::ifstream in(path);
+  std::ifstream in(path, std::ios::binary);
   WAVE2_CHECK(in.good());
   std::ostringstream ss;
   ss << in.rdbuf();
-  return ss.str();
+  std::string out = ss.str();
+  out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+  return out;
 }
 
 // --- Block A: Deferred Resolve Clear Folding ---

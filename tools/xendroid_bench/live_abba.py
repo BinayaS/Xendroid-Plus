@@ -516,6 +516,7 @@ def run_live_abba_adb(
     ref_entry_png = out_dir / "ref_entry.png"
     ref_end_png = out_dir / "ref_end.png"
     restore_file_status: str | None = None
+    xsav_paused = False
 
     try:
         # 1. Strict pre-clean thermal gate (gpu0_c <= 35 C) while app is cool/idle.

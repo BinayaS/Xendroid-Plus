@@ -1429,8 +1429,10 @@ bool VulkanCommandProcessor::Restore(ByteStream* stream) {
     return false;
   }
   const bool uploaded = render_target_cache_->RestoreEdramSnapshot(snapshot);
-  return EndSubmission(true) && AwaitAllQueueOperationsCompletion() &&
-         !device_lost_ && uploaded;
+  const bool ok = EndSubmission(true) && AwaitAllQueueOperationsCompletion() &&
+                  !device_lost_ && uploaded;
+  ResetVkFrameSyncStatsAfterResume();
+  return ok;
 }
 
 void VulkanCommandProcessor::InvalidateGpuMemory() {
@@ -3188,6 +3190,37 @@ void VulkanCommandProcessor::OnPause() {
     device_lost_ = true;
     graphics_system_->OnHostGpuLossFromAnyThread(true);
   }
+}
+
+void VulkanCommandProcessor::ResetVkFrameSyncStatsAfterResume() {
+  // Reap already-signaled submissions first so pre-pause submit->fence waits
+  // and GPU gaps are discarded before clearing accumulators.
+  CheckSubmissionCompletionAndDeviceLoss(0);
+  vk_frame_sync_stats_ = VkFrameSyncStats();
+  vk_submit_times_.clear();
+  frame_timestamp_prev_end_ = 0;
+  pass_bucket_stats_.clear();
+  resolve_bucket_stats_.clear();
+  pass_ts_dropped_ = 0;
+  if (!submission_open_) {
+    resolve_ts_count_ = 0;
+    pass_ts_count_ = 0;
+  }
+  async_worker_replay_ns_.store(0, std::memory_order_relaxed);
+  for (AwaitSite& site : await_sites) {
+    site = AwaitSite();
+  }
+  for (BarrierSite& site : barrier_sites) {
+    site = BarrierSite();
+  }
+  for (BarrierStages& stage : barrier_stages) {
+    stage = BarrierStages();
+  }
+}
+
+void VulkanCommandProcessor::OnResume() {
+  CommandProcessor::OnResume();
+  ResetVkFrameSyncStatsAfterResume();
 }
 
 void VulkanCommandProcessor::ShutdownContext() {

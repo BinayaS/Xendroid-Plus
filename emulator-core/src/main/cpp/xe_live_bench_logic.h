@@ -301,4 +301,87 @@ constexpr XsavEdramScalePolicy EvaluateXsavEdramScalePolicy(
   return {true, nullptr};
 }
 
+// Pure-logic model of CommandProcessor::FrameStatsEndSwap() +
+// VulkanCommandProcessor VkFrameSync 1-second reporting windows across pause /
+// XSAV restore boundaries (Melhoria B1).
+struct FrameStatsWindowSample {
+  bool emitted = false;
+  uint64_t frames = 0;
+  uint64_t interval_samples = 0;
+  double interval_avg_ms = 0.0;
+  double interval_max_ms = 0.0;
+  uint64_t long_intervals[3] = {};
+};
+
+struct GpuFrameWindowAccumulator {
+  uint64_t frames = 0;
+  uint64_t interval_ns = 0;
+  uint64_t interval_samples = 0;
+  uint64_t interval_max_ns = 0;
+  uint64_t long_intervals[3] = {};
+  uint64_t last_swap_ns = 0;
+  uint64_t last_report_ns = 0;
+
+  void ResetAfterResume() { *this = GpuFrameWindowAccumulator{}; }
+
+  FrameStatsWindowSample OnSwap(uint64_t now_ns) {
+    FrameStatsWindowSample out{};
+    ++frames;
+    if (last_swap_ns && now_ns >= last_swap_ns) {
+      const uint64_t interval = now_ns - last_swap_ns;
+      interval_ns += interval;
+      ++interval_samples;
+      if (interval > interval_max_ns) {
+        interval_max_ns = interval;
+      }
+      long_intervals[0] += uint64_t(interval > 37000000ull);
+      long_intervals[1] += uint64_t(interval > 50000000ull);
+      long_intervals[2] += uint64_t(interval > 70000000ull);
+    }
+    last_swap_ns = now_ns;
+    if (!last_report_ns) {
+      last_report_ns = now_ns;
+    } else if (now_ns >= last_report_ns &&
+               now_ns - last_report_ns >= 1000000000ull && frames) {
+      const double iv_denom =
+          static_cast<double>(interval_samples ? interval_samples : frames);
+      out.emitted = true;
+      out.frames = frames;
+      out.interval_samples = interval_samples;
+      out.interval_avg_ms = interval_ns / iv_denom / 1e6;
+      out.interval_max_ms = interval_max_ns / 1e6;
+      out.long_intervals[0] = long_intervals[0];
+      out.long_intervals[1] = long_intervals[1];
+      out.long_intervals[2] = long_intervals[2];
+      const uint64_t keep_swap = last_swap_ns;
+      *this = GpuFrameWindowAccumulator{};
+      last_swap_ns = keep_swap;
+      last_report_ns = now_ns;
+    }
+    return out;
+  }
+};
+
+struct VkFrameSyncWindowTracker {
+  uint64_t frames = 0;
+  uint64_t last_report_ns = 0;
+
+  void ResetAfterResume() { *this = VkFrameSyncWindowTracker{}; }
+
+  bool OnSwap(uint64_t now_ns, uint64_t& out_frames) {
+    ++frames;
+    if (!last_report_ns) {
+      last_report_ns = now_ns;
+      return false;
+    }
+    if (now_ns >= last_report_ns && now_ns - last_report_ns >= 1000000000ull) {
+      out_frames = frames;
+      frames = 0;
+      last_report_ns = now_ns;
+      return true;
+    }
+    return false;
+  }
+};
+
 }  // namespace xendroid

@@ -505,6 +505,87 @@ void TestXsavEdramScalePolicy() {
   assert(invalid_zero.reject_reason != nullptr);
 }
 
+void TestFrameStatsResetAfterPauseAndRestore() {
+  constexpr uint64_t kFrameNs = 33'333'333ull;  // 30 FPS
+  constexpr uint64_t kPauseNs = 22'031'100'000ull;  // 22.031s thermal cool pause
+
+  xendroid::GpuFrameWindowAccumulator gpu_acc;
+  xendroid::VkFrameSyncWindowTracker vk_acc;
+  uint64_t t = 1'000'000'000ull;
+
+  // 1. Steady-state execution: 2 consecutive 1-second windows stay aligned and
+  // preserve exact 33.33 ms avg/max without bias.
+  int gpu_reports = 0;
+  int vk_reports = 0;
+  xendroid::FrameStatsWindowSample last_gpu{};
+  uint64_t last_vk_frames = 0;
+  for (int i = 0; i < 65; ++i) {
+    const auto g = gpu_acc.OnSwap(t);
+    uint64_t vf = 0;
+    const bool v = vk_acc.OnSwap(t, vf);
+    assert(g.emitted == v);
+    if (g.emitted) {
+      ++gpu_reports;
+      ++vk_reports;
+      last_gpu = g;
+      last_vk_frames = vf;
+      assert(g.frames == vf);
+      assert(std::fabs(g.interval_avg_ms - 33.333333) < 0.01);
+      assert(std::fabs(g.interval_max_ms - 33.333333) < 0.01);
+      assert(g.long_intervals[0] == 0 && g.long_intervals[1] == 0 &&
+             g.long_intervals[2] == 0);
+    }
+    t += kFrameNs;
+  }
+  assert(gpu_reports == 2 && vk_reports == 2);
+  // Steady-state 2nd window has interval_samples == frames (identical to
+  // pre-change normal execution).
+  assert(last_gpu.interval_samples == last_gpu.frames);
+  assert(last_vk_frames == last_gpu.frames);
+
+  // 2. Run 10 frames mid-window, pause for 22.031 seconds, resume with reset.
+  for (int i = 0; i < 10; ++i) {
+    gpu_acc.OnSwap(t);
+    uint64_t vf = 0;
+    vk_acc.OnSwap(t, vf);
+    t += kFrameNs;
+  }
+  t += kPauseNs;
+  gpu_acc.ResetAfterResume();
+  vk_acc.ResetAfterResume();
+
+  // First post-resume swap re-anchors both windows simultaneously without
+  // emitting a poisoned 22031.1ms report.
+  const auto first_g = gpu_acc.OnSwap(t);
+  uint64_t first_vf = 0;
+  const bool first_v = vk_acc.OnSwap(t, first_vf);
+  assert(!first_g.emitted && !first_v);
+  t += kFrameNs;
+
+  // Next ~30 frames complete the 1st post-resume window: aligned GpuFrame and
+  // VkFrameSync, zero pause leakage, unbiased 33.33 ms avg & max.
+  int post_gpu_reports = 0;
+  int post_vk_reports = 0;
+  for (int i = 0; i < 35; ++i) {
+    const auto g = gpu_acc.OnSwap(t);
+    uint64_t vf = 0;
+    const bool v = vk_acc.OnSwap(t, vf);
+    assert(g.emitted == v);
+    if (g.emitted) {
+      ++post_gpu_reports;
+      ++post_vk_reports;
+      assert(g.frames == vf);
+      assert(g.interval_samples == g.frames - 1);
+      assert(std::fabs(g.interval_avg_ms - 33.333333) < 0.01);
+      assert(std::fabs(g.interval_max_ms - 33.333333) < 0.01);
+      assert(g.long_intervals[0] == 0 && g.long_intervals[1] == 0 &&
+             g.long_intervals[2] == 0);
+    }
+    t += kFrameNs;
+  }
+  assert(post_gpu_reports == 1 && post_vk_reports == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -516,6 +597,7 @@ int main() {
   TestLiveBenchAndXsavLogic();
   TestWave7Onda3Xsav20xRestoreInvariants();
   TestXsavEdramScalePolicy();
+  TestFrameStatsResetAfterPauseAndRestore();
   std::printf("bench_tools_logic_test: ok\n");
   return 0;
 }

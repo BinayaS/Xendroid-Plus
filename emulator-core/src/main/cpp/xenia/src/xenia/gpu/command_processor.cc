@@ -972,6 +972,7 @@ void CommandProcessor::FrameStatsEndSwap(uint64_t begin_ns) {
   if (s.last_swap_ns) {
     const uint64_t interval = now - s.last_swap_ns;
     s.interval_ns += interval;
+    s.interval_samples++;
     s.interval_max_ns = std::max(s.interval_max_ns, interval);
     s.long_intervals[0] += uint64_t(interval > 37000000);
     s.long_intervals[1] += uint64_t(interval > 50000000);
@@ -982,12 +983,14 @@ void CommandProcessor::FrameStatsEndSwap(uint64_t begin_ns) {
     s.last_report_ns = now;
   } else if (now - s.last_report_ns >= 1000000000ull && s.frames) {
     const double f = static_cast<double>(s.frames);
+    const double iv_denom =
+        static_cast<double>(s.interval_samples ? s.interval_samples : s.frames);
     XELOGI(
         "GpuFrame: {} frames, interval avg={:.1f}ms max={:.1f}ms | per frame: "
         "exec={:.1f}ms draws={:.0f} draw={:.1f}ms swap={:.1f}ms "
         "stall={:.1f}ms | wait_reg_mem unmet={:.1f} waited={:.1f}ms | "
         "intervals >37ms={} >50ms={} >70ms={}",
-        s.frames, s.interval_ns / f / 1e6, s.interval_max_ns / 1e6,
+        s.frames, s.interval_ns / iv_denom / 1e6, s.interval_max_ns / 1e6,
         s.exec_ns / f / 1e6, s.draws / f, s.draw_ns / f / 1e6,
         s.swap_ns / f / 1e6, s.stall_ns / f / 1e6, s.wait_reg_mem_unmet / f,
         s.wait_reg_mem_ns / f / 1e6, s.long_intervals[0], s.long_intervals[1],
@@ -998,6 +1001,15 @@ void CommandProcessor::FrameStatsEndSwap(uint64_t begin_ns) {
     s.last_report_ns = now;
   }
 }
+
+void CommandProcessor::ResetFrameStatsAfterResume() {
+  frame_time_stats_ = FrameTimeStats();
+  frame_hint_wait_ns_ = 0;
+  frame_hint_last_swap_ns_ = 0;
+  cpu_hint_last_swap_ns_.store(0, std::memory_order_relaxed);
+}
+
+void CommandProcessor::OnResume() { ResetFrameStatsAfterResume(); }
 
 namespace {
 #if defined(__ANDROID__)
@@ -1933,6 +1945,7 @@ void CommandProcessor::Pause() {
     // Event, not thread Suspend(): a Resume() landing before the worker
     // suspends would be lost forever; an early event Set() is remembered.
     threading::Wait(pause_resume_event_.get(), false);
+    OnResume();
   });
 
   fence.Wait();
@@ -2040,6 +2053,7 @@ bool CommandProcessor::Restore(ByteStream* stream) {
   ib_call_depth_ = 0;
   recent_packets_read_ = 0;
   InvalidatePm4IbCache();
+  ResetFrameStatsAfterResume();
 
   return true;
 }

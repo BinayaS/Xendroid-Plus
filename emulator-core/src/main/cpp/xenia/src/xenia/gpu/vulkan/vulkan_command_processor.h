@@ -1374,6 +1374,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   bool SetupContext() override;
   void ShutdownContext() override;
   void OnPause() override;
+  void OnResume() override;
+  void ResetVkFrameSyncStatsAfterResume();
   XE_FORCEINLINE
   void WriteRegister(uint32_t index, uint32_t value) override;
   XE_FORCEINLINE

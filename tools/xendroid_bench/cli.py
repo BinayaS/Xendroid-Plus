@@ -233,6 +233,19 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--min-crop-ssim", type=float, default=0.90)
     la.add_argument("--use-xsav", action="store_true", help="Reset to XSAV v2 memory checkpoint before every ABBA block.")
     la.add_argument("--entry-frame", type=int, help="Arm the save at this swap frame (e.g. 4595 for GTA IV).")
+    la.add_argument(
+        "--no-deterministic-capture",
+        dest="deterministic_capture",
+        action="store_false",
+        default=True,
+        help="Disable on-device pause_on_mark freeze during post-restore +1 screenshot capture.",
+    )
+    la.add_argument(
+        "--capture-end-tick",
+        type=int,
+        default=None,
+        help="Deterministically freeze on-device at relative tick +N (e.g. 300) via pause@+N to capture end-of-block screenshot.",
+    )
     la.add_argument("--pad-script", type=pathlib.Path, default=None)
     la.add_argument("--settle-s", type=float, default=5.0)
     la.add_argument("--analyze-log", type=pathlib.Path, default=None, help="Offline dry-run: parse an existing xe.log with XDROID-BENCH-LIVE markers.")
@@ -775,6 +788,8 @@ def main(argv: list[str] | None = None) -> int:
             min_crop_ssim=args.min_crop_ssim,
             use_xsav=args.use_xsav,
             entry_frame=args.entry_frame,
+            deterministic_capture=args.deterministic_capture,
+            capture_end_tick=args.capture_end_tick,
             pad_script_path=args.pad_script,
             settle_s=args.settle_s,
         )

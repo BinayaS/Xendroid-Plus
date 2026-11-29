@@ -36,12 +36,13 @@ struct LiveBenchMarkSpec {
   uint32_t block = 0;
   std::string phase;
   std::string nonce;
+  bool pause_on_mark = false;
   bool valid = false;
 };
 
 // Parses:
-// - Colon form: `"arm:block:phase"` or `"arm:block:phase#nonce"`
-// - KV form: `"arm=opt,block=1,phase=begin#nonce"` or `"phase=begin arm=opt block=1"`
+// - Colon form: `"arm:block:phase"`, `"arm:block:phase:pause"`, with optional `#nonce`
+// - KV form: `"arm=opt,block=1,phase=begin[,pause_on_mark=1]#nonce"`
 inline LiveBenchMarkSpec ParseLiveBenchMarkSpec(std::string_view raw) {
   LiveBenchMarkSpec out;
   if (raw.empty()) {
@@ -87,13 +88,15 @@ inline LiveBenchMarkSpec ParseLiveBenchMarkSpec(std::string_view raw) {
         if (ec == std::errc{} && end == v.data() + v.size()) {
           has_block = true;
         }
+      } else if (k == "pause_on_mark" || k == "pause") {
+        out.pause_on_mark = ParseLiveBenchFlag(v);
       }
     }
     out.valid = !out.arm.empty() && !out.phase.empty() && has_block;
     return out;
   }
 
-  // Colon form: arm:block:phase
+  // Colon form: arm:block:phase[:pause]
   const size_t c1 = raw.find(':');
   if (c1 == std::string_view::npos || c1 == 0) {
     return out;
@@ -104,9 +107,15 @@ inline LiveBenchMarkSpec ParseLiveBenchMarkSpec(std::string_view raw) {
   }
   const std::string_view arm = raw.substr(0, c1);
   const std::string_view blk_sv = raw.substr(c1 + 1, c2 - (c1 + 1));
-  const std::string_view phase = raw.substr(c2 + 1);
-  if (phase.find(':') != std::string_view::npos) {
-    return out;
+  std::string_view phase = raw.substr(c2 + 1);
+  const size_t c3 = phase.find(':');
+  if (c3 != std::string_view::npos) {
+    const std::string_view flag = phase.substr(c3 + 1);
+    phase = phase.substr(0, c3);
+    if (phase.empty() || flag != "pause") {
+      return out;
+    }
+    out.pause_on_mark = true;
   }
   auto [end, ec] = std::from_chars(blk_sv.data(), blk_sv.data() + blk_sv.size(),
                                    out.block);
@@ -164,14 +173,18 @@ struct XsavCommandSpec {
   std::string path;
   std::string nonce;
   uint32_t entry_frame = 0;
+  bool has_frame_target = false;
+  bool relative_frame = false;
   bool valid = false;
 };
 
 // Parses:
-//   save_mem[#nonce]
+//   save_mem[@<frame>][#nonce]
 //   restore_mem[#nonce]
 //   save_file:<relpath>[#nonce]
 //   restore_file:<relpath>[#nonce]
+//   pause[@<frame>|@+<delta>][#nonce]
+//   resume[#nonce]
 inline XsavCommandSpec ParseXsavCommandSpec(std::string_view raw) {
   XsavCommandSpec out;
   while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
@@ -191,9 +204,11 @@ inline XsavCommandSpec ParseXsavCommandSpec(std::string_view raw) {
   if (raw == "save_mem" || raw.starts_with("save_mem@")) {
     if (raw != "save_mem") {
       const auto frame = raw.substr(9);
+      if (frame.empty()) return out;
       auto [end, ec] = std::from_chars(frame.data(), frame.data() + frame.size(),
                                        out.entry_frame);
       if (ec != std::errc{} || end != frame.data() + frame.size()) return out;
+      out.has_frame_target = true;
     }
     out.kind = XsavCommandKind::kSaveMem;
     out.valid = true;
@@ -204,7 +219,21 @@ inline XsavCommandSpec ParseXsavCommandSpec(std::string_view raw) {
     out.valid = true;
     return out;
   }
-  if (raw == "pause") {
+  if (raw == "pause" || raw.starts_with("pause@")) {
+    if (raw != "pause") {
+      std::string_view target = raw.substr(6);
+      if (target.empty()) return out;
+      if (target.front() == '+') {
+        out.relative_frame = true;
+        target.remove_prefix(1);
+        if (target.empty()) return out;
+      }
+      auto [end, ec] = std::from_chars(target.data(),
+                                       target.data() + target.size(),
+                                       out.entry_frame);
+      if (ec != std::errc{} || end != target.data() + target.size()) return out;
+      out.has_frame_target = true;
+    }
     out.kind = XsavCommandKind::kPause;
     out.valid = true;
     return out;
@@ -233,6 +262,92 @@ inline XsavCommandSpec ParseXsavCommandSpec(std::string_view raw) {
     return out;
   }
   return out;
+}
+
+inline bool ShouldTriggerFramedPause(const XsavCommandSpec& spec,
+                                     uint32_t abs_frame,
+                                     uint64_t rel_tick) noexcept {
+  if (!spec.valid || spec.kind != XsavCommandKind::kPause) {
+    return false;
+  }
+  if (!spec.has_frame_target) {
+    return true;
+  }
+  if (spec.relative_frame) {
+    return rel_tick >= uint64_t(spec.entry_frame);
+  }
+  return abs_frame >= spec.entry_frame;
+}
+
+inline std::string FormatImmediatePauseCommand(std::string_view nonce) {
+  if (nonce.empty()) {
+    return "pause";
+  }
+  std::string out = "pause#";
+  out.append(nonce.data(), nonce.size());
+  return out;
+}
+
+inline std::string FormatMarkPauseNonce(std::string_view mark_nonce) {
+  if (mark_nonce.empty()) {
+    return "mark";
+  }
+  std::string out = "mark_";
+  out.append(mark_nonce.data(), mark_nonce.size());
+  return out;
+}
+
+// Pure-logic swap-boundary gate for deterministic pause@<frame> and
+// pause@+<delta> commands (Melhoria B2). Holds framed pause commands until the
+// exact target swap, then dispatches the ORIGINAL raw string ONCE so
+// Emulator::XsavWorkerLoop's property dedup (polled == last_xsav_cmd_) stays
+// exact while paused with zero re-execution.
+class FramedPauseGate {
+ public:
+  struct Decision {
+    bool dispatch = false;
+    std::string command;
+  };
+
+  Decision Evaluate(std::string_view raw_cmd, uint32_t abs_frame,
+                    uint64_t rel_tick) {
+    if (raw_cmd.empty()) {
+      last_dispatched_framed_.clear();
+      return {true, {}};
+    }
+    const XsavCommandSpec spec = ParseXsavCommandSpec(raw_cmd);
+    if (spec.valid && spec.kind == XsavCommandKind::kPause &&
+        spec.has_frame_target) {
+      if (raw_cmd == last_dispatched_framed_) {
+        return {false, {}};
+      }
+      if (!ShouldTriggerFramedPause(spec, abs_frame, rel_tick)) {
+        return {false, {}};
+      }
+      last_dispatched_framed_ = std::string(raw_cmd);
+      return {true, last_dispatched_framed_};
+    }
+    last_dispatched_framed_.clear();
+    return {true, std::string(raw_cmd)};
+  }
+
+  void Reset() { last_dispatched_framed_.clear(); }
+
+ private:
+  std::string last_dispatched_framed_;
+};
+
+// Pure-logic release condition for deterministic on-swap pause_on_mark freeze
+// (Melhoria B2): releases immediately when bench_mark changes, when the command
+// processor has pending CallInThread work (Pause/Shutdown), when the worker
+// stops, or when the safety timeout elapses.
+inline bool ShouldReleaseMarkPause(std::string_view latched_mark,
+                                   std::string_view current_mark,
+                                   bool has_pending_fns, bool worker_running,
+                                   uint64_t elapsed_ms,
+                                   uint64_t timeout_ms = 15000ull) noexcept {
+  return !worker_running || has_pending_fns || current_mark != latched_mark ||
+         elapsed_ms >= timeout_ms;
 }
 
 inline bool ResolveSafeXsavPath(const std::filesystem::path& storage_root,

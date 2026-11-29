@@ -420,6 +420,18 @@ inline std::atomic<CheckpointResetCallback>& pad_checkpoint_reset_callback() {
   static std::atomic<CheckpointResetCallback> v{nullptr};
   return v;
 }
+// Checkpoint-relative swap tick origin written by PadScriptResetForCheckpoint()
+// and read by VulkanCommandProcessor::IssueSwap() for framed pause@+<delta>.
+inline std::atomic<uint64_t>& pad_checkpoint_tick_origin() {
+  static std::atomic<uint64_t> v{0};
+  return v;
+}
+// Monotonic counter incremented when a live bench marker requests deterministic
+// on-swap freeze (pause_on_mark), read by VulkanCommandProcessor::IssueSwap().
+inline std::atomic<uint64_t>& bench_mark_pause_generation() {
+  static std::atomic<uint64_t> v{0};
+  return v;
+}
 }  // namespace internal
 
 // Per-frame guest frame times for run summaries: 1 ms buckets, the last one holds

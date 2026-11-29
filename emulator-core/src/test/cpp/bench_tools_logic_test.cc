@@ -586,6 +586,84 @@ void TestFrameStatsResetAfterPauseAndRestore() {
   assert(post_gpu_reports == 1 && post_vk_reports == 1);
 }
 
+void TestDeterministicCapturePauseOnMarkAndFramedPause() {
+  // 1. LiveBenchMarkSpec pause_on_mark (colon 4th token and KV forms).
+  auto m_colon =
+      xendroid::ParseLiveBenchMarkSpec("opt:2:restore_begin:pause#n42");
+  assert(m_colon.valid && m_colon.arm == "opt" && m_colon.block == 2 &&
+         m_colon.phase == "restore_begin" && m_colon.pause_on_mark &&
+         m_colon.nonce == "n42");
+  auto m_kv = xendroid::ParseLiveBenchMarkSpec(
+      "arm=base,block=0,phase=end,pause_on_mark=1#n99");
+  assert(m_kv.valid && m_kv.arm == "base" && m_kv.block == 0 &&
+         m_kv.phase == "end" && m_kv.pause_on_mark && m_kv.nonce == "n99");
+  auto m_no = xendroid::ParseLiveBenchMarkSpec("opt:2:restore_begin#n42");
+  assert(m_no.valid && !m_no.pause_on_mark);
+  // Reject bogus 4th token.
+  assert(!xendroid::ParseLiveBenchMarkSpec("opt:2:begin:bogus#n1").valid);
+
+  // 2. XsavCommandSpec pause@<frame> and pause@+<delta>.
+  auto p_abs = xendroid::ParseXsavCommandSpec("pause@4596#a1");
+  assert(p_abs.valid && p_abs.kind == xendroid::XsavCommandKind::kPause &&
+         p_abs.has_frame_target && !p_abs.relative_frame &&
+         p_abs.entry_frame == 4596 && p_abs.nonce == "a1");
+  assert(!xendroid::ShouldTriggerFramedPause(p_abs, 4595, 100));
+  assert(xendroid::ShouldTriggerFramedPause(p_abs, 4596, 100));
+
+  auto p_rel = xendroid::ParseXsavCommandSpec("pause@+300#r300");
+  assert(p_rel.valid && p_rel.kind == xendroid::XsavCommandKind::kPause &&
+         p_rel.has_frame_target && p_rel.relative_frame &&
+         p_rel.entry_frame == 300 && p_rel.nonce == "r300");
+  assert(!xendroid::ShouldTriggerFramedPause(p_rel, 9999, 299));
+  assert(xendroid::ShouldTriggerFramedPause(p_rel, 1, 300));
+
+  assert(!xendroid::ParseXsavCommandSpec("pause@").valid);
+  assert(!xendroid::ParseXsavCommandSpec("pause@+").valid);
+  assert(!xendroid::ParseXsavCommandSpec("pause@abc").valid);
+  assert(xendroid::FormatImmediatePauseCommand("n1") == "pause#n1");
+  assert(xendroid::FormatImmediatePauseCommand("") == "pause");
+  assert(xendroid::FormatMarkPauseNonce("ab12") == "mark_ab12");
+  assert(xendroid::FormatMarkPauseNonce("") == "mark");
+
+  // 3. FramedPauseGate: holds until exact tick 300, dispatches original string
+  // ONCE (so Emulator::XsavWorkerLoop dedup matches while paused), then clears
+  // on non-framed command (resume / restore_mem).
+  xendroid::FramedPauseGate gate;
+  auto d1 = gate.Evaluate("pause@+300#e1", 4895, 299);
+  assert(!d1.dispatch);
+  auto d2 = gate.Evaluate("pause@+300#e1", 4896, 300);
+  assert(d2.dispatch && d2.command == "pause@+300#e1");
+  // Subsequent polls while property still holds "pause@+300#e1" must NOT
+  // re-dispatch.
+  auto d3 = gate.Evaluate("pause@+300#e1", 4897, 301);
+  assert(!d3.dispatch);
+  // New command passes through and resets gate.
+  auto d4 = gate.Evaluate("resume#r2", 4897, 301);
+  assert(d4.dispatch && d4.command == "resume#r2");
+  // Next block's framed pause with new nonce arms cleanly.
+  auto d5 = gate.Evaluate("pause@+300#e2", 4600, 1);
+  assert(!d5.dispatch);
+  auto d6 = gate.Evaluate("pause@+300#e2", 4899, 300);
+  assert(d6.dispatch && d6.command == "pause@+300#e2");
+
+  // 4. ShouldReleaseMarkPause: holds while latched and active, wakes on change,
+  // pending Pause()/Shutdown() fn, worker stop, or timeout.
+  assert(!xendroid::ShouldReleaseMarkPause("opt:0:restore_begin:pause#n1",
+                                           "opt:0:restore_begin:pause#n1",
+                                           false, true, 120));
+  assert(xendroid::ShouldReleaseMarkPause("opt:0:restore_begin:pause#n1", "",
+                                          false, true, 120));
+  assert(xendroid::ShouldReleaseMarkPause("opt:0:restore_begin:pause#n1",
+                                          "opt:0:restore_begin:pause#n1", true,
+                                          true, 10));
+  assert(xendroid::ShouldReleaseMarkPause("opt:0:restore_begin:pause#n1",
+                                          "opt:0:restore_begin:pause#n1", false,
+                                          false, 10));
+  assert(xendroid::ShouldReleaseMarkPause("opt:0:restore_begin:pause#n1",
+                                          "opt:0:restore_begin:pause#n1", false,
+                                          true, 15000));
+}
+
 }  // namespace
 
 int main() {
@@ -598,6 +676,7 @@ int main() {
   TestWave7Onda3Xsav20xRestoreInvariants();
   TestXsavEdramScalePolicy();
   TestFrameStatsResetAfterPauseAndRestore();
+  TestDeterministicCapturePauseOnMarkAndFramedPause();
   std::printf("bench_tools_logic_test: ok\n");
   return 0;
 }

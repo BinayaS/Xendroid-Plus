@@ -1095,6 +1095,136 @@ class XendroidBenchTests(unittest.TestCase):
         self.assertEqual(dev.adb, "/other/adb")
         self.assertEqual(dev.prefix, ["/other/adb", "-s", "192.168.1.10:5555"])
 
+    def test_live_abba_deterministic_capture_plus1_and_plus300(self) -> None:
+        from xendroid_bench import cli, live_abba
+
+        parser = cli.build_parser()
+        cli_args = parser.parse_args(
+            [
+                "live-abba",
+                "--arms",
+                "base:debug.xendroid.foo=0;opt:debug.xendroid.foo=1",
+                "--use-xsav",
+                "--capture-end-tick",
+                "300",
+            ]
+        )
+        self.assertTrue(cli_args.deterministic_capture)
+        self.assertEqual(cli_args.capture_end_tick, 300)
+        cli_no_det = parser.parse_args(
+            ["live-abba", "--arms", "base:a=0;opt:a=1", "--no-deterministic-capture"]
+        )
+        self.assertFalse(cli_no_det.deterministic_capture)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "det_out"
+            events_order: list[str] = []
+            props_set: list[tuple[str, str]] = []
+            fake_log: list[str] = []
+            cur_arm = "base"
+            cur_blk = 0
+
+            def _record_prop(k: str, v: str) -> None:
+                nonlocal cur_arm, cur_blk
+                props_set.append((k, v))
+                events_order.append(f"prop:{k}={v}")
+                if k == "debug.xendroid.bench_mark" and v:
+                    arm_p, blk_s, rest = v.split(":", 2)
+                    cur_arm = arm_p
+                    cur_blk = int(blk_s)
+                    phase_p, nonce_p = rest.split("#", 1)
+                    if phase_p == "end":
+                        fake_log.append(
+                            f"i> XDROID-BENCH-LIVE: phase=end arm={cur_arm} block={cur_blk} tick=301 frame=4896 draws=2900 nonce={nonce_p}"
+                        )
+                elif k == "debug.xendroid.xsav_cmd" and v:
+                    op_p, nonce_p = v.split("#", 1)
+                    if op_p.startswith("save_mem"):
+                        fake_log.append(f"i> XDROID-XSAV: saved op=save_mem bytes=1000 elapsed_ms=400.0 frame=4595 nonce={nonce_p}")
+                    elif op_p == "pause" or op_p.startswith("pause@+"):
+                        fake_log.append(f"i> XDROID-XSAV: paused op=pause bytes=1000 elapsed_ms=8.0 frame=4895 nonce={nonce_p}")
+                    elif op_p == "resume":
+                        fake_log.append(f"i> XDROID-XSAV: resumed op=resume bytes=1000 elapsed_ms=4.0 frame=4895 nonce={nonce_p}")
+                    elif op_p == "restore_mem":
+                        fake_log.append(f"i> XDROID-XSAV: restored op=restore_mem bytes=1000 elapsed_ms=850.0 frame=4595 nonce={nonce_p}")
+                        fake_log.append(
+                            f"i> XDROID-BENCH-LIVE: phase=begin arm={cur_arm} block={cur_blk} tick=1 frame=4596 draws=2900 pause_on_mark=1 nonce={nonce_p}"
+                        )
+                        iv = 28.0 if cur_arm == "opt" else 33.0
+                        for _ in range(10):
+                            fake_log.append(
+                                f"i> GpuFrame: 30 frames, interval avg={iv:.1f}ms max=34.0ms | per frame: exec=4.0ms draws=2900 draw=3.0ms swap=0.4ms stall=1.0ms"
+                            )
+
+            def _fake_shell_cmd(cmd: str, **_kw: object) -> str:
+                if "wc -l" in cmd:
+                    return "0\n"
+                if cmd.startswith("tail -n +"):
+                    start = int(cmd.split("tail -n +", 1)[1].split(" ", 1)[0]) - 1
+                    return "\n".join(fake_log[start:]) + ("\n" if fake_log[start:] else "")
+                return ""
+
+            def _fake_screencap(p: pathlib.Path) -> None:
+                events_order.append(f"screencap:{pathlib.Path(p).name}")
+                pathlib.Path(p).write_bytes(b"png")
+
+            with mock.patch("xendroid_bench.live_abba.AdbDevice") as dev_cls, mock.patch(
+                "xendroid_bench.live_abba.compare_images",
+                return_value={"crop_ssim": 0.992, "passed": True},
+            ), mock.patch("xendroid_bench.live_abba.time.sleep", return_value=None):
+                inst = dev_cls.return_value
+                inst.storage_root.return_value = "/sdcard/x"
+                inst.suppress_notifications.return_value = {"zen_mode": "0"}
+                inst.wait_cooldown.return_value = {"cooled": True, "gpu0_c": 33.0}
+                inst.read_thermal_state.return_value = {"gpu0_c": 33.0}
+                inst.set_prop.side_effect = _record_prop
+                inst.screencap.side_effect = _fake_screencap
+                inst.shell.side_effect = _fake_shell_cmd
+                inst.run.side_effect = lambda _args, **_kw: "\n".join(fake_log) + "\n"
+                res = live_abba.run_live_abba_adb(
+                    serial="dev1",
+                    adb_bin="adb",
+                    package="xendroid.compose.fork",
+                    arms_spec="base:debug.xendroid.a=0;opt:debug.xendroid.a=1",
+                    out_dir=out_dir,
+                    rounds=1,
+                    block_s=10.5,
+                    transient_drop_s=1.5,
+                    use_xsav=True,
+                    deterministic_capture=True,
+                    capture_end_tick=300,
+                )
+
+            self.assertEqual(res["verdict"], "PASS")
+            # Verify pause_on_mark was used for post-restore +1 freeze and cleared after screencap.
+            self.assertTrue(
+                any(k == "debug.xendroid.bench_mark" and ":restore_begin:pause#" in v for k, v in props_set)
+            )
+            self.assertTrue(
+                any(k == "debug.xendroid.xsav_cmd" and v.startswith("pause@+300#") for k, v in props_set)
+            )
+            # Verify ref_entry.png was captured AFTER initial pause (never while running).
+            pause_idx = next(i for i, e in enumerate(events_order) if e.startswith("prop:debug.xendroid.xsav_cmd=pause#"))
+            ref_idx = events_order.index("screencap:ref_entry.png")
+            self.assertLess(pause_idx, ref_idx)
+            # Verify entry screencap happens BEFORE unfreezing bench_mark="" and end screencap uses pause@+300.
+            entry0_idx = events_order.index("screencap:block_00_base_entry.png")
+            unfreeze0_idx = next(i for i in range(entry0_idx, len(events_order)) if events_order[i] == "prop:debug.xendroid.bench_mark=")
+            self.assertLess(entry0_idx, unfreeze0_idx)
+            for blk_sum in res["details"]["blocks"]:
+                self.assertAlmostEqual(float(blk_sum["crop_ssim"]), 0.992, places=3)
+                self.assertAlmostEqual(float(blk_sum["end_crop_ssim"]), 0.992, places=3)
+            # Negative test: low end_crop_ssim rejects the pair.
+            bad_meta = {
+                b["block"]: {"gpu0_c": 33.0, "crop_ssim": 0.99, "end_crop_ssim": 0.70 if b["block"] == 1 else 0.99}
+                for b in res["details"]["blocks"]
+            }
+            reparsed = live_abba.parse_live_abba_log(
+                "\n".join(fake_log), block_metadata=bad_meta, min_crop_ssim=0.90
+            )
+            self.assertEqual(reparsed["rejected_pairs"], 1)
+            self.assertTrue(any("end_crop_ssim=" in r for r in reparsed["pairs"][0]["rejection_reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

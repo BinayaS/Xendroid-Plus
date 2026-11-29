@@ -202,10 +202,23 @@ void EmitBenchMarkIfChanged(std::string_view raw) {
   const uint32_t frame = xe::logging::GetFrameNumber();
   const uint32_t draws =
       xe::internal::last_frame_draw_count().load(std::memory_order_relaxed);
-  XELOGI("{} nonce={}", FormatLiveBenchMarker(
-             m.phase == "restore_begin" ? "begin" : m.phase,
-             m.arm, m.block, tick, frame, draws), m.nonce);
-  xe::FlushLog();
+  if (m.pause_on_mark) {
+    XELOGI("{} pause_on_mark=1 nonce={}",
+           FormatLiveBenchMarker(
+               m.phase == "restore_begin" ? "begin" : m.phase, m.arm, m.block,
+               tick, frame, draws),
+           m.nonce);
+    xe::FlushLog();
+    xe::internal::bench_mark_pause_generation().fetch_add(
+        1, std::memory_order_acq_rel);
+  } else {
+    XELOGI("{} nonce={}",
+           FormatLiveBenchMarker(
+               m.phase == "restore_begin" ? "begin" : m.phase, m.arm, m.block,
+               tick, frame, draws),
+           m.nonce);
+    xe::FlushLog();
+  }
 }
 
 void BenchMarkPropCallback(const char* value) {
@@ -323,9 +336,26 @@ void RunScriptThread(std::vector<PadScriptCommand> commands) {
             const uint32_t draws =
                 xe::internal::last_frame_draw_count().load(
                     std::memory_order_relaxed);
-            XELOGI("{}", FormatLiveBenchMarker(
-                             m.phase, m.arm, m.block, CurrentTick(),
-                             xe::logging::GetFrameNumber(), draws));
+            if (m.pause_on_mark) {
+              XELOGI("{} pause_on_mark=1 nonce={}",
+                     FormatLiveBenchMarker(m.phase, m.arm, m.block,
+                                           CurrentTick(),
+                                           xe::logging::GetFrameNumber(),
+                                           draws),
+                     m.nonce);
+              xe::FlushLog();
+              if (auto xsav_cb = xe::internal::xsav_live_callback().load(
+                      std::memory_order_acquire)) {
+                const std::string pause_cmd = FormatImmediatePauseCommand(
+                    FormatMarkPauseNonce(m.nonce));
+                xsav_cb(pause_cmd.c_str());
+              }
+            } else {
+              XELOGI("{}", FormatLiveBenchMarker(
+                               m.phase, m.arm, m.block, CurrentTick(),
+                               xe::logging::GetFrameNumber(), draws));
+              xe::FlushLog();
+            }
             break;
           }
         }
@@ -596,6 +626,8 @@ void PadScriptResetForCheckpoint(std::string_view opt_spec) {
 
   const uint64_t new_origin = RawCurrentTick();
   g_tick_origin.store(new_origin, std::memory_order_release);
+  xe::internal::pad_checkpoint_tick_origin().store(new_origin,
+                                                   std::memory_order_release);
   XELOGI("XDROID-PAD checkpoint-reset origin_raw_tick={} tick=0", new_origin);
 
   const std::string spec_to_run = !opt_spec.empty()

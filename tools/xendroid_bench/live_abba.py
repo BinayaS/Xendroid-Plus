@@ -261,6 +261,7 @@ def parse_live_abba_log(
         bmeta = meta_map.get(blk_id, {})
         gpu0_c = bmeta.get("gpu0_c")
         crop_ssim = bmeta.get("crop_ssim")
+        end_crop_ssim = bmeta.get("end_crop_ssim")
         entry_draws = bmeta.get("entry_draws", rec["entry_draws"])
         block_reasons: list[str] = []
         if rec["end_frame"] is None:
@@ -273,6 +274,11 @@ def parse_live_abba_log(
             block_reasons.append("missing_crop_ssim")
         elif crop_ssim < min_crop_ssim:
             block_reasons.append(f"crop_ssim={crop_ssim:.4f}<{min_crop_ssim:.4f}")
+        if end_crop_ssim is not None:
+            if not isinstance(end_crop_ssim, (int, float)) or not math.isfinite(end_crop_ssim):
+                block_reasons.append("invalid_end_crop_ssim")
+            elif end_crop_ssim < min_crop_ssim:
+                block_reasons.append(f"end_crop_ssim={end_crop_ssim:.4f}<{min_crop_ssim:.4f}")
         if not fps_samples:
             block_reasons.append("no_gpuframe_samples")
 
@@ -290,6 +296,7 @@ def parse_live_abba_log(
                 "n_vk_clean": len(vk_clean),
                 "gpu0_c": gpu0_c,
                 "crop_ssim": crop_ssim,
+                "end_crop_ssim": end_crop_ssim,
                 "guest_fps_med": round(summarize_samples(fps_samples)["median"], 3)
                 if fps_samples
                 else 0.0,
@@ -443,6 +450,8 @@ def run_live_abba_adb(
     min_crop_ssim: float = 0.90,
     use_xsav: bool = False,
     entry_frame: int | None = None,
+    deterministic_capture: bool = True,
+    capture_end_tick: int | None = None,
     pad_script_path: pathlib.Path | None = None,
     settle_s: float = 5.0,
     cooldown_timeout_s: int = 300,
@@ -456,6 +465,8 @@ def run_live_abba_adb(
     schedule = build_abba_schedule(arm_a, arm_b, rounds=rounds)
     if entry_frame is not None and (not use_xsav or entry_frame < 0):
         raise ValueError("--entry-frame requires --use-xsav and a nonnegative frame")
+    if capture_end_tick is not None and (not use_xsav or capture_end_tick <= 0):
+        raise ValueError("--capture-end-tick requires --use-xsav and a positive tick")
     if not 10 <= block_s <= 12 or not 1 <= transient_drop_s <= 2:
         raise ValueError("live ABBA requires 10–12 s blocks with 1–2 s discarded")
     if not 0 < max_start_gpu0_c <= 35:
@@ -467,6 +478,7 @@ def run_live_abba_adb(
     saved_notif = dev.suppress_notifications()
     block_metadata: dict[int, dict[str, Any]] = {}
     ref_entry_png = out_dir / "ref_entry.png"
+    ref_end_png = out_dir / "ref_end.png"
 
     try:
         # 1. Strict pre-clean thermal gate (gpu0_c <= 35 C) while app is cool/idle.
@@ -567,7 +579,6 @@ def run_live_abba_adb(
                     "metrics": {},
                     "details": {},
                 }
-            dev.screencap(ref_entry_png)
             if not _pause_for_cool():
                 return {
                     "verdict": "FAIL",
@@ -575,6 +586,7 @@ def run_live_abba_adb(
                     "metrics": {},
                     "details": {},
                 }
+            dev.screencap(ref_entry_png)
 
         for idx, item in enumerate(schedule):
             blk = int(item["block"])
@@ -596,8 +608,14 @@ def run_live_abba_adb(
                         "metrics": {}, "details": {"thermal": blk_therm}}
             for prop_name, prop_val in arm_props[arm].items():
                 dev.set_prop(prop_name, prop_val)
+            mark_paused_entry = False
             if use_xsav:
-                dev.set_prop("debug.xendroid.bench_mark", f"{arm}:{blk}:restore_begin#{nonce}")
+                mark_paused_entry = bool(deterministic_capture)
+                pause_suffix = ":pause" if mark_paused_entry else ""
+                dev.set_prop(
+                    "debug.xendroid.bench_mark",
+                    f"{arm}:{blk}:restore_begin{pause_suffix}#{nonce}",
+                )
                 dev.set_prop("debug.xendroid.xsav_cmd", f"restore_mem#{nonce}")
                 rest_m, log_cursor = _wait_for_log_match(
                     dev,
@@ -626,14 +644,15 @@ def run_live_abba_adb(
             if began is None:
                 return {"verdict": "FAIL", "summary": f"Block {blk}: begin marker timed out",
                         "metrics": {}, "details": {}}
-            end_time = time.monotonic() + block_s
 
             # Thermal reading at block start + visual crop_ssim check on post-restore swap.
+            # When mark_paused_entry is active, the device holds frame +1 pixel-exact
+            # on SurfaceFlinger until debug.xendroid.bench_mark is cleared below.
             blk_crop_ssim: float | None = None
             entry_png = out_dir / f"block_{blk:02d}_{arm}_entry.png"
             dev.screencap(entry_png)
             if entry_png.is_file():
-                if blk == 0 and not use_xsav:
+                if blk == 0 and (not use_xsav or mark_paused_entry):
                     ref_entry_png.write_bytes(entry_png.read_bytes())
                 cmp_entry = compare_images(
                     ref_entry_png,
@@ -645,16 +664,84 @@ def run_live_abba_adb(
             elif ref_entry_png.is_file():
                 blk_crop_ssim = 0.0
 
+            if mark_paused_entry:
+                # Release deterministic +1 frame freeze and start clean block timer.
+                dev.set_prop("debug.xendroid.bench_mark", "")
+
+            end_time = time.monotonic() + block_s
             block_metadata[blk] = {
                 "gpu0_c": blk_therm.get("gpu0_c"),
                 "crop_ssim": blk_crop_ssim,
             }
 
-            time.sleep(max(0.0, end_time - time.monotonic()))
-            dev.set_prop("debug.xendroid.bench_mark", f"{arm}:{blk}:end#{nonce}")
-            ended, log_cursor = _wait_for_log_match(
-                dev, log_remote, re.compile(rf"XDROID-BENCH-LIVE: phase=end .*?\bnonce={nonce}\b"),
-                start_line=log_cursor, timeout_s=5.0)
+            if capture_end_tick is not None:
+                # Deterministic +N (e.g. +300) capture: arm on-device tick freeze
+                # so screencap captures the exact tick without Wi-Fi timing jitter.
+                end_pause_nonce = f"end{blk}_{nonce}"
+                dev.set_prop(
+                    "debug.xendroid.xsav_cmd",
+                    f"pause@+{capture_end_tick}#{end_pause_nonce}",
+                )
+                pm, log_cursor = _wait_for_log_match(
+                    dev,
+                    log_remote,
+                    re.compile(rf"XDROID-XSAV:\s*paused\b.*\bnonce={end_pause_nonce}\b"),
+                    start_line=log_cursor,
+                    timeout_s=max(30.0, block_s * 3.0),
+                )
+                if pm is None:
+                    return {
+                        "verdict": "FAIL",
+                        "summary": f"Block {blk}: deterministic pause@+{capture_end_tick} timed out",
+                        "metrics": {},
+                        "details": {},
+                    }
+                xsav_paused = True
+                end_png = out_dir / f"block_{blk:02d}_{arm}_end.png"
+                dev.screencap(end_png)
+                end_crop_ssim: float | None = None
+                if end_png.is_file():
+                    if blk == 0:
+                        ref_end_png.write_bytes(end_png.read_bytes())
+                    cmp_end = compare_images(
+                        ref_end_png,
+                        end_png,
+                        metric="crop_ssim",
+                        ssim_threshold=min_crop_ssim,
+                    )
+                    end_crop_ssim = cmp_end.get("crop_ssim")
+                elif ref_end_png.is_file():
+                    end_crop_ssim = 0.0
+                block_metadata[blk]["end_crop_ssim"] = end_crop_ssim
+
+                pre_end_cursor = log_cursor
+                dev.set_prop("debug.xendroid.bench_mark", f"{arm}:{blk}:end#{nonce}")
+                if not _resume_if_paused():
+                    return {
+                        "verdict": "FAIL",
+                        "summary": f"Block {blk}: resume after end capture timed out",
+                        "metrics": {},
+                        "details": {},
+                    }
+                ended, end_cursor = _wait_for_log_match(
+                    dev,
+                    log_remote,
+                    re.compile(rf"XDROID-BENCH-LIVE: phase=end .*?\bnonce={nonce}\b"),
+                    start_line=pre_end_cursor,
+                    timeout_s=5.0,
+                )
+                log_cursor = max(log_cursor, end_cursor)
+            else:
+                time.sleep(max(0.0, end_time - time.monotonic()))
+                dev.set_prop("debug.xendroid.bench_mark", f"{arm}:{blk}:end#{nonce}")
+                ended, log_cursor = _wait_for_log_match(
+                    dev,
+                    log_remote,
+                    re.compile(rf"XDROID-BENCH-LIVE: phase=end .*?\bnonce={nonce}\b"),
+                    start_line=log_cursor,
+                    timeout_s=5.0,
+                )
+
             if ended is None:
                 return {"verdict": "FAIL", "summary": f"Block {blk}: end marker timed out",
                         "metrics": {}, "details": {}}

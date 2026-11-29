@@ -6042,19 +6042,68 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   PollAsyncSubmitWorkerProperties();
 #if defined(__ANDROID__)
   {
+    static xendroid::FramedPauseGate framed_pause_gate;
     char bench_mark_value[PROP_VALUE_MAX] = {};
     const int bench_mark_len =
         __system_property_get("debug.xendroid.bench_mark", bench_mark_value);
+    const std::string_view mark_sv =
+        bench_mark_len > 0 ? std::string_view(bench_mark_value)
+                           : std::string_view();
+    const uint64_t mark_pause_gen_before =
+        xe::internal::bench_mark_pause_generation().load(
+            std::memory_order_acquire);
     if (auto cb = xe::internal::bench_mark_live_callback().load(
             std::memory_order_acquire)) {
       cb(bench_mark_len > 0 ? bench_mark_value : "");
+    }
+    if (xe::internal::bench_mark_pause_generation().load(
+            std::memory_order_acquire) != mark_pause_gen_before) {
+      // Deterministic on-swap freeze for pause_on_mark (Melhoria B2): holds
+      // the presented frame pixel-exact while host captures a screenshot over
+      // Wi-Fi, waking immediately if bench_mark changes, Pause()/Shutdown()
+      // queues pending work, or the 15s safety timeout expires.
+      const auto freeze_start = std::chrono::steady_clock::now();
+      while (true) {
+        char cur_mark[PROP_VALUE_MAX] = {};
+        const int cur_len =
+            __system_property_get("debug.xendroid.bench_mark", cur_mark);
+        const std::string_view cur_sv =
+            cur_len > 0 ? std::string_view(cur_mark) : std::string_view();
+        const uint64_t elapsed_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - freeze_start)
+                .count());
+        if (xendroid::ShouldReleaseMarkPause(
+                mark_sv, cur_sv,
+                has_pending_fns_.load(std::memory_order_acquire),
+                worker_running_.load(std::memory_order_acquire), elapsed_ms)) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+      OnResume();
     }
     char xsav_cmd_value[PROP_VALUE_MAX] = {};
     const int xsav_cmd_len =
         __system_property_get("debug.xendroid.xsav_cmd", xsav_cmd_value);
     if (auto cb = xe::internal::xsav_live_callback().load(
             std::memory_order_acquire)) {
-      cb(xsav_cmd_len > 0 ? xsav_cmd_value : "");
+      const uint32_t abs_frame = xe::logging::GetFrameNumber();
+      const uint64_t raw_swaps =
+          xe::internal::source_issue_total().load(std::memory_order_acquire);
+      const uint64_t raw_tick = raw_swaps ? raw_swaps : uint64_t(abs_frame);
+      const uint64_t tick_origin =
+          xe::internal::pad_checkpoint_tick_origin().load(
+              std::memory_order_acquire);
+      const uint64_t rel_tick =
+          raw_tick >= tick_origin ? (raw_tick - tick_origin) : 0;
+      const auto decision = framed_pause_gate.Evaluate(
+          xsav_cmd_len > 0 ? std::string_view(xsav_cmd_value)
+                           : std::string_view(),
+          abs_frame, rel_tick);
+      if (decision.dispatch) {
+        cb(decision.command.c_str());
+      }
     }
   }
 #endif

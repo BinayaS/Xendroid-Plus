@@ -1359,6 +1359,117 @@ class XendroidBenchTests(unittest.TestCase):
         self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_mem@4595#") for k, v in props_bad))
         self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_file:gta4/entry.xsav#") for k, v in props_bad))
 
+    def test_perfetto_smp_contention_sql_and_selinux_command(self) -> None:
+        pbtx = perfetto_pipeline.build_pbtx_config(package="xendroid.compose.fork", duration_s=15)
+        self.assertIn('ftrace_events: "sched/sched_switch"', pbtx)
+        self.assertIn('ftrace_events: "sched/sched_waking"', pbtx)
+        cmd = perfetto_pipeline.build_selinux_safe_perfetto_cmd(
+            "/data/local/tmp/cfg.pbtx", "/data/misc/perfetto-traces/out.pftrace"
+        )
+        self.assertEqual(
+            cmd,
+            "cat '/data/local/tmp/cfg.pbtx' | perfetto --txt -c - -o '/data/misc/perfetto-traces/out.pftrace'",
+        )
+
+        # Execute real PerfettoSQL SMP queries against SQLite-backed TraceProcessor mock.
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE process (upid INTEGER, name TEXT)")
+            conn.execute("CREATE TABLE thread (utid INTEGER, upid INTEGER, tid INTEGER, name TEXT)")
+            conn.execute(
+                "CREATE TABLE actual_frame_timeline_slice "
+                "(upid INTEGER, layer_name TEXT, ts INTEGER, dur INTEGER, jank_type TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE sched_slice (utid INTEGER, cpu INTEGER, ts INTEGER, dur INTEGER, end_state TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE thread_state (utid INTEGER, ts INTEGER, dur INTEGER, state TEXT)"
+            )
+            conn.execute("INSERT INTO process VALUES (1, 'xendroid.compose.fork')")
+            conn.execute("INSERT INTO thread VALUES (10, 1, 1010, 'GPU Commands')")
+            conn.execute("INSERT INTO thread VALUES (11, 1, 1011, 'GPU Submit')")
+            conn.execute("INSERT INTO thread VALUES (12, 1, 1012, 'GuestCPU0')")
+            conn.execute("INSERT INTO thread VALUES (13, 1, 1013, 'GuestCPU1')")
+
+            for i in range(60):
+                conn.execute(
+                    "INSERT INTO actual_frame_timeline_slice VALUES (?, ?, ?, ?, ?)",
+                    (1, "SurfaceView[xendroid.compose.fork/EmulatorHostActivity]#0", i * 33_333_333, 20_000_000, "None"),
+                )
+            # GPU Commands: 80ms on CPU7 (3 preemptions) + 20ms on CPU6 -> 80% CPU7 residency
+            conn.execute("INSERT INTO sched_slice VALUES (10, 7, 1000, 50000000, 'R')")
+            conn.execute("INSERT INTO sched_slice VALUES (10, 7, 60000000, 20000000, 'R+')")
+            conn.execute("INSERT INTO sched_slice VALUES (10, 7, 90000000, 10000000, 'R')")
+            conn.execute("INSERT INTO sched_slice VALUES (10, 6, 110000000, 20000000, 'S')")
+            # GPU Submit: 30ms on CPU6 + 10ms on CPU7 -> 25% CPU7 residency
+            conn.execute("INSERT INTO sched_slice VALUES (11, 6, 1000, 30000000, 'S')")
+            conn.execute("INSERT INTO sched_slice VALUES (11, 7, 40000000, 10000000, 'S')")
+            # GuestCPU0 & GuestCPU1 contending on CPU7 (60ms + 40ms on CPU7, 100ms on CPU5)
+            conn.execute("INSERT INTO sched_slice VALUES (12, 7, 51000000, 60000000, 'R')")
+            conn.execute("INSERT INTO sched_slice VALUES (12, 5, 120000000, 100000000, 'S')")
+            conn.execute("INSERT INTO sched_slice VALUES (13, 7, 130000000, 40000000, 'S')")
+
+            # thread_state runnable/preempted wait latency
+            conn.execute("INSERT INTO thread_state VALUES (10, 1000, 100000000, 'Running')")
+            conn.execute("INSERT INTO thread_state VALUES (10, 51000000, 12000000, 'R+')")
+            conn.execute("INSERT INTO thread_state VALUES (10, 81000000, 8000000, 'R')")
+            conn.execute("INSERT INTO thread_state VALUES (11, 1000, 40000000, 'Running')")
+            conn.execute("INSERT INTO thread_state VALUES (11, 41000000, 2000000, 'R')")
+            conn.execute("INSERT INTO thread_state VALUES (12, 1000, 160000000, 'Running')")
+            conn.execute("INSERT INTO thread_state VALUES (12, 161000000, 10000000, 'R+')")
+            conn.commit()
+
+            class _SqlRow:
+                def __init__(self, d: dict[str, object]) -> None:
+                    self.__dict__.update(d)
+
+            class _FakeTP:
+                def __init__(self, trace: str, config: object = None) -> None:
+                    pass
+
+                def query(self, sql: str):
+                    cur = conn.execute(sql)
+                    cols = [c[0] for c in cur.description]
+                    return [_SqlRow(dict(zip(cols, r))) for r in cur.fetchall()]
+
+                def close(self) -> None:
+                    pass
+
+            fake_tp_mod = types.SimpleNamespace(TraceProcessor=_FakeTP, TraceProcessorConfig=lambda **kw: kw)
+            fake_pkg = types.SimpleNamespace(trace_processor=fake_tp_mod)
+            with tempfile.TemporaryDirectory() as tmp:
+                trace_p = pathlib.Path(tmp) / "smp.pftrace"
+                trace_p.write_bytes(b"trace")
+                with mock.patch.dict(sys.modules, {"perfetto": fake_pkg, "perfetto.trace_processor": fake_tp_mod}):
+                    pf = perfetto_pipeline.analyze_pftrace(trace_p, package="xendroid.compose.fork")
+
+            smp = pf["smp_contention"]
+            self.assertTrue(smp["available"])
+            self.assertEqual(smp["prime_cpu"], 7)
+            self.assertTrue(smp["cpu7_contention_detected"])
+            self.assertAlmostEqual(smp["cpu7_total_running_ms"], 190.0, places=2)
+            gpu_cmd = smp["threads"]["GPU Commands"]
+            self.assertAlmostEqual(gpu_cmd["total_running_ms"], 100.0, places=2)
+            self.assertAlmostEqual(gpu_cmd["cpu7_running_ms"], 80.0, places=2)
+            self.assertAlmostEqual(gpu_cmd["cpu7_residency_pct"], 80.0, places=2)
+            self.assertEqual(gpu_cmd["preemptions"], 3)
+            self.assertEqual(gpu_cmd["cpu7_preemptions"], 3)
+            self.assertAlmostEqual(gpu_cmd["runnable_ms"], 20.0, places=2)
+            self.assertEqual(gpu_cmd["runnable_preempted_count"], 1)
+            self.assertAlmostEqual(gpu_cmd["max_runnable_ms"], 12.0, places=2)
+            self.assertAlmostEqual(gpu_cmd["contention_ratio_pct"], 16.67, places=2)
+            gpu_sub = smp["threads"]["GPU Submit"]
+            self.assertAlmostEqual(gpu_sub["cpu7_residency_pct"], 25.0, places=2)
+            guest_agg = smp["guest_cpu_aggregate"]
+            self.assertEqual(guest_agg["thread_count"], 2)
+            self.assertAlmostEqual(guest_agg["cpu7_running_ms"], 100.0, places=2)
+            self.assertAlmostEqual(guest_agg["cpu7_residency_pct"], 50.0, places=2)
+            top_names = [row["thread"] for row in smp["cpu7_top_threads"]]
+            self.assertEqual(top_names[:3], ["GPU Commands", "GuestCPU0", "GuestCPU1"])
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

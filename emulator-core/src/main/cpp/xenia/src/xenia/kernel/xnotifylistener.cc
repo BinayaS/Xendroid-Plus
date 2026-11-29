@@ -96,9 +96,12 @@ bool XNotifyListener::DequeueNotification(XNotificationID id,
 }
 
 bool XNotifyListener::Save(ByteStream* stream) {
-  SaveObject(stream);
+  if (!SaveObject(stream)) {
+    return false;
+  }
 
   stream->Write(mask_);
+  stream->Write(is_system_);
   stream->Write(max_version_);
   stream->Write(notifications_.size());
   for (const auto& [key, notification] : notifications_) {
@@ -126,6 +129,9 @@ object_ref<XNotifyListener> XNotifyListener::Restore(KernelState* kernel_state,
     const XNotificationID id = stream->Read<uint32_t>();
     const uint32_t data = stream->Read<uint32_t>();
     notify->notifications_[QueueKey(id)] = {id, data};
+  }
+  if (!notify->notifications_.empty() && notify->wait_handle_) {
+    notify->wait_handle_->Set();
   }
 
   return object_ref<XNotifyListener>(notify);

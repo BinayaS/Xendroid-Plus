@@ -50,6 +50,9 @@ class XmaDecoder {
   bool is_paused() const { return paused_.load(std::memory_order_acquire); }
   void Pause();
   void Resume();
+  bool Save(ByteStream* stream);
+  bool Restore(ByteStream* stream);
+  void RebindHostThreadHandle(kernel::KernelState* kernel_state);
 
   void SignalWork() {
     if (work_event_) {

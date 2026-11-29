@@ -1028,6 +1028,11 @@ bool AudioSystem::Save(ByteStream* stream) {
     stream->Write(client.wrapped_callback_arg);
   }
 
+  if (xma_decoder_) {
+    if (!xma_decoder_->Save(stream)) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1035,6 +1040,12 @@ bool AudioSystem::Restore(ByteStream* stream) {
   if (stream->Read<uint32_t>() != kAudioSaveSignature) {
     XELOGE("AudioSystem::Restore - Invalid magic value!");
     return false;
+  }
+
+  for (size_t i = 0; i < kMaximumClientCount; ++i) {
+    if (clients_[i].in_use) {
+      UnregisterClient(i);
+    }
   }
 
   uint32_t num_clients = stream->Read<uint32_t>();
@@ -1086,7 +1097,22 @@ bool AudioSystem::Restore(ByteStream* stream) {
     client.driver = driver;
   }
 
+  if (xma_decoder_) {
+    if (!xma_decoder_->Restore(stream)) {
+      return false;
+    }
+  }
+
   return true;
+}
+
+void AudioSystem::RebindHostThreadHandle(kernel::KernelState* kernel_state) {
+  if (kernel_state && worker_thread_) {
+    kernel_state->RebindHostThreadHandle(worker_thread_.get());
+  }
+  if (xma_decoder_) {
+    xma_decoder_->RebindHostThreadHandle(kernel_state);
+  }
 }
 
 void AudioSystem::Pause() {

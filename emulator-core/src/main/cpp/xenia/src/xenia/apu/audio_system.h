@@ -216,6 +216,7 @@ class AudioSystem {
 
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
+  void RebindHostThreadHandle(kernel::KernelState* kernel_state);
 
   bool is_paused() const { return pause_state_.IsPaused(); }
   AudioPauseState pause_state() const { return pause_state_.state(); }

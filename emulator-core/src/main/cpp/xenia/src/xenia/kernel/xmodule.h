@@ -89,6 +89,11 @@ class XModule : public XObject {
                                      ByteStream* stream);
 
  protected:
+  explicit XModule(ModuleType module_type)
+      : XObject(kObjectType),
+        module_type_(module_type),
+        processor_module_(nullptr),
+        hmodule_ptr_(0) {}
   void OnLoad();
   void OnUnload();
 

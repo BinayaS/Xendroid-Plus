@@ -36,6 +36,10 @@ namespace a64 {
 class A64CodeCache;
 
 typedef void* (*HostToGuestThunk)(void* target, void* arg0, void* arg1);
+typedef void (*HostToGuestResumeThunk)(void* context, const void* saved_stack,
+                                       size_t saved_stack_size,
+                                       uint32_t g2h_kind,
+                                       uint64_t old_host_to_guest_sp);
 typedef void* (*GuestToHostThunk)(void* target, void* arg0, void* arg1);
 typedef void (*ResolveFunctionThunk)();
 // Host entry to a stwcx. helper, returns 1 if the store landed. The value is
@@ -76,6 +80,8 @@ struct A64BackendStackpoint {
   // Guest lr at the prolog, which a dynamic code return matches against.
   unsigned guest_return_address_;
 };
+static_assert(sizeof(A64BackendStackpoint) == 16);
+static_assert(offsetof(A64BackendStackpoint, host_stack_) == 0);
 
 // The guest return address host code enters guest code with.
 constexpr uint32_t kHostReturnAddress = 0xBCBCBCBC;
@@ -180,6 +186,11 @@ struct A64BackendContext {
   unsigned int host_return_stackpoint_depth;
   uint64_t host_return_stack;
   uint64_t host_return_address;
+  // Pure-JIT stack span boundaries for cooperative fiber XSAV capture/restore.
+  uint64_t host_to_guest_sp;
+  uint64_t guest_to_host_sp;
+  uint32_t guest_to_host_kind;
+  uint32_t host_to_guest_nest_depth;
 };
 // Lives in the bytes that cpu/thread_state.cc allocates before each
 // PPCContext.
@@ -207,6 +218,9 @@ class A64Backend : public Backend {
   std::string name() const override { return "a64"; }
 
   HostToGuestThunk host_to_guest_thunk() const { return host_to_guest_thunk_; }
+  HostToGuestResumeThunk host_to_guest_resume_thunk() const {
+    return host_to_guest_resume_thunk_;
+  }
   GuestToHostThunk guest_to_host_thunk() const { return guest_to_host_thunk_; }
   // Without the q4-q31 save, for CallExtern where no float or vector value is
   // live across the call.
@@ -251,6 +265,17 @@ class A64Backend : public Backend {
   void InitializeBackendContext(void* ctx) override;
   void DeinitializeBackendContext(void* ctx) override;
   void PrepareForReentry(void* ctx) override;
+  bool Save(ByteStream* stream) override;
+  bool Restore(ByteStream* stream) override;
+  bool SaveThreadContext(ByteStream* stream, void* ctx) override;
+  bool RestoreThreadContext(ByteStream* stream, void* ctx) override;
+  uint32_t HostToGuestNestDepth(void* ctx) const override;
+  bool CapturePureJitStack(void* ctx, std::vector<uint8_t>& out_stack,
+                           uint32_t& out_g2h_kind,
+                           uint64_t& out_old_h2g_sp) const override;
+  void ResumePureJitStack(void* ctx, const void* saved_stack,
+                          size_t saved_stack_size, uint32_t g2h_kind,
+                          uint64_t old_h2g_sp) override;
   void InvalidateDynamicCalls(uint32_t start, uint32_t end) override;
   static A64BackendStackpoint* AllocStackpoints();
   void* CreateStackpointState() override;
@@ -306,6 +331,7 @@ class A64Backend : public Backend {
   uintptr_t emitter_data_ = 0;
 
   HostToGuestThunk host_to_guest_thunk_ = nullptr;
+  HostToGuestResumeThunk host_to_guest_resume_thunk_ = nullptr;
   GuestToHostThunk guest_to_host_thunk_ = nullptr;
   GuestToHostThunk guest_to_host_thunk_no_vec_ = nullptr;
   ResolveFunctionThunk resolve_function_thunk_ = nullptr;

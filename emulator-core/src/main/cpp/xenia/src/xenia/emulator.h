@@ -124,6 +124,7 @@ inline std::vector<std::filesystem::path> CollectSiblingDiscCandidates(
 #include "xenia/apu/audio_media_player.h"
 #include "xenia/base/delegate.h"
 #include "xenia/base/exception_handler.h"
+#include "xenia/base/threading.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/game_info_database.h"
 #include "xenia/kernel/util/xlast.h"
@@ -160,6 +161,7 @@ class Window;
 namespace xe {
 
 constexpr fourcc_t kEmulatorSaveSignature = make_fourcc("XSAV");
+constexpr uint32_t kEmulatorSaveVersion = 2;
 static constexpr std::string_view kDefaultGameSymbolicLink = "GAME:";
 static constexpr std::string_view kDefaultPartitionSymbolicLink = "D:";
 static constexpr std::string_view kDefaultUpdateSymbolicLink = "UPDATE:";
@@ -454,8 +456,14 @@ class Emulator {
   void Pause();
   void Resume();
   bool is_paused() const { return paused_; }
+  bool SaveToStream(ByteStream* stream);
+  bool RestoreFromStream(ByteStream* stream);
+  bool SaveToMemory();
+  bool RestoreFromMemory();
+  bool has_in_memory_save() const { return !in_memory_xsav_.empty(); }
   bool SaveToFile(const std::filesystem::path& path);
   bool RestoreFromFile(const std::filesystem::path& path);
+  void EnqueueXsavCommand(const char* raw_cmd);
 
   // Full in-process relaunch: terminates threads, Shutdown(), Setup(),
   // then launches with new params. Must be called from a non-guest thread.
@@ -618,9 +626,28 @@ class Emulator {
   std::unique_ptr<kernel::util::GameInfoDatabase> game_info_database_;
 
   std::atomic<bool> paused_;
-  bool restoring_;
+  std::atomic<bool> restoring_{false};
   bool relaunching_ = false;
   threading::Fence restore_fence_;  // Fired on restore finish.
+  std::unique_ptr<threading::Event> restore_wake_event_;
+  std::mutex exit_wait_mutex_;
+  std::condition_variable exit_wait_cv_;
+  bool in_main_wait_ = false;
+  uint64_t restore_epoch_ = 0;
+
+  void StartXsavWorker();
+  void StopXsavWorker();
+  void XsavWorkerLoop();
+
+  std::mutex xsav_memory_mutex_;
+  std::vector<uint8_t> in_memory_xsav_;
+  std::mutex xsav_cmd_mutex_;
+  std::condition_variable xsav_cmd_cv_;
+  std::vector<std::string> xsav_cmd_queue_;
+  std::string last_xsav_cmd_;
+  bool xsav_cmd_stop_ = false;
+  bool xsav_paused_ = false;
+  std::thread xsav_worker_thread_;
 
   // Persisted across Shutdown/Setup for relaunch.
   bool require_cpu_backend_ = false;

@@ -1064,12 +1064,19 @@ uint64_t Processor::Execute(ThreadState* thread_state, uint32_t address,
 
 bool Processor::Save(ByteStream* stream) {
   stream->Write(kProcessorSaveSignature);
+  if (backend_ && !backend_->Save(stream)) {
+    return false;
+  }
   return true;
 }
 
 bool Processor::Restore(ByteStream* stream) {
   if (stream->Read<uint32_t>() != kProcessorSaveSignature) {
     XELOGE("Processor::Restore - Invalid magic value!");
+    return false;
+  }
+  if (backend_ && !backend_->Restore(stream)) {
+    XELOGE("Processor::Restore - Backend restore failed!");
     return false;
   }
 
@@ -1746,7 +1753,20 @@ uint32_t Processor::StepToGuestSafePoint(uint32_t thread_id, bool ignore_host) {
     return 0;
   }
   auto thread_info = QueryThreadDebugInfo(thread_id);
+  if (!thread_info || !thread_info->thread) {
+    return 0;
+  }
   auto thread = thread_info->thread;
+  if (!thread->thread()) {
+    // Cooperative fiber threads have no underlying OS Thread*;
+    // GuestScheduler::Pause() already parked them at a safepoint or yield.
+    auto* ctx =
+        thread->thread_state() ? thread->thread_state()->context() : nullptr;
+    if (!ctx) {
+      return 0;
+    }
+    return ctx->last_safepoint_pc ? ctx->last_safepoint_pc : uint32_t(ctx->lr);
+  }
 
   // Now the fun part begins: Registers are only guaranteed to be synchronized
   // with the PPC context at a basic block boundary. Unfortunately, we most

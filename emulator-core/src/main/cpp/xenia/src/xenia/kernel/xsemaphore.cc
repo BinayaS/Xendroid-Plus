@@ -149,17 +149,20 @@ bool XSemaphore::Save(ByteStream* stream) {
 
   // Get the free number of slots from the semaphore.
   uint32_t free_count = 0;
-  while (
-      threading::Wait(semaphore_.get(), false, std::chrono::milliseconds(0)) ==
-      threading::WaitResult::kSuccess) {
-    free_count++;
+  if (semaphore_) {
+    while (threading::Wait(semaphore_.get(), false,
+                           std::chrono::milliseconds(0)) ==
+           threading::WaitResult::kSuccess) {
+      free_count++;
+    }
+    if (free_count > 0) {
+      // Restore the semaphore back to its previous count.
+      semaphore_->Release(free_count, nullptr);
+    }
   }
 
   XELOGD("XSemaphore {:08X} (count {}/{})", handle(), free_count,
          maximum_count_);
-
-  // Restore the semaphore back to its previous count.
-  semaphore_->Release(free_count, nullptr);
 
   stream->Write(maximum_count_);
   stream->Write(free_count);
@@ -173,18 +176,29 @@ object_ref<XSemaphore> XSemaphore::Restore(KernelState* kernel_state,
   sem->kernel_state_ = kernel_state;
 
   if (!sem->RestoreObject(stream)) {
+    delete sem;
     return nullptr;
   }
 
   sem->maximum_count_ = stream->Read<uint32_t>();
   auto free_count = stream->Read<uint32_t>();
+  if (stream->has_error()) {
+    delete sem;
+    return nullptr;
+  }
   XELOGD("XSemaphore {:08X} (count {}/{})", sem->handle(), free_count,
          sem->maximum_count_);
 
-  sem->semaphore_ =
-      threading::Semaphore::Create(free_count, sem->maximum_count_);
-  assert_not_null(sem->semaphore_);
-  sem->host_count_ = static_cast<int32_t>(free_count);
+  const uint32_t max_count = std::max<uint32_t>(1u, sem->maximum_count_);
+  const uint32_t init_count = std::min<uint32_t>(free_count, max_count);
+  sem->semaphore_ = threading::Semaphore::Create(init_count, max_count);
+  if (!sem->semaphore_) {
+    XELOGE("XSemaphore::Restore {:08X}: Semaphore::Create({}/{}) failed",
+           sem->handle(), init_count, max_count);
+    delete sem;
+    return nullptr;
+  }
+  sem->host_count_ = static_cast<int32_t>(init_count);
 
   return object_ref<XSemaphore>(sem);
 }

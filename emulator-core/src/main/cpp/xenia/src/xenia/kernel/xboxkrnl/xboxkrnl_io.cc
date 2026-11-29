@@ -517,12 +517,22 @@ dword_result_t NtRemoveIoCompletion_entry(
   auto port =
       kernel_state()->object_table()->LookupObject<XIOCompletion>(handle);
   if (!port) {
-    status = X_STATUS_INVALID_HANDLE;
+    return X_STATUS_INVALID_HANDLE;
   }
 
   uint64_t timeout_ticks =
       timeout ? static_cast<uint32_t>(*timeout)
               : static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+  XThread* self = XThread::GetCurrentFiberThread();
+  XThread::ScopedCheckpointYield yield_scope(
+      self, XThread::CheckpointYieldKind::kIoCompletionWait);
+  if (self) {
+    auto& d = self->checkpoint_yield();
+    d.aux_u32_1 = handle;
+    d.aux_ptr_1 = key_context.guest_address();
+    d.aux_ptr_2 = apc_context.guest_address();
+    d.aux_ptr_3 = io_status_block.guest_address();
+  }
   XIOCompletion::IONotification notification;
   if (port->WaitForNotification(timeout_ticks, &notification)) {
     if (key_context) {

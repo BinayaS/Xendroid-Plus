@@ -17,6 +17,7 @@
 #include <string_view>
 #include <thread>
 
+#include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
@@ -225,6 +226,8 @@ static uint32_t HostSocketError() {
 XSocket::XSocket(KernelState* kernel_state)
     : XObject(kernel_state, kObjectType) {}
 
+XSocket::XSocket() : XObject(kObjectType) {}
+
 XSocket::XSocket(KernelState* kernel_state, asio::ip::tcp::socket socket)
     : XObject(kernel_state, kObjectType), tcp_socket_(std::move(socket)) {
   af_ = AddressFamily::X_AF_INET;
@@ -232,7 +235,14 @@ XSocket::XSocket(KernelState* kernel_state, asio::ip::tcp::socket socket)
   proto_ = Protocol::X_IPPROTO_TCP;
 }
 
-XSocket::~XSocket() { Close(); }
+XSocket::~XSocket() {
+  Close();
+  std::lock_guard<std::mutex> lock(incoming_packet_mutex_);
+  while (!incoming_packets_.empty()) {
+    delete[] incoming_packets_.front();
+    incoming_packets_.pop();
+  }
+}
 
 uint64_t XSocket::native_handle() {
   if (tcp_socket_ && tcp_socket_->is_open()) {
@@ -1208,6 +1218,133 @@ bool XSocket::IsOwnBroadcast(const asio::ip::udp::endpoint& sender,
 }
 
 uint32_t XSocket::GetLastWSAError() const { return last_error_; }
+
+bool XSocket::Save(ByteStream* stream) {
+  if (!SaveObject(stream)) {
+    return false;
+  }
+  stream->Write<uint32_t>(static_cast<uint32_t>(af_));
+  stream->Write<uint32_t>(static_cast<uint32_t>(type_));
+  stream->Write<uint32_t>(static_cast<uint32_t>(proto_));
+  stream->Write<bool>(secure_);
+  stream->Write<bool>(bound_);
+  stream->Write<uint16_t>(bound_port_);
+  stream->Write<bool>(port_shifted_);
+  stream->Write<bool>(guest_non_blocking_);
+  stream->Write<uint32_t>(recv_timeout_ms_);
+  stream->Write<uint32_t>(send_timeout_ms_);
+  stream->Write<uint32_t>(last_error_);
+  const bool is_open = tcp_socket_.has_value() || udp_socket_.has_value() ||
+                       acceptor_.has_value();
+  stream->Write<bool>(is_open);
+  {
+    std::lock_guard<std::mutex> lock(select_mutex_);
+    stream->Write<uint32_t>(selected_event_ ? selected_event_->handle() : 0u);
+    stream->Write<uint32_t>(selected_event_flags_);
+  }
+  {
+    std::lock_guard<std::mutex> lock(incoming_packet_mutex_);
+    std::queue<uint8_t*> copy = incoming_packets_;
+    stream->Write<uint32_t>(static_cast<uint32_t>(copy.size()));
+    while (!copy.empty()) {
+      auto* pkt = reinterpret_cast<const packet*>(copy.front());
+      stream->Write<uint32_t>(pkt->src_ip);
+      stream->Write<uint16_t>(pkt->src_port);
+      stream->Write<uint16_t>(pkt->data_len);
+      if (pkt->data_len > 0) {
+        stream->Write(pkt->data, pkt->data_len);
+      }
+      copy.pop();
+    }
+  }
+  return true;
+}
+
+object_ref<XSocket> XSocket::Restore(KernelState* kernel_state,
+                                     ByteStream* stream) {
+  auto sock = new XSocket();
+  sock->kernel_state_ = kernel_state;
+  if (!sock->RestoreObject(stream)) {
+    delete sock;
+    return nullptr;
+  }
+
+  sock->af_ = static_cast<AddressFamily>(stream->Read<uint32_t>());
+  sock->type_ = static_cast<Type>(stream->Read<uint32_t>());
+  sock->proto_ = static_cast<Protocol>(stream->Read<uint32_t>());
+  sock->secure_ = stream->Read<bool>();
+  sock->bound_ = stream->Read<bool>();
+  sock->bound_port_ = stream->Read<uint16_t>();
+  sock->port_shifted_ = stream->Read<bool>();
+  sock->guest_non_blocking_ = stream->Read<bool>();
+  sock->recv_timeout_ms_ = stream->Read<uint32_t>();
+  sock->send_timeout_ms_ = stream->Read<uint32_t>();
+  sock->last_error_ = stream->Read<uint32_t>();
+  const bool is_open = stream->Read<bool>();
+  sock->pending_selected_event_handle_ = stream->Read<uint32_t>();
+  sock->pending_selected_event_flags_ = stream->Read<uint32_t>();
+
+  const uint32_t pkt_count = stream->Read<uint32_t>();
+  for (uint32_t i = 0; i < pkt_count; ++i) {
+    const uint32_t src_ip = stream->Read<uint32_t>();
+    const uint16_t src_port = stream->Read<uint16_t>();
+    const uint16_t data_len = stream->Read<uint16_t>();
+    std::vector<uint8_t> data(data_len);
+    if (data_len > 0) {
+      stream->Read(data.data(), data_len);
+    }
+    sock->QueuePacket(src_ip, src_port, data.data(), data_len);
+  }
+
+  if (is_open) {
+    const bool was_bound = sock->bound_;
+    const uint16_t saved_port = sock->bound_port_;
+    const bool saved_non_blocking = sock->guest_non_blocking_;
+    sock->bound_ = false;
+    if (XSUCCEEDED(sock->Initialize(sock->af_, sock->type_, sock->proto_))) {
+      if (was_bound && saved_port) {
+        N_XSOCKADDR_IN addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = sock->port_shifted_ ? systemlink::HostPort(saved_port)
+                                            : saved_port;
+        addr.sin_addr = 0;
+        asio::error_code ec;
+        if (sock->acceptor_) {
+          sock->acceptor_->bind(
+              asio::ip::tcp::endpoint(asio::ip::address_v4::any(),
+                                      uint16_t(addr.sin_port)),
+              ec);
+        } else if (sock->udp_socket_) {
+          sock->udp_socket_->bind(
+              asio::ip::udp::endpoint(asio::ip::address_v4::any(),
+                                      uint16_t(addr.sin_port)),
+              ec);
+        }
+        if (!ec) {
+          sock->bound_ = true;
+          sock->bound_port_ = saved_port;
+        }
+      }
+      if (saved_non_blocking) {
+        sock->SetHostNonBlocking(true);
+      }
+    }
+  }
+  return object_ref<XSocket>(sock);
+}
+
+bool XSocket::PostRestore() {
+  if (pending_selected_event_handle_ && pending_selected_event_flags_) {
+    auto ev = kernel_state()->object_table()->LookupObject<XEvent>(
+        pending_selected_event_handle_);
+    if (ev) {
+      WSAEventSelect(std::move(ev), pending_selected_event_flags_);
+    }
+  }
+  pending_selected_event_handle_ = 0;
+  pending_selected_event_flags_ = 0;
+  return true;
+}
 
 }  // namespace kernel
 }  // namespace xe

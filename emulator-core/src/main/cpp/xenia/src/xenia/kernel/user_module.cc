@@ -25,7 +25,13 @@ namespace kernel {
 UserModule::UserModule(KernelState* kernel_state)
     : XModule(kernel_state, ModuleType::kUserModule, true) {}
 
-UserModule::~UserModule() { Unload(); }
+UserModule::UserModule() : XModule(ModuleType::kUserModule) {}
+
+UserModule::~UserModule() {
+  if (kernel_state_) {
+    Unload();
+  }
+}
 
 uint32_t UserModule::title_id() const {
   if (module_format_ != kModuleFormatXex) {
@@ -387,22 +393,38 @@ bool UserModule::Save(ByteStream* stream) {
     return false;
   }
 
-  // A lot of the information stored on this class can be reconstructed at
-  // runtime.
-
+  stream->Write(name_);
+  stream->Write<uint32_t>(guest_xex_header_);
+  stream->Write<bool>(is_attached_);
   return true;
 }
 
 object_ref<UserModule> UserModule::Restore(KernelState* kernel_state,
                                            ByteStream* stream,
-                                           const std::string_view path) {
-  auto module = new UserModule(kernel_state);
+                                           const std::string_view path,
+                                           uint32_t hmodule_ptr) {
+  if (auto retained = kernel_state->TakeRetainedUserModuleForRestore(path)) {
+    if (!retained->RestoreObject(stream)) {
+      return nullptr;
+    }
+    retained->hmodule_ptr_ = hmodule_ptr;
+    retained->name_ = stream->Read<std::string>();
+    retained->guest_xex_header_ = stream->Read<uint32_t>();
+    retained->is_attached_ = stream->Read<bool>();
+    kernel_state->RegisterUserModule(retained);
+    return retained;
+  }
 
-  // XModule::Save took care of this earlier...
-  // TODO: Find a nicer way to represent that here.
+  auto module = new UserModule();
+  module->kernel_state_ = kernel_state;
+  module->hmodule_ptr_ = hmodule_ptr;
   if (!module->RestoreObject(stream)) {
+    delete module;
     return nullptr;
   }
+  auto saved_name = stream->Read<std::string>();
+  const uint32_t saved_guest_xex_header = stream->Read<uint32_t>();
+  const bool saved_is_attached = stream->Read<bool>();
 
   auto result = module->LoadFromFile(path);
   if (XFAILED(result)) {
@@ -410,12 +432,12 @@ object_ref<UserModule> UserModule::Restore(KernelState* kernel_state,
            result);
     return nullptr;
   }
+  module->LoadContinue();
+  module->name_ = std::move(saved_name);
+  module->guest_xex_header_ = saved_guest_xex_header;
+  module->is_attached_ = saved_is_attached;
 
-  if (!kernel_state->RegisterUserModule(retain_object(module))) {
-    // Already loaded?
-    assert_always();
-  }
-
+  kernel_state->RegisterUserModule(retain_object(module));
   return object_ref<UserModule>(module);
 }
 

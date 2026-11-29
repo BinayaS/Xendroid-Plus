@@ -74,6 +74,9 @@ std::weak_ptr<TimerQueueWaitItem> QueueTimerRecurring(
     std::function<void(void*)> callback, void* userdata,
     TimerQueueWaitItem::clock::time_point due,
     TimerQueueWaitItem::clock::duration interval);
+
+void PauseTimerQueue();
+void ResumeTimerQueue();
 }  // namespace xe::threading
 
 #endif

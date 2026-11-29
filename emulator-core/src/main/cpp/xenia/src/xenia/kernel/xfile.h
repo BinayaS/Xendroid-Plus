@@ -200,6 +200,7 @@ class XFile : public XObject {
   void RemoveIOCompletionPort(uint32_t key);
 
   bool Save(ByteStream* stream) override;
+  bool PostRestore() override;
   static object_ref<XFile> Restore(KernelState* kernel_state,
                                    ByteStream* stream);
 
@@ -264,6 +265,7 @@ class XFile : public XObject {
   XThread* posted_running_thread_ = nullptr;
   std::mutex completion_port_lock_;
   std::vector<std::pair<uint32_t, object_ref<XIOCompletion>>> completion_ports_;
+  std::vector<std::pair<uint32_t, uint32_t>> pending_completion_port_handles_;
 
   // TODO(benvanik): create flags, open state, etc.
 

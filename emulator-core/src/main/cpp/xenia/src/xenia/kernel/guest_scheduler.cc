@@ -289,6 +289,9 @@ static void PreemptCurrentFiber(void* /*raw_context*/) {
   if (!self) {
     return;
   }
+  XThread::ScopedCheckpointYield yield_scope(
+      self, XThread::CheckpointYieldKind::kPreemptOrSpinYield,
+      XThread::CheckpointWaitReturnKind::kVoid);
   auto* context = self->thread_state()->context();
   auto& links = self->scheduler_links();
   // A co-resident fiber would re-enter the recursive lock on this host thread
@@ -369,6 +372,9 @@ static bool SpinBackoffYieldFiber(void* /*raw_context*/) {
     }
     return false;
   }
+  XThread::ScopedCheckpointYield yield_scope(
+      self, XThread::CheckpointYieldKind::kPreemptOrSpinYield,
+      XThread::CheckpointWaitReturnKind::kVoid);
   return self->kernel_state()->guest_scheduler()->YieldCurrentThread(false);
 }
 
@@ -535,6 +541,14 @@ void GuestScheduler::Shutdown() {
     return;
   }
   shutting_down_.store(true);
+  {
+    std::lock_guard<std::mutex> lock(pause_mutex_);
+    stop_world_requested_.store(false, std::memory_order_release);
+    watchdog_paused_.store(false, std::memory_order_release);
+    io_paused_.store(false, std::memory_order_release);
+    world_paused_.store(false, std::memory_order_release);
+  }
+  pause_cv_.notify_all();
   for (Cpu& cpu : cpus_) {
     if (cpu.ready_event) {
       cpu.ready_event->Set();
@@ -762,6 +776,28 @@ XThread* GuestScheduler::DequeueReady(int cpu_index) {
   std::lock_guard<std::mutex> lock(lock_);
   Cpu& cpu = cpus_[cpu_index];
   if (cpu.ready_summary.load(std::memory_order_relaxed) == 0) {
+    return nullptr;
+  }
+  if (stop_world_requested_.load(std::memory_order_acquire)) {
+    for (int level = 31; level >= 0; --level) {
+      for (XThread* t = cpu.ready_head[level]; t;
+           t = t->scheduler_links().ready_next) {
+        if (!t->IsCheckpointable()) {
+          UnlinkLocked(cpu.ready_head[level], cpu.ready_tail[level], t);
+          if (!cpu.ready_head[level]) {
+            ClearReadyLevel(cpu, level);
+          }
+          if (cpu.yield_to_other == t) {
+            cpu.yield_to_other = nullptr;
+          }
+          auto& links = t->scheduler_links();
+          links.ready_next = nullptr;
+          links.queued = false;
+          links.running = true;
+          return t;
+        }
+      }
+    }
     return nullptr;
   }
   // Owned from here, not from SwitchTo, because in between it is in no list
@@ -1320,6 +1356,7 @@ bool GuestScheduler::NothingElseToRun(XThread* self) const {
 void GuestScheduler::SpinYield(std::chrono::milliseconds host_sleep) {
   XThread* self = XThread::GetCurrentFiberThread();
   if (self) {
+    XThread::ScopedUncheckpointableYield unckpt(self);
     // The holder we spin on may be a fiber queued behind us on this same
     // dispatch thread, so yielding the host thread would never let it run.
     auto* scheduler = self->kernel_state()->guest_scheduler();
@@ -1366,6 +1403,7 @@ void GuestScheduler::WaitOnFence(xe::threading::Fence& fence) {
     return;
   }
   auto* scheduler = self->kernel_state()->guest_scheduler();
+  XThread::ScopedUncheckpointableYield unckpt(self);
   self->set_cooperative_wait_shape(XThread::CooperativeWaitKind::kFence,
                                    nullptr, 0);
   while (!fence.TryWait()) {
@@ -1435,13 +1473,30 @@ void GuestScheduler::IoWorkerLoop() {
       if (!io_queue_.empty()) {
         call = io_queue_.front();
         io_queue_.pop();
+        io_worker_busy_.store(true, std::memory_order_release);
       }
     }
     if (!call) {
+      if (io_paused_.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> pause_lock(pause_mutex_);
+        if (io_paused_.load(std::memory_order_acquire) &&
+            !shutting_down_.load()) {
+          io_worker_parked_.store(true, std::memory_order_release);
+          pause_cv_.notify_all();
+          pause_cv_.wait(pause_lock, [this]() {
+            return !io_paused_.load(std::memory_order_acquire) ||
+                   shutting_down_.load();
+          });
+          io_worker_parked_.store(false, std::memory_order_release);
+          continue;
+        }
+      }
       xe::threading::Wait(io_event_.get(), false);
       continue;
     }
     RunBlockingCall(call);
+    io_worker_busy_.store(false, std::memory_order_release);
+    pause_cv_.notify_all();
   }
 }
 
@@ -1485,6 +1540,19 @@ void GuestScheduler::IoPoolWorkerLoop(size_t index) {
   std::unique_lock<std::mutex> lock(io_pool_lock_);
   while (!shutting_down_.load()) {
     if (io_pool_queue_.empty()) {
+      if (io_paused_.load(std::memory_order_acquire)) {
+        io_pool_parked_.fetch_add(1, std::memory_order_acq_rel);
+        {
+          std::lock_guard<std::mutex> plock(pause_mutex_);
+          pause_cv_.notify_all();
+        }
+        io_pool_cv_.wait(lock, [this]() {
+          return !io_paused_.load(std::memory_order_acquire) ||
+                 !io_pool_queue_.empty() || shutting_down_.load();
+        });
+        io_pool_parked_.fetch_sub(1, std::memory_order_acq_rel);
+        continue;
+      }
       io_pool_cv_.wait(lock);
       continue;
     }
@@ -1496,6 +1564,10 @@ void GuestScheduler::IoPoolWorkerLoop(size_t index) {
     RunBlockingCall(call);
     lock.lock();
     --io_pool_busy_;
+    if (io_pool_busy_ == 0 && io_pool_queue_.empty()) {
+      std::lock_guard<std::mutex> plock(pause_mutex_);
+      pause_cv_.notify_all();
+    }
   }
 }
 
@@ -1906,6 +1978,28 @@ void GuestScheduler::RunLoop(int cpu_index) {
   XELOGI("GuestScheduler: CPU {} dispatch loop started", cpu_index);
 
   while (!shutting_down_.load()) {
+    if (stop_world_requested_.load(std::memory_order_acquire)) {
+      bool can_park_cpu = false;
+      {
+        std::lock_guard<std::mutex> lock(lock_);
+        can_park_cpu = !HasUncheckpointableOnCpuLocked(cpu_index);
+      }
+      if (can_park_cpu) {
+        std::unique_lock<std::mutex> pause_lock(pause_mutex_);
+        if (stop_world_requested_.load(std::memory_order_acquire) &&
+            !shutting_down_.load()) {
+          pause_parked_count_.fetch_add(1, std::memory_order_acq_rel);
+          pause_cv_.notify_all();
+          pause_cv_.wait(pause_lock, [this]() {
+            return !stop_world_requested_.load(std::memory_order_acquire) ||
+                   shutting_down_.load(std::memory_order_acquire);
+          });
+          pause_parked_count_.fetch_sub(1, std::memory_order_acq_rel);
+          pause_cv_.notify_all();
+          continue;
+        }
+      }
+    }
     if (cpu_index == 0) {
       ReportStatsIfDue();
     }
@@ -2367,6 +2461,18 @@ void GuestScheduler::WatchdogLoop() {
     if (shutting_down_.load()) {
       break;
     }
+    if (watchdog_paused_.load(std::memory_order_acquire)) {
+      std::unique_lock<std::mutex> pause_lock(pause_mutex_);
+      watchdog_in_pause_ = true;
+      pause_cv_.notify_all();
+      pause_cv_.wait(pause_lock, [this]() {
+        return !watchdog_paused_.load(std::memory_order_acquire) ||
+               shutting_down_.load(std::memory_order_acquire);
+      });
+      watchdog_in_pause_ = false;
+      pause_cv_.notify_all();
+      continue;
+    }
     // No-progress detection, outside lock_ (ReportNoProgress takes it).
     // Suspended while paused, while guest time is held (e.g. synchronous
     // pipeline compile), or during active frame-0 JIT precompilation so pauses
@@ -2414,6 +2520,282 @@ void GuestScheduler::WatchdogLoop() {
           running->scheduler_links().preempt_defers_lock,
           cpus_[i].ready_summary.load(std::memory_order_relaxed));
     }
+  }
+}
+
+bool GuestScheduler::HasUncheckpointableOnCpuLocked(int cpu_index) const {
+  const Cpu& cpu = cpus_[cpu_index];
+  if (cpu.current_thread && !cpu.current_thread->IsCheckpointable()) {
+    return true;
+  }
+  for (int prio = 0; prio < 32; ++prio) {
+    for (XThread* t = cpu.ready_head[prio]; t;
+         t = t->scheduler_links().ready_next) {
+      if (!t->IsCheckpointable()) {
+        return true;
+      }
+    }
+  }
+  for (XThread* t = cpu.blocked_head; t; t = t->scheduler_links().ready_next) {
+    if (!t->IsCheckpointable()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void GuestScheduler::Pause() {
+  if (!started_.load() || shutting_down_.load() || stopped_.load()) {
+    return;
+  }
+  if (world_paused_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+
+  watchdog_paused_.store(true, std::memory_order_release);
+  if (watchdog_event_) {
+    watchdog_event_->Set();
+  }
+  stop_world_requested_.store(true, std::memory_order_release);
+
+  auto poke_all_cpus = [this]() {
+    {
+      std::lock_guard<std::mutex> lock(lock_);
+      for (int i = 0; i < kMaxCpus; ++i) {
+        if (XThread* running = cpus_[i].current_thread) {
+          running->thread_state()->context()->preempt_requested = 1;
+        }
+      }
+    }
+    for (int i = 0; i < kMaxCpus; ++i) {
+      if (cpus_[i].ready_event) {
+        cpus_[i].ready_event->Set();
+      }
+    }
+  };
+
+  auto io_all_idle = [this]() -> bool {
+    {
+      std::lock_guard<std::mutex> lock(io_lock_);
+      if (io_worker_busy_.load(std::memory_order_acquire) || !io_queue_.empty()) {
+        return false;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(io_pool_lock_);
+      if (io_pool_busy_ != 0 || !io_pool_queue_.empty()) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  poke_all_cpus();
+  uint32_t stall_iters = 0;
+  while (!shutting_down_.load()) {
+    if (pause_parked_count_.load(std::memory_order_acquire) ==
+            uint32_t(kMaxCpus) &&
+        io_all_idle()) {
+      break;
+    }
+    {
+      // Pool workers notify while holding io_pool_lock_. Inspect I/O only
+      // outside pause_mutex_; the bounded wait also drives CPU preemption.
+      std::unique_lock<std::mutex> pause_lock(pause_mutex_);
+      pause_cv_.wait_for(pause_lock, std::chrono::milliseconds(2));
+    }
+    if (pause_parked_count_.load(std::memory_order_acquire) ==
+            uint32_t(kMaxCpus) &&
+        io_all_idle()) {
+      break;
+    }
+    ++stall_iters;
+    if ((stall_iters % 2) == 0 &&
+        pause_parked_count_.load(std::memory_order_acquire) <
+            uint32_t(kMaxCpus)) {
+      // A running CPU may be spinning at IRQL >= 2 or under a guest lock held
+      // by a ready fiber parked on another CPU. Briefly release the barrier so
+      // the holder runs and drops the lock/IRQL.
+      stop_world_requested_.store(false, std::memory_order_release);
+      pause_cv_.notify_all();
+      for (int i = 0; i < kMaxCpus; ++i) {
+        if (cpus_[i].ready_event) {
+          cpus_[i].ready_event->Set();
+        }
+      }
+      xe::threading::Sleep(std::chrono::milliseconds(1));
+      stop_world_requested_.store(true, std::memory_order_release);
+    }
+    poke_all_cpus();
+    if (stall_iters == 2500) {
+      XELOGW(
+          "GuestScheduler::Pause: waiting >5s for all CPUs/I/O to park "
+          "(parked={}/{})",
+          pause_parked_count_.load(std::memory_order_relaxed), kMaxCpus);
+    }
+  }
+
+  // Park the watchdog and I/O workers too while all guest CPUs are quiescent.
+  if (watchdog_thread_) {
+    std::unique_lock<std::mutex> pause_lock(pause_mutex_);
+    pause_cv_.wait(pause_lock, [this]() {
+      return watchdog_in_pause_ || shutting_down_.load();
+    });
+  }
+  io_paused_.store(true, std::memory_order_release);
+  if (io_event_) {
+    io_event_->Set();
+  }
+  {
+    std::lock_guard<std::mutex> lock(io_pool_lock_);
+    io_pool_cv_.notify_all();
+  }
+  if (io_started_.load()) {
+    std::unique_lock<std::mutex> pause_lock(pause_mutex_);
+    pause_cv_.wait(pause_lock, [this]() {
+      if (shutting_down_.load()) {
+        return true;
+      }
+      const bool serial_ok =
+          !io_thread_ || io_worker_parked_.load(std::memory_order_acquire);
+      const size_t pool_total = io_pool_size_.load(std::memory_order_acquire);
+      const size_t pool_parked =
+          io_pool_parked_.load(std::memory_order_acquire);
+      return serial_ok && pool_parked == pool_total;
+    });
+  }
+}
+
+void GuestScheduler::Resume() {
+  if (!world_paused_.load(std::memory_order_acquire)) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+    io_paused_.store(false, std::memory_order_release);
+    watchdog_paused_.store(false, std::memory_order_release);
+    stop_world_requested_.store(false, std::memory_order_release);
+  }
+  if (io_event_) {
+    io_event_->Set();
+  }
+  {
+    std::lock_guard<std::mutex> lock(io_pool_lock_);
+    io_pool_cv_.notify_all();
+  }
+  pause_cv_.notify_all();
+  if (watchdog_event_) {
+    watchdog_event_->Set();
+  }
+  for (int i = 0; i < kMaxCpus; ++i) {
+    if (cpus_[i].ready_event) {
+      cpus_[i].ready_event->Set();
+    }
+  }
+  if (started_.load() && !shutting_down_.load()) {
+    std::unique_lock<std::mutex> pause_lock(pause_mutex_);
+    pause_cv_.wait(pause_lock, [this]() {
+      return pause_parked_count_.load(std::memory_order_acquire) == 0 ||
+             shutting_down_.load();
+    });
+  }
+  world_paused_.store(false, std::memory_order_release);
+}
+
+void GuestScheduler::PrepareForRestore() {
+  std::vector<XThread*> detached;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    auto drain = [&detached](XThread*& head, XThread*& tail) {
+      for (XThread* t = head; t;) {
+        auto& links = t->scheduler_links();
+        XThread* next = links.ready_next;
+        links.queued = false;
+        links.blocked = false;
+        links.suspended = false;
+        links.running = false;
+        links.ready_next = nullptr;
+        detached.push_back(t);
+        t = next;
+      }
+      head = nullptr;
+      tail = nullptr;
+    };
+    for (int i = 0; i < kMaxCpus; ++i) {
+      Cpu& cpu = cpus_[i];
+      for (int prio = 0; prio < 32; ++prio) {
+        drain(cpu.ready_head[prio], cpu.ready_tail[prio]);
+      }
+      cpu.ready_summary.store(0, std::memory_order_relaxed);
+      drain(cpu.blocked_head, cpu.blocked_tail);
+      drain(cpu.suspended_head, cpu.suspended_tail);
+      if (cpu.exited_thread) {
+        detached.push_back(cpu.exited_thread);
+        cpu.exited_thread = nullptr;
+      }
+      cpu.yield_to_other = nullptr;
+      cpu.current_thread = nullptr;
+      cpu.has_blocked.store(false, std::memory_order_relaxed);
+      cpu.repoll_now.store(false, std::memory_order_relaxed);
+      cpu.background_until_tick = 0;
+      cpu.background_next_tick = 0;
+      cpu.next_force_repoll_ms = 0;
+      cpu.next_timed_repoll_ms = 0;
+      cpu.max_blocked_prio = -1;
+      stall_last_seq_[i] = cpu.switch_seq.load(std::memory_order_relaxed);
+      stall_ticks_[i] = 0;
+      stall_reported_[i] = false;
+    }
+    backstop_rescue_window_ms_ = 0;
+    backstop_rescue_count_ = 0;
+    watchdog_progress_.last_frame_number = xe::logging::GetFrameNumber();
+    watchdog_progress_.no_progress_ticks = 0;
+    watchdog_progress_.no_progress_reported = false;
+  }
+  for (XThread* t : detached) {
+    XObject::AbandonCooperativeWait(t);
+    t->ReclaimExited();
+  }
+}
+
+void GuestScheduler::EnqueueRestoredThread(XThread* thread) {
+  if (!thread || !thread->fiber()) {
+    return;
+  }
+  if (thread->guest_object<X_KTHREAD>()->thread_state ==
+      KTHREAD_STATE_TERMINATED) {
+    return;
+  }
+  auto& links = thread->scheduler_links();
+  const bool never_started_suspended =
+      !links.has_run &&
+      (thread->creation_params()->creation_flags & X_CREATE_SUSPENDED) != 0 &&
+      thread->suspend_count() > 0;
+  if (never_started_suspended) {
+    links.queued = false;
+    links.blocked = false;
+    links.suspended = false;
+    links.running = false;
+    links.ready_next = nullptr;
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(lock_);
+  const int cpu_index = CpuOf(thread);
+  Cpu& cpu = cpus_[cpu_index];
+  links.cpu = cpu_index;
+  links.ready_next = nullptr;
+  links.running = false;
+  links.blocked = false;
+  links.quantum_deadline_tick = 0;
+  if (links.suspended || thread->suspend_count() > 0) {
+    links.queued = false;
+    links.suspended = true;
+    LinkTailLocked(cpu.suspended_head, cpu.suspended_tail, thread);
+  } else {
+    links.suspended = false;
+    links.queued = true;
+    LinkReadyLocked(cpu, thread, TakeHeadRequeue(links));
   }
 }
 

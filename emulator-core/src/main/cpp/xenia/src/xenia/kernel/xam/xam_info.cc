@@ -523,6 +523,14 @@ dword_result_t RtlSleep_entry(dword_t dwMilliseconds, dword_t bAlertable) {
   delay = dwMilliseconds == -1 ? LLONG_MAX
                                : static_cast<int64_t>(-10000) * dwMilliseconds;
 
+  XThread* self = XThread::GetCurrentFiberThread();
+  XThread::ScopedCheckpointYield yield_scope(
+      self, XThread::CheckpointYieldKind::kDelay,
+      XThread::CheckpointWaitReturnKind::kNtStatus);
+  if (self) {
+    self->checkpoint_yield().is_rtl_sleep = true;
+  }
+
   X_STATUS result = xboxkrnl::KeDelayExecutionThread(MODE::UserMode, bAlertable,
                                                      &delay, nullptr);
 
@@ -543,6 +551,13 @@ DECLARE_XAM_EXPORT1(SleepEx, kNone, kImplemented);
 
 // https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-sleep
 void Sleep_entry(dword_t dwMilliseconds) {
+  XThread* self = XThread::GetCurrentFiberThread();
+  XThread::ScopedCheckpointYield yield_scope(
+      self, XThread::CheckpointYieldKind::kDelay,
+      XThread::CheckpointWaitReturnKind::kVoid);
+  if (self) {
+    self->checkpoint_yield().is_rtl_sleep = true;
+  }
   RtlSleep_entry(dwMilliseconds, false);
 }
 DECLARE_XAM_EXPORT1(Sleep, kNone, kImplemented);
@@ -694,6 +709,10 @@ dword_result_t WaitForSingleObjectEx_entry(dword_t hHandle,
   uint64_t* timeout_ptr = XapiFormatTimeOut(&timeout, dwMilliseconds);
   // The kernel takes alertable as a BOOLEAN.
   const uint8_t alertable = uint8_t(bAlertable);
+  XThread::ScopedCheckpointYield yield_scope(
+      XThread::GetCurrentFiberThread(),
+      XThread::CheckpointYieldKind::kSingleWait,
+      XThread::CheckpointWaitReturnKind::kWin32Wait);
 
   X_STATUS result =
       xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, alertable, timeout_ptr);

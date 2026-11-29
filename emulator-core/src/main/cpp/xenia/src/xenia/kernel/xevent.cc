@@ -238,22 +238,26 @@ void XEvent::Clear() { Reset(); }
 
 bool XEvent::Save(ByteStream* stream) {
   XELOGD("XEvent {:08X} ({})", handle(), manual_reset_ ? "manual" : "auto");
-  SaveObject(stream);
-
-  bool signaled = true;
-  auto result =
-      xe::threading::Wait(event_.get(), false, std::chrono::milliseconds(0));
-  if (result == xe::threading::WaitResult::kSuccess) {
-    signaled = true;
-  } else if (result == xe::threading::WaitResult::kTimeout) {
-    signaled = false;
-  } else {
-    assert_always();
+  if (!SaveObject(stream)) {
+    return false;
   }
 
-  if (signaled) {
-    // Reset the event in-case it's an auto-reset.
-    event_->Set();
+  bool signaled = false;
+  if (event_) {
+    auto result =
+        xe::threading::Wait(event_.get(), false, std::chrono::milliseconds(0));
+    if (result == xe::threading::WaitResult::kSuccess) {
+      signaled = true;
+    } else if (result == xe::threading::WaitResult::kTimeout) {
+      signaled = false;
+    } else {
+      assert_always();
+    }
+
+    if (signaled) {
+      // Restore the event in-case it's an auto-reset.
+      event_->Set();
+    }
   }
 
   stream->Write<bool>(signaled);

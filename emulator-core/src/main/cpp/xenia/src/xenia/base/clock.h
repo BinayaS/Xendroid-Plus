@@ -157,6 +157,15 @@ class Clock {
   static int64_t ScaleGuestDurationFileTime(int64_t guest_file_time);
   // Scales a time duration represented as a timeval, from guest time.
   static void ScaleGuestDurationTimeval(int32_t* tv_sec, int32_t* tv_usec);
+
+  struct SavedState {
+    double time_scalar = 1.0;
+    uint64_t tick_frequency = 50000000;
+    uint64_t system_time_base = 0;
+    uint64_t guest_tick_count = 0;
+  };
+  static SavedState SaveState();
+  static void RestoreState(const SavedState& state);
 };
 
 }  // namespace xe

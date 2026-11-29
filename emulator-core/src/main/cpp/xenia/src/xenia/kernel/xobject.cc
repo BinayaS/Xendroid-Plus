@@ -7,8 +7,10 @@
  ******************************************************************************
  */
 
+#include "xenia/kernel/xsocket.h"
 #include "xenia/kernel/xobject.h"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 
@@ -23,6 +25,7 @@
 #include "xenia/kernel/xenumerator.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xfile.h"
+#include "xenia/kernel/xiocompletion.h"
 #include "xenia/kernel/xmodule.h"
 #include "xenia/kernel/xmutant.h"
 #include "xenia/kernel/xnotifylistener.h"
@@ -121,9 +124,15 @@ X_STATUS XObject::Delete() {
 bool XObject::SaveObject(ByteStream* stream) {
   stream->Write<uint32_t>(allocated_guest_object_);
   stream->Write<uint32_t>(guest_object_ptr_);
+  stream->Write<bool>(host_object_);
+  stream->Write(name_);
+  stream->Write<uint32_t>(priority_increment_.load(std::memory_order_relaxed));
+  stream->Write<bool>(signal_ring_quiet_);
 
   stream->Write(uint32_t(handles_.size()));
-  stream->Write(&handles_[0], handles_.size() * sizeof(X_HANDLE));
+  if (!handles_.empty()) {
+    stream->Write(handles_.data(), handles_.size() * sizeof(X_HANDLE));
+  }
 
   return true;
 }
@@ -131,13 +140,27 @@ bool XObject::SaveObject(ByteStream* stream) {
 bool XObject::RestoreObject(ByteStream* stream) {
   allocated_guest_object_ = stream->Read<uint32_t>() > 0;
   guest_object_ptr_ = stream->Read<uint32_t>();
+  host_object_ = stream->Read<bool>();
+  name_ = stream->Read<std::string>();
+  priority_increment_.store(stream->Read<uint32_t>(),
+                            std::memory_order_relaxed);
+  signal_ring_quiet_ = stream->Read<bool>();
 
-  handles_.resize(stream->Read<uint32_t>());
-  stream->Read(&handles_[0], handles_.size() * sizeof(X_HANDLE));
+  const uint32_t handle_count = stream->Read<uint32_t>();
+  handles_.resize(handle_count);
+  if (handle_count > 0) {
+    stream->Read(handles_.data(), handles_.size() * sizeof(X_HANDLE));
+  }
 
   // Restore our pointer to our handles in the object table.
   for (size_t i = 0; i < handles_.size(); i++) {
     kernel_state_->object_table()->RestoreHandle(handles_[i], this);
+  }
+  if (!name_.empty() && !handles_.empty()) {
+    auto guest_handle = std::ranges::find_if(
+        handles_, [](X_HANDLE h) { return !is_handle_host_object(h); });
+    kernel_state_->object_table()->AddNameMapping(
+        name_, guest_handle != handles_.end() ? *guest_handle : handles_[0]);
   }
   if (allocated_guest_object_) {
     kernel_state_->object_table()->AddAllocatedBody(guest_object_ptr_, this);
@@ -150,13 +173,13 @@ object_ref<XObject> XObject::Restore(KernelState* kernel_state, Type type,
                                      ByteStream* stream) {
   switch (type) {
     case Type::Enumerator:
-      break;
+      return XEnumerator::Restore(kernel_state, stream);
     case Type::Event:
       return XEvent::Restore(kernel_state, stream);
     case Type::File:
       return XFile::Restore(kernel_state, stream);
     case Type::IOCompletion:
-      break;
+      return XIOCompletion::Restore(kernel_state, stream);
     case Type::Module:
       return XModule::Restore(kernel_state, stream);
     case Type::Mutant:
@@ -168,13 +191,14 @@ object_ref<XObject> XObject::Restore(KernelState* kernel_state, Type type,
     case Type::Session:
       break;
     case Type::Socket:
-      break;
+      return XSocket::Restore(kernel_state, stream);
     case Type::SymbolicLink:
       return XSymbolicLink::Restore(kernel_state, stream);
     case Type::Thread:
       return XThread::Restore(kernel_state, stream);
     case Type::Timer:
-      break;
+      return XTimer::Restore(kernel_state, stream);
+    case Type::Device:
     case Type::Undefined:
       break;
   }
@@ -471,6 +495,19 @@ xe::threading::WaitHandle* XObject::GetWaitHandleForCurrentThread(size_t slot) {
 X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
                        uint32_t alertable, uint64_t* opt_timeout,
                        bool interruptible) {
+  const uint64_t remaining_host_ms =
+      opt_timeout
+          ? Clock::ScaleGuestDurationMillis(TimeoutTicksToMs(*opt_timeout))
+          : UINT64_MAX;
+  return WaitWithRemainingMs(wait_reason, processor_mode, alertable,
+                             remaining_host_ms, interruptible);
+}
+
+X_STATUS XObject::WaitWithRemainingMs(uint32_t wait_reason,
+                                      uint32_t processor_mode,
+                                      uint32_t alertable,
+                                      uint64_t remaining_host_ms,
+                                      bool interruptible) {
   auto wait_handle = GetWaitHandleForCurrentThread(0);
   if (!wait_handle) {
     // Object doesn't support waiting.
@@ -484,14 +521,28 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
     auto* scheduler = kernel_state()->guest_scheduler();
     auto* self = XThread::GetCurrentThread();
     X_KTHREAD* kthread = WaitEnter(wait_reason, processor_mode, alertable);
-    uint64_t deadline_ms = opt_timeout ? Clock::QueryHostUptimeMillis() +
-                                             Clock::ScaleGuestDurationMillis(
-                                                 TimeoutTicksToMs(*opt_timeout))
-                                       : 0;
+    const bool has_timeout = remaining_host_ms != UINT64_MAX;
+    uint64_t deadline_ms =
+        has_timeout ? Clock::QueryHostUptimeMillis() + remaining_host_ms : 0;
+    XThread::ScopedCheckpointYield yield_scope(
+        self, XThread::CheckpointYieldKind::kSingleWait);
+    if (self) {
+      auto& d = self->checkpoint_yield();
+      if (d.kind == XThread::CheckpointYieldKind::kSingleWait ||
+          d.kind == XThread::CheckpointYieldKind::kRtlEnterCriticalSection ||
+          d.kind == XThread::CheckpointYieldKind::kXamGetOverlappedResult) {
+        d.object_handle = handles_.empty() ? 0 : handle();
+        d.wait_reason = wait_reason;
+        d.wait_mode = processor_mode;
+        d.alertable = alertable != 0;
+        d.has_timeout = has_timeout;
+        d.deadline_ms = deadline_ms;
+      }
+    }
     const uint32_t entry_pulse_epoch = cooperative_pulse_epoch();
     EnterCooperativeWait(self);  // FIFO fairness for semaphores
     if (self) {
-      const uint32_t wait_handle_id = handle();
+      const uint32_t wait_handle_id = handles_.empty() ? 0 : handle();
       self->set_cooperative_wait_shape(XThread::CooperativeWaitKind::kSingle,
                                        &wait_handle_id, 1);
     }
@@ -535,10 +586,9 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
     return status;
   }
 
-  auto timeout_ms =
-      opt_timeout ? std::chrono::milliseconds(Clock::ScaleGuestDurationMillis(
-                        TimeoutTicksToMs(*opt_timeout)))
-                  : std::chrono::milliseconds::max();
+  auto timeout_ms = (remaining_host_ms != UINT64_MAX)
+                        ? std::chrono::milliseconds(remaining_host_ms)
+                        : std::chrono::milliseconds::max();
 
   X_KTHREAD* kthread = WaitEnter(wait_reason, processor_mode, alertable);
   xe::threading::WaitResult result;
@@ -611,6 +661,18 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
       wait_object->LeaveCooperativeWait(self);
       WaitExit(self, kthread, signal_status);
       return signal_status;
+    }
+    XThread::ScopedCheckpointYield yield_scope(
+        self, XThread::CheckpointYieldKind::kSingleWait);
+    if (self) {
+      auto& d = self->checkpoint_yield();
+      d.object_handle =
+          wait_object->handles().empty() ? 0 : wait_object->handle();
+      d.wait_reason = wait_reason;
+      d.wait_mode = processor_mode;
+      d.alertable = alertable != 0;
+      d.has_timeout = opt_timeout != nullptr;
+      d.deadline_ms = deadline_ms;
     }
     X_STATUS status = CooperativeWait(
         scheduler, self, kthread, wait_object, alertable != 0, deadline_ms,
@@ -695,6 +757,18 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
                                uint32_t wait_type, uint32_t wait_reason,
                                uint32_t processor_mode, uint32_t alertable,
                                uint64_t* opt_timeout) {
+  const uint64_t remaining_host_ms =
+      opt_timeout
+          ? Clock::ScaleGuestDurationMillis(TimeoutTicksToMs(*opt_timeout))
+          : UINT64_MAX;
+  return WaitMultipleWithRemainingMs(count, objects, wait_type, wait_reason,
+                                     processor_mode, alertable,
+                                     remaining_host_ms);
+}
+
+X_STATUS XObject::WaitMultipleWithRemainingMs(
+    uint32_t count, XObject** objects, uint32_t wait_type, uint32_t wait_reason,
+    uint32_t processor_mode, uint32_t alertable, uint64_t remaining_host_ms) {
   static constexpr uint32_t kMaxWaitHandles = 64;
   xe::threading::WaitHandle* wait_handles[kMaxWaitHandles];
   // Both the handle array and the stand-in pool are sized for this.
@@ -719,10 +793,9 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
     // static, so reach the scheduler through an object.
     auto* scheduler = objects[0]->kernel_state()->guest_scheduler();
     X_KTHREAD* kthread = WaitEnter(wait_reason, processor_mode, alertable);
-    uint64_t deadline_ms = opt_timeout ? Clock::QueryHostUptimeMillis() +
-                                             Clock::ScaleGuestDurationMillis(
-                                                 TimeoutTicksToMs(*opt_timeout))
-                                       : 0;
+    const bool has_timeout = remaining_host_ms != UINT64_MAX;
+    uint64_t deadline_ms =
+        has_timeout ? Clock::QueryHostUptimeMillis() + remaining_host_ms : 0;
     uint32_t entry_pulse_epochs[kMaxWaitHandles];
     uint32_t handle_ids[kMaxWaitHandles];
     for (size_t i = 0; i < count; ++i) {
@@ -746,7 +819,20 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
       }
     }
     auto* self = XThread::GetCurrentThread();
+    XThread::ScopedCheckpointYield yield_scope(
+        self, XThread::CheckpointYieldKind::kMultiWait);
     if (self) {
+      auto& d = self->checkpoint_yield();
+      d.wait_count = count;
+      d.wait_type = wait_type;
+      d.wait_reason = wait_reason;
+      d.wait_mode = processor_mode;
+      d.alertable = alertable != 0;
+      d.has_timeout = has_timeout;
+      d.deadline_ms = deadline_ms;
+      for (uint32_t i = 0; i < count; ++i) {
+        d.wait_handles[i] = handle_ids[i];
+      }
       self->set_cooperative_wait_shape(
           wait_type ? XThread::CooperativeWaitKind::kMultiAny
                     : XThread::CooperativeWaitKind::kMultiAll,
@@ -829,10 +915,9 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
         });
   }
 
-  auto timeout_ms =
-      opt_timeout ? std::chrono::milliseconds(Clock::ScaleGuestDurationMillis(
-                        TimeoutTicksToMs(*opt_timeout)))
-                  : std::chrono::milliseconds::max();
+  auto timeout_ms = (remaining_host_ms != UINT64_MAX)
+                        ? std::chrono::milliseconds(remaining_host_ms)
+                        : std::chrono::milliseconds::max();
 
   X_KTHREAD* kthread = WaitEnter(wait_reason, processor_mode, alertable);
   X_STATUS status;

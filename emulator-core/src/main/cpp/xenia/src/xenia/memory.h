@@ -413,6 +413,8 @@ class BaseHeap {
 
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
+  bool SavePageTable(ByteStream* stream);
+  bool RestorePageTable(ByteStream* stream);
 
   void Reset();
 
@@ -425,6 +427,8 @@ class BaseHeap {
 
   // Rebuilds free_blocks_ by scanning page_table_. Used after Restore.
   void RebuildFreeBlocks();
+  void ReapplyHostProtectForGuestRange(uint32_t start_page,
+                                       uint32_t page_count);
 
   // Removes (or splits) the free block covering the given page range.
   void RemoveFreeBlock(uint32_t start_page, uint32_t page_count);
@@ -536,6 +540,10 @@ class PhysicalHeap : public BaseHeap {
 
   // The 0-512mb heap every physical allocation is recorded in.
   BaseHeap* parent_heap() const { return parent_heap_; }
+
+  // Clears all write/read watch bits and restores host protection on this
+  // physical view to match guest page_table_ permissions.
+  void ResetWriteWatches();
 
   uint32_t SystemPagenumToGuestPagenum(uint32_t num) const {
     uint32_t system_base = num << system_page_shift_;

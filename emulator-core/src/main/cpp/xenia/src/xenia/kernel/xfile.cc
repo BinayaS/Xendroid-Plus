@@ -13,6 +13,7 @@
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/filesystem.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/threading.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
@@ -39,8 +40,12 @@ XFile::XFile() : XObject(kObjectType), completion_port_lock_() {
 
 XFile::~XFile() {
   // TODO(benvanik): signal that the file is closing?
-  async_event_->Set();
-  file_->Destroy();
+  if (async_event_) {
+    async_event_->Set();
+  }
+  if (file_) {
+    file_->Destroy();
+  }
 }
 
 GuestScheduler::BlockingCallClass XFile::io_call_class() const {
@@ -329,6 +334,7 @@ void XFile::AwaitDriveTime(uint64_t deadline_ms) {
     return;
   }
   scheduler->NoteDriveWait(deadline_ms - now);
+  XThread::ScopedUncheckpointableYield unckpt(self);
   self->set_cooperative_wait_shape(XThread::CooperativeWaitKind::kDelay,
                                    nullptr, 0);
   while (Clock::QueryHostUptimeMillis() < deadline_ms) {
@@ -522,19 +528,34 @@ void XFile::RemoveIOCompletionPort(uint32_t key) {
 }
 
 bool XFile::Save(ByteStream* stream) {
-  // XELOGD("XFile {:08X} ({})", handle(),
-  //        file_->entry()->absolute_path().c_str());
-
   if (!SaveObject(stream)) {
     return false;
   }
 
-  stream->Write(file_->entry()->absolute_path());
+  stream->Write(file_ ? file_->entry()->absolute_path() : std::string());
   stream->Write<uint64_t>(position_);
-  stream->Write(file_access());
+  stream->Write<uint32_t>(file_ ? file_access() : 0u);
   stream->Write<bool>(
-      (file_->entry()->attributes() & vfs::kFileAttributeDirectory) != 0);
+      file_ ? ((file_->entry()->attributes() & vfs::kFileAttributeDirectory) !=
+               0)
+            : false);
   stream->Write<bool>(is_synchronous_);
+  stream->Write<bool>(is_alertable_);
+  stream->Write<bool>(is_buffered_);
+  const bool async_signaled =
+      async_event_ &&
+      threading::Wait(async_event_.get(), false, std::chrono::milliseconds(0)) ==
+          threading::WaitResult::kSuccess;
+  stream->Write<bool>(async_signaled);
+
+  {
+    std::lock_guard<std::mutex> lock(completion_port_lock_);
+    stream->Write<uint32_t>(static_cast<uint32_t>(completion_ports_.size()));
+    for (const auto& [key, port] : completion_ports_) {
+      stream->Write<uint32_t>(key);
+      stream->Write<uint32_t>(port ? port->handle() : 0u);
+    }
+  }
 
   return true;
 }
@@ -553,24 +574,63 @@ object_ref<XFile> XFile::Restore(KernelState* kernel_state,
   auto access = stream->Read<uint32_t>();
   auto is_directory = stream->Read<bool>();
   auto is_synchronous = stream->Read<bool>();
+  auto is_alertable = stream->Read<bool>();
+  auto is_buffered = stream->Read<bool>();
+  auto async_signaled = stream->Read<bool>();
 
-  // XELOGD("XFile {:08X} ({})", file->handle(), abs_path);
-
-  vfs::File* vfs_file = nullptr;
-  vfs::FileAction action;
-  auto res = kernel_state->file_system()->OpenFile(
-      nullptr, abs_path, vfs::FileDisposition::kOpen, access, is_directory,
-      false, &vfs_file, &action);
-  if (XFAILED(res)) {
-    // XELOGE("Failed to open XFile: error {:08X}", res);
-    return object_ref<XFile>(file);
+  const uint32_t port_count = stream->Read<uint32_t>();
+  file->pending_completion_port_handles_.reserve(port_count);
+  for (uint32_t i = 0; i < port_count; ++i) {
+    const uint32_t key = stream->Read<uint32_t>();
+    const uint32_t port_handle = stream->Read<uint32_t>();
+    file->pending_completion_port_handles_.emplace_back(key, port_handle);
   }
 
-  file->file_ = vfs_file;
   file->position_ = position;
   file->is_synchronous_ = is_synchronous;
+  file->is_alertable_ = is_alertable;
+  file->is_buffered_ = is_buffered;
+  if (async_signaled && file->async_event_) {
+    file->async_event_->Set();
+  }
+
+  if (!abs_path.empty()) {
+    vfs::File* vfs_file = nullptr;
+    vfs::FileAction action;
+    auto res = kernel_state->file_system()->OpenFile(
+        nullptr, abs_path, vfs::FileDisposition::kOpen, access, is_directory,
+        false, &vfs_file, &action);
+    if (XSUCCEEDED(res)) {
+      file->file_ = vfs_file;
+    } else {
+      XELOGW("XFile::Restore {:08X}: failed to reopen '{}' ({:08X})",
+             file->handle(), abs_path, res);
+    }
+  }
 
   return object_ref<XFile>(file);
+}
+
+bool XFile::PostRestore() {
+  if (pending_completion_port_handles_.empty()) {
+    return true;
+  }
+  std::lock_guard<std::mutex> lock(completion_port_lock_);
+  for (const auto& [key, port_handle] : pending_completion_port_handles_) {
+    if (!port_handle) {
+      continue;
+    }
+    auto port =
+        kernel_state()->object_table()->LookupObject<XIOCompletion>(port_handle);
+    if (port) {
+      completion_ports_.emplace_back(key, std::move(port));
+    } else {
+      XELOGW("XFile::PostRestore {:08X}: missing XIOCompletion {:08X}",
+             handle(), port_handle);
+    }
+  }
+  pending_completion_port_handles_.clear();
+  return true;
 }
 
 void XFile::NotifyCompletion(X_STATUS status, uint32_t num_bytes,

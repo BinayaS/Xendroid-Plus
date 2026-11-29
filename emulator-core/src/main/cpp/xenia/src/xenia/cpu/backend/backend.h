@@ -19,6 +19,7 @@
 #include "xenia/cpu/thread_debug_info.h"
 
 namespace xe {
+class ByteStream;
 namespace cpu {
 class Breakpoint;
 class Function;
@@ -92,6 +93,23 @@ class Backend {
   */
   virtual void DeinitializeBackendContext(void* ctx) {}
   virtual void SetGuestRoundingMode(void* ctx, unsigned int mode) {};
+  virtual bool Save(ByteStream* stream) { return true; }
+  virtual bool Restore(ByteStream* stream) { return true; }
+  virtual bool SaveThreadContext(ByteStream* stream, void* ctx) {
+    return true;
+  }
+  virtual bool RestoreThreadContext(ByteStream* stream, void* ctx) {
+    return true;
+  }
+  virtual uint32_t HostToGuestNestDepth(void* ctx) const { return 0; }
+  virtual bool CapturePureJitStack(void* ctx, std::vector<uint8_t>& out_stack,
+                                   uint32_t& out_g2h_kind,
+                                   uint64_t& out_old_h2g_sp) const {
+    return false;
+  }
+  virtual void ResumePureJitStack(void* ctx, const void* saved_stack,
+                                  size_t saved_stack_size, uint32_t g2h_kind,
+                                  uint64_t old_h2g_sp) {}
   /*
         called by KeSetCurrentStackPointers in xboxkrnl_threading.cc just prior
   to calling XThread::Reenter this is an opportunity for a backend to clear any

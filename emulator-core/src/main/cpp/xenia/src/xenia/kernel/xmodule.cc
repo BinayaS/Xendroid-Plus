@@ -35,10 +35,14 @@ XModule::XModule(KernelState* kernel_state, ModuleType module_type,
 }
 
 XModule::~XModule() {
-  kernel_state_->UnregisterModule(this);
+  if (kernel_state_) {
+    kernel_state_->UnregisterModule(this);
 
-  // Destroy the loader data.
-  memory()->SystemHeapFree(hmodule_ptr_);
+    // Destroy the loader data.
+    if (hmodule_ptr_) {
+      memory()->SystemHeapFree(hmodule_ptr_);
+    }
+  }
 }
 
 bool XModule::Matches(const std::string_view name) const {
@@ -99,15 +103,12 @@ object_ref<XModule> XModule::Restore(KernelState* kernel_state,
   auto hmodule_ptr = stream->Read<uint32_t>();
 
   // Can only save user modules at the moment, so just redirect.
-  // TODO: Find a way to call RestoreObject here before UserModule::Restore.
-  auto module = UserModule::Restore(kernel_state, stream, path);
+  auto module = UserModule::Restore(kernel_state, stream, path, hmodule_ptr);
   if (!module) {
     return nullptr;
   }
 
   XELOGD("XModule {:08X} ({})", module->handle(), module->path());
-
-  module->hmodule_ptr_ = hmodule_ptr;
   return module;
 }
 

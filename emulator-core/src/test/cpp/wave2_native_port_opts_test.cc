@@ -293,7 +293,7 @@ void TestBlockAWiring(const std::filesystem::path& cpp_dir) {
 
   // Verify mandatory flush boundaries on dump / readback / tiling replication.
   const auto dump_pos =
-      rtc_cc.find("void VulkanRenderTargetCache::DumpRenderTargets(");
+      rtc_cc.find("VulkanRenderTargetCache::DumpRenderTargets(");
   WAVE2_CHECK(dump_pos != std::string::npos);
   const auto dump_flush =
       rtc_cc.find("FlushAllDeferredResolveClears();", dump_pos);
@@ -329,7 +329,7 @@ void TestBlockAWiring(const std::filesystem::path& cpp_dir) {
   // Verify discard boundaries without GPU work (RestoreEdramSnapshot)
   // and preservation across EndSubmission.
   const auto restore_pos =
-      rtc_cc.find("void VulkanRenderTargetCache::RestoreEdramSnapshot(");
+      rtc_cc.find("VulkanRenderTargetCache::RestoreEdramSnapshot(");
   WAVE2_CHECK(restore_pos != std::string::npos);
   const auto restore_discard =
       rtc_cc.find("DiscardAllDeferredResolveClears();", restore_pos);

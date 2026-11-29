@@ -561,6 +561,15 @@ add_library(xxhash STATIC
 target_include_directories(xxhash PUBLIC xxhash)
 
 # ==============================================================================
+# lz4 (BSD-2-Clause, v1.10.0)
+# ==============================================================================
+add_library(lz4 STATIC
+  lz4/lz4.c
+  lz4/lz4.h
+)
+target_include_directories(lz4 PUBLIC lz4)
+
+# ==============================================================================
 # zstd
 # ==============================================================================
 file(GLOB_RECURSE _zstd_common "zstd/lib/common/*.c" "zstd/lib/common/*.h")

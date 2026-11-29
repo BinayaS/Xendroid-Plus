@@ -1402,13 +1402,18 @@ struct host_set {
   }
 };
 
-int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
-                                 pointer_t<x_fd_set> readfds,
-                                 pointer_t<x_fd_set> writefds,
-                                 pointer_t<x_fd_set> exceptfds,
-                                 lpvoid_t timeout_ptr) {
-  XELOGD("NetDll_select: nfds={}, timeout={:08X}", nfds.value(),
-         timeout_ptr.guest_address());
+static int NetDllSelectWithHostTimeout(uint32_t nfds, uint32_t readfds_ptr,
+                                        uint32_t writefds_ptr,
+                                        uint32_t exceptfds_ptr,
+                                        bool has_timeout,
+                                        uint64_t timeout_ms) {
+  auto* mem = kernel_memory();
+  x_fd_set* readfds =
+      readfds_ptr ? mem->TranslateVirtual<x_fd_set*>(readfds_ptr) : nullptr;
+  x_fd_set* writefds =
+      writefds_ptr ? mem->TranslateVirtual<x_fd_set*>(writefds_ptr) : nullptr;
+  x_fd_set* exceptfds =
+      exceptfds_ptr ? mem->TranslateVirtual<x_fd_set*>(exceptfds_ptr) : nullptr;
 
   host_set host_readfds = {0};
   fd_set native_readfds = {0};
@@ -1437,14 +1442,11 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
     }
     host_exceptfds.Store(&native_exceptfds);
   }
+  timeval timeout = {0, 0};
   timeval* timeout_in = nullptr;
-  timeval timeout;
-  if (timeout_ptr) {
-    timeout = {static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[0]),
-               static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[1])};
-    Clock::ScaleGuestDurationTimeval(
-        reinterpret_cast<int32_t*>(&timeout.tv_sec),
-        reinterpret_cast<int32_t*>(&timeout.tv_usec));
+  if (has_timeout) {
+    timeout.tv_sec = static_cast<long>(timeout_ms / 1000);
+    timeout.tv_usec = static_cast<long>((timeout_ms % 1000) * 1000);
     timeout_in = &timeout;
   }
 #ifdef XE_PLATFORM_WIN32
@@ -1464,11 +1466,20 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
     // thread. Poll instead and park between polls until the timeout.
     auto* scheduler = kernel_state()->guest_scheduler();
     uint64_t deadline_ms = 0;
-    if (timeout_in) {
-      // Rounded up so it never waits less than asked.
-      deadline_ms = Clock::QueryHostUptimeMillis() +
-                    uint64_t(timeout.tv_sec) * 1000 +
-                    (timeout.tv_usec + 999) / 1000;
+    if (has_timeout) {
+      deadline_ms = Clock::QueryHostUptimeMillis() + timeout_ms;
+    }
+    XThread* self = XThread::GetCurrentFiberThread();
+    XThread::ScopedCheckpointYield yield_scope(
+        self, XThread::CheckpointYieldKind::kNetSelect);
+    if (self) {
+      auto& d = self->checkpoint_yield();
+      d.wait_count = nfds;
+      d.aux_ptr_1 = readfds_ptr;
+      d.aux_ptr_2 = writefds_ptr;
+      d.aux_ptr_3 = exceptfds_ptr;
+      d.has_timeout = has_timeout;
+      d.deadline_ms = deadline_ms;
     }
     while (true) {
       timeval poll_timeout = {0, 0};
@@ -1476,7 +1487,7 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
                    writefds ? &native_writefds : nullptr,
                    exceptfds ? &native_exceptfds : nullptr, &poll_timeout);
       if (ret != 0 ||
-          (timeout_in && Clock::QueryHostUptimeMillis() >= deadline_ms)) {
+          (has_timeout && Clock::QueryHostUptimeMillis() >= deadline_ms)) {
         break;
       }
       // A select with nothing ready empties the sets. Refill them first.
@@ -1520,6 +1531,37 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
 
   // TODO(gibbed): modify ret to be what's actually copied to the guest fd_sets?
   return ret;
+}
+
+int xeCompleteNetSelectResume(uint32_t nfds, uint32_t readfds_ptr,
+                              uint32_t writefds_ptr, uint32_t exceptfds_ptr,
+                              bool has_timeout, uint64_t remaining_ms) {
+  return NetDllSelectWithHostTimeout(nfds, readfds_ptr, writefds_ptr,
+                                     exceptfds_ptr, has_timeout, remaining_ms);
+}
+
+int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
+                                 pointer_t<x_fd_set> readfds,
+                                 pointer_t<x_fd_set> writefds,
+                                 pointer_t<x_fd_set> exceptfds,
+                                 lpvoid_t timeout_ptr) {
+  XELOGD("NetDll_select: nfds={}, timeout={:08X}", nfds.value(),
+         timeout_ptr.guest_address());
+  bool has_timeout = false;
+  uint64_t timeout_ms = 0;
+  if (timeout_ptr) {
+    timeval timeout = {static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[0]),
+                       static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[1])};
+    Clock::ScaleGuestDurationTimeval(
+        reinterpret_cast<int32_t*>(&timeout.tv_sec),
+        reinterpret_cast<int32_t*>(&timeout.tv_usec));
+    has_timeout = true;
+    timeout_ms = uint64_t(std::max<int32_t>(0, timeout.tv_sec)) * 1000 +
+                 uint64_t(std::max<int32_t>(0, timeout.tv_usec) + 999) / 1000;
+  }
+  return NetDllSelectWithHostTimeout(
+      nfds, readfds.guest_address(), writefds.guest_address(),
+      exceptfds.guest_address(), has_timeout, timeout_ms);
 }
 DECLARE_XAM_EXPORT1(NetDll_select, kNetworking, kImplemented);
 

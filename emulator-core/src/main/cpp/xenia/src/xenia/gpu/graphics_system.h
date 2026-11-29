@@ -120,6 +120,7 @@ class GraphicsSystem {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+  void RebindHostThreadHandle();
 
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);

@@ -1044,6 +1044,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // happens once per replay.
   VkBuffer edram_snapshot_restore_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory edram_snapshot_restore_buffer_memory_ = VK_NULL_HANDLE;
+  uint32_t edram_snapshot_restore_buffer_memory_type_ = UINT32_MAX;
   EdramBufferModificationStatus edram_buffer_modification_status_ =
       EdramBufferModificationStatus::kUnmodified;
   VkDescriptorPool edram_storage_buffer_descriptor_pool_ = VK_NULL_HANDLE;
@@ -1929,18 +1930,20 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   // Writes contents of host render targets within rectangles from
   // ResolveInfo::GetCopyEdramTileSpan to edram_buffer_ - with the plain 1x1
-  // tile layout if native_layout is set.
+  // tile layout if native_layout is set. If complete_out is non-null, writes
+  // whether every rectangle had a valid pipeline and sufficient RT height.
   void DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
                          uint32_t dump_rows, uint32_t dump_pitch,
-                         bool native_layout);
+                         bool native_layout, bool* complete_out = nullptr);
 
   void DumpAllRenderTargetsToEdram() override;
   bool BeginEdramSnapshotReadback() override;
-  const void* MapEdramSnapshotReadback() override;
-  void EndEdramSnapshotReadback() override;
 
  public:
-  void RestoreEdramSnapshot(const void* snapshot);
+  bool BeginCheckpointEdramReadback();
+  const void* MapEdramSnapshotReadback() override;
+  void EndEdramSnapshotReadback() override;
+  void RestoreEdramSnapshot(const void* snapshot, bool* ok_out = nullptr);
 
  private:
   bool gamma_render_target_as_unorm16_ = false;

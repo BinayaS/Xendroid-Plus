@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "xe_live_bench_logic.h"
 #include "xe_pad_script_parser.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/frame_stats.h"
@@ -52,8 +53,11 @@ std::thread g_player_thread;
 std::atomic<bool> g_player_stop{false};
 std::atomic<bool> g_live_pulse_latched{false};
 std::atomic<uint64_t> g_live_generation{1};
+std::atomic<uint64_t> g_tick_origin{0};
 std::string g_last_spec;
+std::string g_checkpoint_script_spec;
 std::string g_last_live_pulse;
+std::string g_last_bench_mark;
 std::filesystem::path g_storage_root;
 
 // Layer 3: Asynchronous input recorder (observed on XInputGetState(0)).
@@ -157,10 +161,68 @@ struct ScriptPadAccumulator {
   }
 };
 
-uint64_t CurrentTick() {
+uint64_t RawCurrentTick() {
   const uint64_t swaps =
       xe::internal::source_issue_total().load(std::memory_order_acquire);
   return swaps ? swaps : uint64_t(xe::logging::GetFrameNumber());
+}
+
+uint64_t CurrentTick() {
+  const uint64_t raw = RawCurrentTick();
+  const uint64_t origin = g_tick_origin.load(std::memory_order_acquire);
+  return raw >= origin ? (raw - origin) : 0;
+}
+
+std::mutex g_bench_mark_mutex;
+bool g_first_swap_after_restore = false;
+
+void EmitBenchMarkIfChanged(std::string_view raw) {
+  bool first_swap;
+  {
+    std::lock_guard<std::mutex> lk(g_bench_mark_mutex);
+    first_swap = g_first_swap_after_restore;
+    g_first_swap_after_restore = false;
+    if (raw == g_last_bench_mark && !first_swap) {
+      return;
+    }
+    g_last_bench_mark = std::string(raw);
+  }
+  if (raw.empty()) {
+    return;
+  }
+  const LiveBenchMarkSpec m = ParseLiveBenchMarkSpec(raw);
+  if (!m.valid) {
+    XELOGW("XDROID-BENCH-LIVE: invalid marker '{}'", raw);
+    return;
+  }
+  if (m.phase == "restore_begin" && !first_swap) {
+    return;
+  }
+  const uint64_t tick = CurrentTick();
+  const uint32_t frame = xe::logging::GetFrameNumber();
+  const uint32_t draws =
+      xe::internal::last_frame_draw_count().load(std::memory_order_relaxed);
+  if (m.pause_on_mark) {
+    XELOGI("{} pause_on_mark=1 nonce={}",
+           FormatLiveBenchMarker(
+               m.phase == "restore_begin" ? "begin" : m.phase, m.arm, m.block,
+               tick, frame, draws),
+           m.nonce);
+    xe::FlushLog();
+    xe::internal::bench_mark_pause_generation().fetch_add(
+        1, std::memory_order_acq_rel);
+  } else {
+    XELOGI("{} nonce={}",
+           FormatLiveBenchMarker(
+               m.phase == "restore_begin" ? "begin" : m.phase, m.arm, m.block,
+               tick, frame, draws),
+           m.nonce);
+    xe::FlushLog();
+  }
+}
+
+void BenchMarkPropCallback(const char* value) {
+  EmitBenchMarkIfChanged(value ? std::string_view(value) : std::string_view());
 }
 
 void RunScriptThread(std::vector<PadScriptCommand> commands) {
@@ -262,9 +324,47 @@ void RunScriptThread(std::vector<PadScriptCommand> commands) {
           loop_counts.pop_back();
         }
         break;
-      case PadScriptOp::kMark:
-        XELOGI("XDROID-PAD mark {} tick={}", c.text, CurrentTick());
+      case PadScriptOp::kMark: {
+        const std::string_view text_sv(c.text);
+        if (text_sv.starts_with("bench ")) {
+          const uint64_t pre_raw = RawCurrentTick();
+          wait_cond([&] { return RawCurrentTick() > pre_raw; },
+                    std::chrono::milliseconds(200));
+          const LiveBenchMarkSpec m =
+              ParseLiveBenchMarkSpec(text_sv.substr(6));
+          if (m.valid) {
+            const uint32_t draws =
+                xe::internal::last_frame_draw_count().load(
+                    std::memory_order_relaxed);
+            if (m.pause_on_mark) {
+              XELOGI("{} pause_on_mark=1 nonce={}",
+                     FormatLiveBenchMarker(m.phase, m.arm, m.block,
+                                           CurrentTick(),
+                                           xe::logging::GetFrameNumber(),
+                                           draws),
+                     m.nonce);
+              xe::FlushLog();
+              if (auto xsav_cb = xe::internal::xsav_live_callback().load(
+                      std::memory_order_acquire)) {
+                const std::string pause_cmd = FormatImmediatePauseCommand(
+                    FormatMarkPauseNonce(m.nonce));
+                xsav_cb(pause_cmd.c_str());
+              }
+            } else {
+              XELOGI("{}", FormatLiveBenchMarker(
+                               m.phase, m.arm, m.block, CurrentTick(),
+                               xe::logging::GetFrameNumber(), draws));
+              xe::FlushLog();
+            }
+            break;
+          }
+        }
+        XELOGI("XDROID-PAD mark {} tick={} frame={} draws={}", c.text,
+               CurrentTick(), xe::logging::GetFrameNumber(),
+               xe::internal::last_frame_draw_count().load(
+                   std::memory_order_relaxed));
         break;
+      }
       case PadScriptOp::kEnd:
         pc = commands.size();
         break;
@@ -433,20 +533,8 @@ void RecordPropCallback(const char* raw) {
   StartRecordLocked(g_storage_root, spec);
 }
 
-}  // namespace
-
-void PadScriptInstallCallbacks() {
-  xe::internal::pad_live_callback().store(&LivePropCallback,
-                                          std::memory_order_release);
-  xe::internal::pad_script_live_callback().store(&ScriptPropCallback,
-                                                 std::memory_order_release);
-  xe::internal::pad_record_live_callback().store(&RecordPropCallback,
-                                                 std::memory_order_release);
-}
-
-void PadScriptStart(const std::filesystem::path& storage_root,
-                    std::string_view spec) {
-  std::lock_guard<std::mutex> lock(g_control_mutex);
+void StartPadScriptLocked(const std::filesystem::path& storage_root,
+                          std::string_view spec) {
   g_storage_root = storage_root;
   if (spec.empty() || spec == g_last_spec) {
     return;
@@ -458,8 +546,10 @@ void PadScriptStart(const std::filesystem::path& storage_root,
   }
   ClearScriptState();
   if (spec == "stop") {
+    g_checkpoint_script_spec.clear();
     return;
   }
+  g_checkpoint_script_spec = std::string(spec);
 
   std::filesystem::path full;
   if (!pad_detail::ResolvePadScriptPathUnderRoot(storage_root, spec, full)) {
@@ -487,10 +577,71 @@ void PadScriptStart(const std::filesystem::path& storage_root,
            err.text, spec);
     return;
   }
-  XELOGI("XDROID-PAD start file={} lines={}", spec, cmds.size());
+  XELOGI("XDROID-PAD start file={} lines={} origin_tick={}", spec, cmds.size(),
+         g_tick_origin.load(std::memory_order_acquire));
   g_player_stop.store(false, std::memory_order_relaxed);
   g_player_thread = std::thread(RunScriptThread, std::move(cmds));
 }
+
+void CheckpointResetCallbackThunk() { PadScriptResetForCheckpoint(); }
+
+}  // namespace
+
+void PadScriptInstallCallbacks() {
+  xe::internal::pad_live_callback().store(&LivePropCallback,
+                                          std::memory_order_release);
+  xe::internal::pad_script_live_callback().store(&ScriptPropCallback,
+                                                 std::memory_order_release);
+  xe::internal::pad_record_live_callback().store(&RecordPropCallback,
+                                                 std::memory_order_release);
+  xe::internal::bench_mark_live_callback().store(&BenchMarkPropCallback,
+                                                 std::memory_order_release);
+  xe::internal::pad_checkpoint_reset_callback().store(
+      &CheckpointResetCallbackThunk, std::memory_order_release);
+}
+
+void PadScriptStart(const std::filesystem::path& storage_root,
+                    std::string_view spec) {
+  std::lock_guard<std::mutex> lock(g_control_mutex);
+  StartPadScriptLocked(storage_root, spec);
+}
+
+void PadScriptResetForCheckpoint(std::string_view opt_spec) {
+  g_live_generation.fetch_add(1, std::memory_order_acq_rel);
+  ClearLiveState();
+  {
+    std::lock_guard<std::mutex> lk(g_bench_mark_mutex);
+    g_last_bench_mark.clear();
+    g_first_swap_after_restore = true;
+  }
+  std::lock_guard<std::mutex> lock(g_control_mutex);
+  if (g_player_thread.joinable()) {
+    g_player_stop.store(true, std::memory_order_relaxed);
+    g_player_thread.join();
+  }
+  ClearScriptState();
+  g_last_spec.clear();
+  g_last_live_pulse.clear();
+  g_live_pulse_latched.store(false, std::memory_order_release);
+
+  const uint64_t new_origin = RawCurrentTick();
+  g_tick_origin.store(new_origin, std::memory_order_release);
+  xe::internal::pad_checkpoint_tick_origin().store(new_origin,
+                                                   std::memory_order_release);
+  XELOGI("XDROID-PAD checkpoint-reset origin_raw_tick={} tick=0", new_origin);
+
+  const std::string spec_to_run = !opt_spec.empty()
+                                      ? std::string(opt_spec)
+                                      : (!g_checkpoint_script_spec.empty()
+                                             ? g_checkpoint_script_spec
+                                             : cvars::pad_script);
+  if (!spec_to_run.empty() && spec_to_run != "stop" &&
+      !g_storage_root.empty()) {
+    StartPadScriptLocked(g_storage_root, spec_to_run);
+  }
+}
+
+uint64_t PadScriptCurrentTick() { return CurrentTick(); }
 
 void PadScriptApplyLive(std::string_view spec) {
   if (spec.empty()) {
@@ -557,7 +708,15 @@ void PadScriptShutdown() {
                                                  std::memory_order_release);
   xe::internal::pad_record_live_callback().store(nullptr,
                                                  std::memory_order_release);
+  xe::internal::bench_mark_live_callback().store(nullptr,
+                                                 std::memory_order_release);
+  xe::internal::pad_checkpoint_reset_callback().store(
+      nullptr, std::memory_order_release);
   g_live_generation.fetch_add(1, std::memory_order_acq_rel);
+  {
+    std::lock_guard<std::mutex> lk(g_bench_mark_mutex);
+    g_last_bench_mark.clear();
+  }
   std::lock_guard<std::mutex> lock(g_control_mutex);
   StopRecordLocked();
   g_last_rec_prop.clear();
@@ -566,8 +725,10 @@ void PadScriptShutdown() {
     g_player_thread.join();
   }
   g_last_spec.clear();
+  g_checkpoint_script_spec.clear();
   g_last_live_pulse.clear();
   g_live_pulse_latched.store(false, std::memory_order_release);
+  g_tick_origin.store(0, std::memory_order_release);
   ClearScriptState();
   ClearLiveState();
 }

@@ -13,6 +13,8 @@
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 
+#include "../../../../../xe_live_bench_logic.h"
+
 #include "xenia/ui/vulkan/zerofg_config.h"
 
 #include <atomic>
@@ -30,9 +32,11 @@
 #include <sys/system_properties.h>
 #endif
 
+#include "third_party/lz4/lz4.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/android_thermal.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/frame_stats.h"
@@ -667,7 +671,13 @@ void PollDebugPropertyOverrides(CommandProcessor& command_processor) {
   ApplyLiveOptions();
 #if defined(__ANDROID__)
   static uint32_t frames_since_poll = 0;
-  if (++frames_since_poll < 30) {
+  char live_bench_value[PROP_VALUE_MAX] = {};
+  const bool live_bench =
+      __system_property_get("debug.xendroid.live_bench", live_bench_value) >
+          0 &&
+      xendroid::ParseLiveBenchFlag(live_bench_value);
+  const uint32_t poll_interval = xendroid::ComputeDebugPollInterval(live_bench);
+  if (++frames_since_poll < poll_interval) {
     return;
   }
   frames_since_poll = 0;
@@ -1189,6 +1199,243 @@ void VulkanCommandProcessor::WaitUntilGpuIdleForBench() {
   AwaitAllQueueOperationsCompletion();
 }
 
+bool VulkanCommandProcessor::Save(ByteStream* stream) {
+  if (!stream || !render_target_cache_) {
+    return false;
+  }
+  // Fail cleanly BEFORE serializing CommandProcessor state, draining/flushing
+  // UMA buffers, or opening any submission when draw_resolution_scale > 1x so
+  // neither the stream nor emulator GPU state is partially mutated.
+  const uint32_t scale_x = render_target_cache_->draw_resolution_scale_x();
+  const uint32_t scale_y = render_target_cache_->draw_resolution_scale_y();
+  const auto scale_policy =
+      xendroid::EvaluateXsavEdramScalePolicy(scale_x, scale_y);
+  if (!scale_policy.supported) {
+    XELOGE("XSAV Save rejected (draw_resolution_scale={}x{}): {}", scale_x,
+           scale_y, scale_policy.reject_reason);
+    return false;
+  }
+  if (!AwaitAllQueueOperationsCompletion() || device_lost_) {
+    return false;
+  }
+  DrainSubmitWorker();
+  DrainCompletedUmaReadbacks(GetCompletedSubmission());
+
+  if (!CommandProcessor::Save(stream) || !BeginSubmission(false)) {
+    return false;
+  }
+
+  // Ensure every GPU-written UMA resolve still resident only in shared_memory_
+  // (including unread ranges skipped by readback_resolve_uma_read_watch and any
+  // late #163 queue entries) is host-visible and flushed to guest RAM before
+  // Memory::Save() snapshots physical RAM.
+  const bool flush_uma_to_guest_ram =
+      shared_memory_ && shared_memory_->IsHostMapped() && texture_cache_ &&
+      !texture_cache_->IsDrawResolutionScaled();
+  bool has_unflushed_uma = !pending_uma_readbacks_.empty();
+  if (flush_uma_to_guest_ram && !has_unflushed_uma) {
+    for (const auto& entry : uma_readback_last_write_) {
+      const auto copied_it = uma_readback_last_copied_.find(entry.first);
+      const uint64_t copied =
+          copied_it != uma_readback_last_copied_.end() ? copied_it->second : 0;
+      if (entry.second > copied) {
+        has_unflushed_uma = true;
+        break;
+      }
+    }
+  }
+  if (flush_uma_to_guest_ram && has_unflushed_uma) {
+    PushBufferMemoryBarrier(
+        shared_memory_->buffer(), 0, VK_WHOLE_SIZE,
+        guest_shader_pipeline_stages_ | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_HOST_READ_BIT, VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED, false);
+    SubmitBarriers(true);
+  }
+
+  const bool recorded = render_target_cache_->BeginCheckpointEdramReadback();
+  // Also submits any partially recorded dump and drains the async submit worker.
+  if (!AwaitAllQueueOperationsCompletion() || device_lost_) {
+    render_target_cache_->EndEdramSnapshotReadback();
+    return false;
+  }
+  DrainSubmitWorker();
+  DrainCompletedUmaReadbacks(GetCompletedSubmission());
+  if (flush_uma_to_guest_ram && has_unflushed_uma) {
+    constexpr uint32_t kPageBytes = 4096;
+    for (const auto& entry : uma_readback_last_write_) {
+      const auto copied_it = uma_readback_last_copied_.find(entry.first);
+      const uint64_t copied =
+          copied_it != uma_readback_last_copied_.end() ? copied_it->second : 0;
+      if (entry.second <= copied) {
+        continue;
+      }
+      const uint32_t address = uint32_t(entry.first >> 32);
+      const uint32_t length = uint32_t(entry.first);
+      if (!length || !IsResolveDestinationResident(address, length)) {
+        continue;
+      }
+      // Copy strictly 4 KiB pages currently marked GPU-written so any CPU-owned
+      // pages sharing the resolve region are never clobbered.
+      uint32_t pos = address;
+      const uint32_t end = address + length;
+      uint32_t run_start = 0;
+      uint32_t run_length = 0;
+      while (pos < end) {
+        const uint32_t page_end =
+            std::min(end, (pos + kPageBytes) & ~(kPageBytes - 1));
+        const uint32_t chunk_len = page_end - pos;
+        if (shared_memory_->IsRangeGpuWritten(pos, chunk_len)) {
+          if (!run_length) {
+            run_start = pos;
+          }
+          run_length += chunk_len;
+        } else if (run_length) {
+          shared_memory_->ReadHostMapped(run_start, run_length,
+                                         memory_->TranslatePhysical(run_start));
+          shared_memory_->NoteGuestCopy(
+              run_start, run_length,
+              SharedMemory::GuestCopySource::kResolveReadback);
+          run_length = 0;
+        }
+        pos = page_end;
+      }
+      if (run_length) {
+        shared_memory_->ReadHostMapped(run_start, run_length,
+                                       memory_->TranslatePhysical(run_start));
+        shared_memory_->NoteGuestCopy(
+            run_start, run_length,
+            SharedMemory::GuestCopySource::kResolveReadback);
+      }
+      uma_readback_last_copied_[entry.first] = entry.second;
+    }
+  }
+
+  const void* snapshot =
+      recorded ? render_target_cache_->MapEdramSnapshotReadback() : nullptr;
+  if (!snapshot) {
+    render_target_cache_->EndEdramSnapshotReadback();
+    XELOGE("XSAV: no complete native-resolution EDRAM readback");
+    return false;
+  }
+  const int raw_bytes = static_cast<int>(xenos::kEdramSizeBytes);
+  std::vector<char> comp(LZ4_compressBound(raw_bytes));
+  const int comp_size = LZ4_compress_default(
+      static_cast<const char*>(snapshot), comp.data(), raw_bytes,
+      static_cast<int>(comp.size()));
+  stream->Write<bool>(true);
+  if (comp_size > 0 && comp_size < raw_bytes) {
+    stream->Write<uint32_t>(static_cast<uint32_t>(comp_size));
+    stream->Write(comp.data(), comp_size);
+  } else {
+    stream->Write<uint32_t>(0);
+    stream->Write(snapshot, xenos::kEdramSizeBytes);
+  }
+  render_target_cache_->EndEdramSnapshotReadback();
+  return true;
+}
+
+bool VulkanCommandProcessor::Restore(ByteStream* stream) {
+  if (!stream || !render_target_cache_) {
+    return false;
+  }
+  // Fail cleanly BEFORE CommandProcessor::Restore() or FlushClearCachesNow()
+  // so registers, gamma LUTs, caches, and resident textures are never corrupted
+  // when draw_resolution_scale > 1x.
+  const uint32_t scale_x = render_target_cache_->draw_resolution_scale_x();
+  const uint32_t scale_y = render_target_cache_->draw_resolution_scale_y();
+  const auto scale_policy =
+      xendroid::EvaluateXsavEdramScalePolicy(scale_x, scale_y);
+  if (!scale_policy.supported) {
+    XELOGE("XSAV Restore rejected (draw_resolution_scale={}x{}): {}", scale_x,
+           scale_y, scale_policy.reject_reason);
+    return false;
+  }
+  if (!CommandProcessor::Restore(stream)) {
+    return false;
+  }
+
+  if (stream->offset() >= stream->data_length() || !stream->Read<bool>() ||
+      stream->data_length() - stream->offset() < sizeof(uint32_t)) {
+    return false;
+  }
+  const uint32_t comp_size = stream->Read<uint32_t>();
+  const size_t payload_size = comp_size ? comp_size : xenos::kEdramSizeBytes;
+  if (payload_size > stream->data_length() - stream->offset() ||
+      comp_size >= xenos::kEdramSizeBytes) {
+    return false;
+  }
+  const uint8_t* snapshot = stream->data() + stream->offset();
+  std::vector<uint8_t> decoded;
+  if (comp_size) {
+    decoded.resize(xenos::kEdramSizeBytes);
+    if (LZ4_decompress_safe(reinterpret_cast<const char*>(snapshot),
+                            reinterpret_cast<char*>(decoded.data()), comp_size,
+                            decoded.size()) !=
+        static_cast<int>(decoded.size())) {
+      XELOGE("XSAV: invalid compressed EDRAM");
+      return false;
+    }
+    snapshot = decoded.data();
+  }
+  stream->Advance(payload_size);
+  if (!render_target_cache_ || !AwaitAllQueueOperationsCompletion() ||
+      device_lost_) {
+    return false;
+  }
+  DrainSubmitWorker();
+  FlushClearCachesNow();
+  frame_open_ = false;
+  // Clear #163 deferred UMA readbacks and read-watch tracking while preserving
+  // resolve_read_callback_ and resolve_read_pages_ allocation so subsequent
+  // post-restore frames keep read-watching cleanly across 20x restores.
+  if (resolve_read_pages_) {
+    const uint32_t word_count = (SharedMemory::kBufferSize >> 12) / 64;
+    for (uint32_t i = 0; i < word_count; ++i) {
+      resolve_read_pages_[i].store(0, std::memory_order_relaxed);
+    }
+  }
+  resolve_armed_keys_.clear();
+  resolve_armed_key_order_.clear();
+  pending_uma_readbacks_.Clear();
+  uma_readback_last_write_.clear();
+  uma_readback_last_copied_.clear();
+  uma_readback_last_read_frame_.clear();
+  uma_readbacks_in_submission_ = false;
+  ResetMemexportPages();
+  sysconst_dirty_tracker_.InvalidateAll();
+  sysconst_memo_.valid = false;
+  current_samplers_fetch_up_to_date_vertex_ = 0;
+  current_samplers_fetch_up_to_date_pixel_ = 0;
+  pixel_spec_cache_.fetch_up_to_date = 0;
+  fetch_constants_decode_needed_ = UINT32_MAX;
+  if (pipeline_cache_) {
+    pipeline_cache_->InvalidateShaderLoadWatchCache();
+  }
+  msaa_4x_scene_depth_surfaces_.clear();
+  draw_samples_as_pixels_coarse_ = false;
+  frame_draw_index_ = 0;
+  guest_draw_count_ = 0;
+  memexport_batch_ = 0;
+  memexport_batch_vertex_shader_ = 0;
+  memexport_batch_pixel_shader_ = 0;
+  memexport_batch_next_draw_ = 0;
+  memexport_batch_sync_count_ = 0;
+
+  if (!BeginSubmission(true)) {
+    return false;
+  }
+  bool uploaded = false;
+  render_target_cache_->RestoreEdramSnapshot(snapshot, &uploaded);
+  const bool ok = EndSubmission(true) && AwaitAllQueueOperationsCompletion() &&
+                  !device_lost_ && uploaded;
+  ResetVkFrameSyncStatsAfterResume();
+  return ok;
+}
+
 void VulkanCommandProcessor::InvalidateGpuMemory() {
   CommandProcessor::InvalidateGpuMemory();
   shared_memory_->InvalidateAllPages();
@@ -1197,9 +1444,11 @@ void VulkanCommandProcessor::InvalidateGpuMemory() {
   if (pipeline_cache_) {
     pipeline_cache_->InvalidateShaderLoadWatchCache();
   }
-  // No watch fires for this, so the resolve-to-texture store tracking would
-  // keep images that the reloaded guest memory no longer matches.
+  // No watch fires for wholesale guest RAM replacement, so drop XXH3 content
+  // hashes, mark any surviving textures outdated, and clear resolve-to-texture
+  // store tracking so stale images/hashes cannot survive post-restore.
   if (texture_cache_) {
+    texture_cache_->InvalidateAllTextureHashesAndData();
     texture_cache_->InvalidateResolveStoreTracking();
   }
 }
@@ -2942,6 +3191,37 @@ void VulkanCommandProcessor::OnPause() {
     device_lost_ = true;
     graphics_system_->OnHostGpuLossFromAnyThread(true);
   }
+}
+
+void VulkanCommandProcessor::ResetVkFrameSyncStatsAfterResume() {
+  // Reap already-signaled submissions first so pre-pause submit->fence waits
+  // and GPU gaps are discarded before clearing accumulators.
+  CheckSubmissionCompletionAndDeviceLoss(0);
+  vk_frame_sync_stats_ = VkFrameSyncStats();
+  vk_submit_times_.clear();
+  frame_timestamp_prev_end_ = 0;
+  pass_bucket_stats_.clear();
+  resolve_bucket_stats_.clear();
+  pass_ts_dropped_ = 0;
+  if (!submission_open_) {
+    resolve_ts_count_ = 0;
+    pass_ts_count_ = 0;
+  }
+  async_worker_replay_ns_.store(0, std::memory_order_relaxed);
+  for (AwaitSite& site : await_sites) {
+    site = AwaitSite();
+  }
+  for (BarrierSite& site : barrier_sites) {
+    site = BarrierSite();
+  }
+  for (BarrierStages& stage : barrier_stages) {
+    stage = BarrierStages();
+  }
+}
+
+void VulkanCommandProcessor::OnResume() {
+  CommandProcessor::OnResume();
+  ResetVkFrameSyncStatsAfterResume();
 }
 
 void VulkanCommandProcessor::ShutdownContext() {
@@ -5758,8 +6038,76 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 
   // Frame boundary (!submission_open_): safe point to poll and apply live
   // debug.xendroid.async_submit_worker / debug.xendroid.submit_worker_nice
-  // toggles (draining before any 1 -> 0 transition).
+  // toggles (draining before any 1 -> 0 transition), then emit swap-synced
+  // live bench markers / checkpoint commands.
   PollAsyncSubmitWorkerProperties();
+#if defined(__ANDROID__)
+  {
+    static xendroid::FramedPauseGate framed_pause_gate;
+    char bench_mark_value[PROP_VALUE_MAX] = {};
+    const int bench_mark_len =
+        __system_property_get("debug.xendroid.bench_mark", bench_mark_value);
+    const std::string_view mark_sv =
+        bench_mark_len > 0 ? std::string_view(bench_mark_value)
+                           : std::string_view();
+    const uint64_t mark_pause_gen_before =
+        xe::internal::bench_mark_pause_generation().load(
+            std::memory_order_acquire);
+    if (auto cb = xe::internal::bench_mark_live_callback().load(
+            std::memory_order_acquire)) {
+      cb(bench_mark_len > 0 ? bench_mark_value : "");
+    }
+    if (xe::internal::bench_mark_pause_generation().load(
+            std::memory_order_acquire) != mark_pause_gen_before) {
+      // Deterministic on-swap freeze for pause_on_mark (Melhoria B2): holds
+      // the presented frame pixel-exact while host captures a screenshot over
+      // Wi-Fi, waking immediately if bench_mark changes, Pause()/Shutdown()
+      // queues pending work, or the 15s safety timeout expires.
+      const auto freeze_start = std::chrono::steady_clock::now();
+      while (true) {
+        char cur_mark[PROP_VALUE_MAX] = {};
+        const int cur_len =
+            __system_property_get("debug.xendroid.bench_mark", cur_mark);
+        const std::string_view cur_sv =
+            cur_len > 0 ? std::string_view(cur_mark) : std::string_view();
+        const uint64_t elapsed_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - freeze_start)
+                .count());
+        if (xendroid::ShouldReleaseMarkPause(
+                mark_sv, cur_sv,
+                has_pending_fns_.load(std::memory_order_acquire),
+                worker_running_.load(std::memory_order_acquire), elapsed_ms)) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+      OnResume();
+    }
+    char xsav_cmd_value[PROP_VALUE_MAX] = {};
+    const int xsav_cmd_len =
+        __system_property_get("debug.xendroid.xsav_cmd", xsav_cmd_value);
+    if (auto cb = xe::internal::xsav_live_callback().load(
+            std::memory_order_acquire)) {
+      const uint32_t abs_frame = xe::logging::GetFrameNumber();
+      const uint64_t raw_swaps =
+          xe::internal::source_issue_total().load(std::memory_order_acquire);
+      const uint64_t raw_tick = raw_swaps ? raw_swaps : uint64_t(abs_frame);
+      const uint64_t tick_origin =
+          xe::internal::pad_checkpoint_tick_origin().load(
+              std::memory_order_acquire);
+      const uint64_t rel_tick =
+          raw_tick >= tick_origin ? (raw_tick - tick_origin) : 0;
+      const auto decision = framed_pause_gate.Evaluate(
+          xsav_cmd_len > 0 ? std::string_view(xsav_cmd_value)
+                           : std::string_view(),
+          abs_frame, rel_tick);
+      if (decision.dispatch) {
+        cb(decision.command.c_str());
+      }
+    }
+  }
+#endif
 }
 
 void VulkanCommandProcessor::OnPrimaryBufferEnd() {
@@ -13191,36 +13539,85 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     closed_frame_submissions_[(frame_current_++) % kMaxFramesInFlight] =
         GetCurrentSubmission() - 1;
 
-    if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
-      DrainSubmitWorker();
-      cache_clear_requested_ = false;
-
-      DestroyScratchBuffer();
-
-      assert_true(command_buffers_submitted_.empty());
-      for (const CommandBuffer& command_buffer : command_buffers_writable_) {
-        dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
-      }
-      command_buffers_writable_.clear();
-
-      ClearTransientDescriptorPools();
-
-      uniform_buffer_pool_->ClearCache();
-
-      texture_cache_->ClearCache();
-
-      render_target_cache_->ClearCache();
-
-      // Not clearing the pipeline layouts and the descriptor set layouts as
-      // they're referenced by pipelines, which are not destroyed.
-
-      primitive_processor_->ClearCache();
-
-      shared_memory_->ClearCache();
+    if (cache_clear_requested_) {
+      FlushClearCachesNow();
     }
   }
 
   return true;
+}
+
+void VulkanCommandProcessor::FlushClearCachesNow() {
+  if (!AwaitAllQueueOperationsCompletion()) {
+    return;
+  }
+  DrainSubmitWorker();
+  cache_clear_requested_ = false;
+
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  DestroyScratchBuffer();
+
+  assert_true(command_buffers_submitted_.empty());
+  for (const CommandBuffer& command_buffer : command_buffers_writable_) {
+    dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
+  }
+  command_buffers_writable_.clear();
+
+  ClearTransientDescriptorPools();
+
+  uniform_buffer_pool_->ClearCache();
+  // MANDATORY: uniform_buffer_pool_->ClearCache() destroyed every VulkanPage
+  // (vkDestroyBuffer + vkFreeMemory). Reset cached constant buffer handles, BDA
+  // GPU addresses, float maps, descriptor set bindings, and descriptor buffer
+  // rings immediately so a mid-frame FlushClearCachesNow() (e.g. XSAV Restore)
+  // can never dereference freed VkBuffer/BDA pointers or leak ring headroom.
+  current_constant_buffers_up_to_date_ = 0;
+  std::memset(current_constant_buffer_infos_, 0,
+              sizeof(current_constant_buffer_infos_));
+  std::memset(current_constant_buffer_addresses_, 0,
+              sizeof(current_constant_buffer_addresses_));
+  std::memset(current_float_constant_map_vertex_, 0,
+              sizeof(current_float_constant_map_vertex_));
+  std::memset(current_float_constant_map_pixel_, 0,
+              sizeof(current_float_constant_map_pixel_));
+  std::memset(current_graphics_descriptor_sets_, 0,
+              sizeof(current_graphics_descriptor_sets_));
+  current_graphics_descriptor_sets_
+      [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] =
+          shared_memory_and_edram_descriptor_set_;
+  current_graphics_descriptor_set_values_up_to_date_ =
+      UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram;
+  current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+  constants_descriptor_set_valid_ = false;
+  if (use_descriptor_buffer_) {
+    // Reset() preserves initialized_, capacity_, alignment_, and
+    // reserved_prefix_ (keeping immutable Set 0 at Buffer 0 offset 0 intact).
+    descriptor_buffer_resource_.ring.Reset();
+    descriptor_buffer_sampler_.ring.Reset();
+    descriptor_buffers_bound_in_submission_ = false;
+    current_dbuf_set_offsets_
+        [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = 0;
+    current_dbuf_set_valid_
+        [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = true;
+    for (uint32_t s = 1; s < SpirvShaderTranslator::kDescriptorSetCount; ++s) {
+      current_dbuf_set_offsets_[s] = 0;
+      current_dbuf_set_valid_[s] = false;
+    }
+  }
+
+  texture_cache_->ClearCache();
+
+  render_target_cache_->ClearCache();
+
+  // Not clearing the pipeline layouts and the descriptor set layouts as
+  // they're referenced by pipelines, which are not destroyed.
+
+  primitive_processor_->ClearCache();
+
+  shared_memory_->ClearCache();
 }
 
 void VulkanCommandProcessor::ClearTransientDescriptorPools() {

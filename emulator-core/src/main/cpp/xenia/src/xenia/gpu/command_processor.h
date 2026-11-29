@@ -369,13 +369,14 @@ class CommandProcessor {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+  void RebindHostThreadHandle();
   // Times Resume() ended a pause, for state to restore after one.
   uint32_t resume_count() const {
     return resume_count_.load(std::memory_order_relaxed);
   }
 
-  bool Save(ByteStream* stream);
-  bool Restore(ByteStream* stream);
+  virtual bool Save(ByteStream* stream);
+  virtual bool Restore(ByteStream* stream);
 
  protected:
   struct IndexBufferInfo {
@@ -419,6 +420,7 @@ class CommandProcessor {
     uint64_t wait_reg_mem_unmet = 0;
     uint64_t wait_reg_mem_ns = 0;
     uint64_t interval_ns = 0;  // sum of swap-to-swap intervals
+    uint64_t interval_samples = 0;
     uint64_t interval_max_ns = 0;
     // Intervals over 37, 50 and 70 ms (1.1x, 1.5x and 2.1x the 33.3 ms of a
     // 30 fps frame): the stutter an average hides.
@@ -436,6 +438,10 @@ class CommandProcessor {
   void FrameStatsEndDraw(uint64_t begin_ns);
   void FrameStatsEndWaitRegMem(uint64_t begin_ns);
   void FrameStatsEndSwap(uint64_t begin_ns);
+  // Resets GpuFrame and ADPF frame-interval accumulators after a pause or XSAV
+  // restore so parked wall-clock time never contaminates the first post-resume
+  // reporting window.
+  void ResetFrameStatsAfterResume();
 
   // gpu_performance_hint (Android ADPF): the command thread's work per guest
   // frame - the frame interval minus its waits - reported at each swap.
@@ -546,6 +552,9 @@ class CommandProcessor {
   // vkQueueSubmit or command-buffer replay races with onPause, surface
   // recreation, or savestate Save/Load.
   virtual void OnPause() {}
+  // Called on the GPU Commands thread immediately after waking from
+  // pause_resume_event_ in Pause(), before any post-resume packets execute.
+  virtual void OnResume();
   // rarely needed, most register writes have no special logic here
   XE_NOINLINE
   void HandleSpecialRegisterWrite(uint32_t index, uint32_t value);

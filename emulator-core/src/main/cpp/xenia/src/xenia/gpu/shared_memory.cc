@@ -250,12 +250,25 @@ void SharedMemory::InvalidateAllPages() {
   }
   std::memset(system_page_flags_valid_and_gpu_written_, 0,
               num_system_page_flags_ * sizeof(uint64_t));
+  std::memset(system_page_flags_preserve_exempt_, 0,
+              num_system_page_flags_ * sizeof(uint64_t));
   std::memset(system_page_flags_invalidated_in_submission_, 0xFF,
               num_system_page_flags_ * sizeof(uint64_t));
   std::fill(system_page_flags_used_in_submission_.begin(),
             system_page_flags_used_in_submission_.end(), UINT64_MAX);
   std::fill(page_upload_hash_valid_.begin(), page_upload_hash_valid_.end(), 0);
+  std::fill(unwatched_pages_.begin(), unwatched_pages_.end(), 0);
+  std::fill(dirty_this_frame_.begin(), dirty_this_frame_.end(), 0);
+  std::fill(dirty_score_nonzero_.begin(), dirty_score_nonzero_.end(), 0);
+  std::fill(unwatch_candidates_.begin(), unwatch_candidates_.end(), 0);
+  std::fill(dirty_score_.begin(), dirty_score_.end(), 0);
+  unwatched_page_count_ = 0;
+  unwatch_decay_counter_ = 0;
   subpage_tracker_.InvalidateAll();
+  // Monotonically advance gpu_write_seq_log_ over all 512 MiB (never Reset!)
+  // so any pre-restore Texture::load_gpu_write_seq_ observes a full-range write
+  // and cannot skip reload via XXH3 hash comparison across repeated restores.
+  gpu_write_seq_log_.RecordWrite(0, kBufferSize);
 
   // Mark all chunks dirty so the next copy refreshes everything.
   dirty_blocks_ = 0xFFFFFFFF;
@@ -378,6 +391,10 @@ void SharedMemory::ClearCache() {
     delete[] pool;
   }
   watch_range_pools_.clear();
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    std::fill(texture_watched_pages_.begin(), texture_watched_pages_.end(), 0);
+  }
   SetSystemPageBlocksValidWithGpuDataWritten();
 }
 

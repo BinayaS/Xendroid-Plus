@@ -2390,6 +2390,7 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
                                          edram_snapshot_restore_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                          edram_snapshot_restore_buffer_memory_);
+  edram_snapshot_restore_buffer_memory_type_ = UINT32_MAX;
   EndEdramSnapshotReadback();
 
   descriptor_set_pool_sampled_image_x2_.reset();
@@ -12503,8 +12504,11 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
   return pipeline;
 }
 
-void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
+void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot, bool* ok_out) {
   DiscardAllDeferredResolveClears();
+  if (ok_out) {
+    *ok_out = false;
+  }
   if (IsDrawResolutionScaled()) {
     // Scaled EDRAM has no 1:1 mapping to a guest snapshot.
     return;
@@ -12521,7 +12525,8 @@ void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             ui::vulkan::util::MemoryPurpose::kUpload,
             edram_snapshot_restore_buffer_,
-            edram_snapshot_restore_buffer_memory_)) {
+            edram_snapshot_restore_buffer_memory_,
+            &edram_snapshot_restore_buffer_memory_type_)) {
       XELOGE(
           "VulkanRenderTargetCache: Failed to create the EDRAM snapshot "
           "restore buffer");
@@ -12577,6 +12582,9 @@ void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
           }
         }
       }
+      ui::vulkan::util::FlushMappedMemoryRange(
+          vulkan_device, edram_snapshot_restore_buffer_memory_,
+          edram_snapshot_restore_buffer_memory_type_);
       dfn.vkUnmapMemory(device, edram_snapshot_restore_buffer_memory_);
 
       command_processor_.PushImageMemoryBarrier(
@@ -12615,6 +12623,9 @@ void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
 
     case Path::kPixelShaderInterlock: {
       std::memcpy(upload_mapping, snapshot, xenos::kEdramSizeBytes);
+      ui::vulkan::util::FlushMappedMemoryRange(
+          vulkan_device, edram_snapshot_restore_buffer_memory_,
+          edram_snapshot_restore_buffer_memory_type_);
       dfn.vkUnmapMemory(device, edram_snapshot_restore_buffer_memory_);
       UseEdramBuffer(EdramBufferUsage::kTransferWrite);
       command_processor_.SubmitBarriers(true);
@@ -12629,7 +12640,26 @@ void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
     default:
       dfn.vkUnmapMemory(device, edram_snapshot_restore_buffer_memory_);
       assert_unhandled_case(GetPath());
+      return;
   }
+  if (ok_out) {
+    *ok_out = true;
+  }
+}
+
+bool VulkanRenderTargetCache::BeginCheckpointEdramReadback() {
+  if (IsDrawResolutionScaled()) {
+    return false;
+  }
+  if (GetPath() == Path::kHostRenderTargets) {
+    bool dump_complete = true;
+    DumpRenderTargets(0, xenos::kEdramTileCount, 1, xenos::kEdramTileCount,
+                      false, &dump_complete);
+    if (!dump_complete) {
+      return false;
+    }
+  }
+  return BeginEdramSnapshotReadback();
 }
 
 void VulkanRenderTargetCache::DumpAllRenderTargetsToEdram() {
@@ -12711,14 +12741,19 @@ void VulkanRenderTargetCache::EndEdramSnapshotReadback() {
                                          edram_snapshot_download_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(
       dfn.vkFreeMemory, device, edram_snapshot_download_buffer_memory_);
+  edram_snapshot_download_buffer_memory_type_ = UINT32_MAX;
 }
 
 void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
                                                 uint32_t dump_row_length_used,
                                                 uint32_t dump_rows,
                                                 uint32_t dump_pitch,
-                                                bool native_layout) {
+                                                bool native_layout,
+                                                bool* complete_out) {
   assert_true(GetPath() == Path::kHostRenderTargets);
+  if (complete_out) {
+    *complete_out = true;
+  }
 
   FlushAllDeferredResolveClears();
 
@@ -12730,6 +12765,8 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
 
   command_processor_.PushDebugMarker(
       "DumpRenderTargets (EDRAM Write): base tile %u", dump_base);
+
+  bool complete = true;
 
   // Ensure dumped render targets cover all rows read by their dispatches.
   for (ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
@@ -12771,6 +12808,7 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
             "omitting rectangle from EDRAM dump",
             rt_key.GetDebugName(), needed_guest_height);
         rectangle.render_target = nullptr;
+        complete = false;
       }
     }
   }
@@ -12782,6 +12820,9 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
       dump_rectangles_.end());
   if (dump_rectangles_.empty()) {
     command_processor_.PopDebugMarker();
+    if (complete_out) {
+      *complete_out = complete;
+    }
     return;
   }
 
@@ -12851,6 +12892,7 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
     DumpPipelineKey pipeline_key = invocation.pipeline_key;
     VkPipeline pipeline = GetDumpPipeline(pipeline_key);
     if (!pipeline) {
+      complete = false;
       continue;
     }
     command_processor_.BindExternalComputePipeline(pipeline);
@@ -12932,6 +12974,9 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
   }
 
   command_processor_.PopDebugMarker();
+  if (complete_out) {
+    *complete_out = complete;
+  }
 }
 
 }  // namespace vulkan

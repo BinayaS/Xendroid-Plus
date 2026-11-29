@@ -623,6 +623,8 @@ def run_live_abba_adb(
                     if rf_m is not None and rf_m.group(1) == "restored":
                         xsav_paused = False
                         restore_file_status = "restored"
+                        # Pause before save_mem so RAM snapshot and ref_entry.png capture the exact same frame.
+                        _pause_for_cool()
                         # Snapshot restored disk state into RAM for fast per-block restore_mem.
                         sm_nonce = uuid.uuid4().hex[:8]
                         dev.set_prop("debug.xendroid.xsav_cmd", f"save_mem#{sm_nonce}")

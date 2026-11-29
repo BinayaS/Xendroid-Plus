@@ -31,6 +31,7 @@
 #endif
 #include "config.h"
 #include "third_party/fmt/include/fmt/format.h"
+#include "third_party/xxhash/xxhash.h"
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_stream.h"
@@ -1739,47 +1740,96 @@ bool Emulator::SaveToStream(ByteStream* stream) {
     Pause();
   }
 
-  stream->Write(kEmulatorSaveSignature);
-  stream->Write(kEmulatorSaveVersion);
-  stream->Write(title_id_.has_value());
-  if (title_id_.has_value()) {
-    stream->Write(title_id_.value());
-  }
+  auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
+    return XXH3_64bits(data, len);
+  };
+
+  const size_t start_offset = stream->offset();
   const Clock::SavedState clock_state = Clock::SaveState();
-  stream->Write(&clock_state, sizeof(clock_state));
+
+  XsavEnvelopeHeader hdr{};
+  hdr.magic = kXsavMagic;
+  hdr.format_version = kXsavFormatVersion;
+  hdr.header_size = sizeof(XsavEnvelopeHeader);
+  hdr.flags = title_id_.has_value() ? kXsavFlagHasTitleId : kXsavFlagNone;
+  hdr.title_id = title_id_.value_or(0u);
+  hdr.section_count = kXsavExpectedSectionCount;
+  hdr.clock_time_scalar = clock_state.time_scalar;
+  hdr.clock_tick_frequency = clock_state.tick_frequency;
+  hdr.clock_system_time_base = clock_state.system_time_base;
+  hdr.clock_guest_tick_count = clock_state.guest_tick_count;
+  stream->Write(&hdr, sizeof(hdr));
 
   // It's important we don't hold the global lock here! XThreads need to step
   // forward (possibly through guarded regions) without worry!
-  constexpr fourcc_t kSecProc = make_fourcc("PROC");
-  constexpr fourcc_t kSecGrfx = make_fourcc("GRFX");
-  constexpr fourcc_t kSecAudi = make_fourcc("AUDI");
-  constexpr fourcc_t kSecKrnl = make_fourcc("KRNL");
-  constexpr fourcc_t kSecMemo = make_fourcc("MEMO");
-  constexpr fourcc_t kSecEnd = make_fourcc("XEND");
+  auto write_section = [&](uint32_t fourcc, auto&& save_fn) -> bool {
+    const size_t sec_hdr_off = stream->offset();
+    XsavSectionHeader sec_hdr{};
+    sec_hdr.fourcc = fourcc;
+    sec_hdr.section_version = kXsavSectionVersion;
+    stream->Write(&sec_hdr, sizeof(sec_hdr));
+    const size_t sec_data_off = stream->offset();
+    if (!stream->ok() || !save_fn(stream) || !stream->ok()) {
+      return false;
+    }
+    const size_t sec_end_off = stream->offset();
+    const size_t sec_size = sec_end_off - sec_data_off;
+    sec_hdr.section_size = static_cast<uint64_t>(sec_size);
+    sec_hdr.section_xxh3 =
+        xxh3_hash(stream->data() + sec_data_off, sec_size);
+    stream->set_offset(sec_hdr_off);
+    stream->Write(&sec_hdr, sizeof(sec_hdr));
+    stream->set_offset(sec_end_off);
+    return stream->ok();
+  };
 
-  bool ok = true;
+  bool ok = stream->ok();
   if (ok) {
-    stream->Write(kSecProc);
-    ok = processor_->Save(stream) && stream->ok();
+    ok = write_section(kXsavSecProc,
+                       [this](ByteStream* s) { return processor_->Save(s); });
   }
   if (ok) {
-    stream->Write(kSecGrfx);
-    ok = graphics_system_->Save(stream) && stream->ok();
+    ok = write_section(
+        kXsavSecGrfx,
+        [this](ByteStream* s) { return graphics_system_->Save(s); });
   }
   if (ok) {
-    stream->Write(kSecAudi);
-    ok = audio_system_->Save(stream) && stream->ok();
+    ok = write_section(
+        kXsavSecAudi,
+        [this](ByteStream* s) { return audio_system_->Save(s); });
   }
   if (ok) {
-    stream->Write(kSecKrnl);
-    ok = kernel_state_->Save(stream) && stream->ok();
+    ok = write_section(
+        kXsavSecKrnl,
+        [this](ByteStream* s) { return kernel_state_->Save(s); });
   }
   if (ok) {
-    stream->Write(kSecMemo);
-    ok = memory_->Save(stream) && stream->ok();
+    ok = write_section(kXsavSecMemo,
+                       [this](ByteStream* s) { return memory_->Save(s); });
   }
   if (ok) {
-    stream->Write(kSecEnd);
+    const size_t payload_begin = start_offset + sizeof(XsavEnvelopeHeader);
+    const size_t payload_end = stream->offset();
+    const uint64_t payload_hash =
+        xxh3_hash(stream->data() + payload_begin, payload_end - payload_begin);
+    const uint64_t total_size = static_cast<uint64_t>(
+        (payload_end - start_offset) + sizeof(XsavEnvelopeFooter));
+
+    XsavEnvelopeFooter ftr{};
+    ftr.magic = kXsavFooterMagic;
+    ftr.section_count = kXsavExpectedSectionCount;
+    ftr.total_size = total_size;
+    ftr.payload_xxh3 = payload_hash;
+    stream->Write(&ftr, sizeof(ftr));
+
+    const size_t end_offset = stream->offset();
+    hdr.total_size = total_size;
+    hdr.payload_xxh3 = payload_hash;
+    hdr.header_xxh3 =
+        xxh3_hash(&hdr, offsetof(XsavEnvelopeHeader, header_xxh3));
+    stream->set_offset(start_offset);
+    stream->Write(&hdr, sizeof(hdr));
+    stream->set_offset(end_offset);
     ok = stream->ok();
   }
 
@@ -1794,34 +1844,44 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
       !memory_ || !processor_) {
     return false;
   }
-  if (stream->data_length() <
-      sizeof(fourcc_t) + sizeof(uint32_t) + sizeof(bool) +
-          sizeof(Clock::SavedState)) {
-    XELOGE("Emulator::RestoreFromStream: truncated stream");
-    return false;
-  }
-  if (stream->Read<uint32_t>() != kEmulatorSaveSignature) {
-    XELOGE("Emulator::RestoreFromStream: invalid magic");
-    return false;
-  }
-  const uint32_t version = stream->Read<uint32_t>();
-  if (version != kEmulatorSaveVersion) {
-    XELOGE("Emulator::RestoreFromStream: unsupported version {}", version);
+
+  // Pre-validate the ENTIRE XSAV envelope (header, version, section bounds,
+  // section versions, footer, and XXH3 checksums) BEFORE pausing or touching
+  // any live emulator state.
+  auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
+    return XXH3_64bits(data, len);
+  };
+  const size_t base_offset = stream->offset();
+  const uint8_t* raw_base = stream->data() + base_offset;
+  XsavParsedEnvelope parsed{};
+  const XsavValidationStatus validation = PrevalidateXsavEnvelope(
+      raw_base, stream->remaining(), xxh3_hash, &parsed);
+  if (validation != XsavValidationStatus::kOk) {
+    XELOGE(
+        "Emulator::RestoreFromStream: pre-validation rejected snapshot "
+        "(status={}, failed_section={}, magic={:08X}, ver={}, size={}/{})",
+        XsavValidationStatusName(validation), parsed.failed_section_index,
+        parsed.header.magic, parsed.header.format_version,
+        parsed.header.total_size, stream->remaining());
     return false;
   }
 
-  auto has_title_id = stream->Read<bool>();
+  const bool has_title_id =
+      (parsed.header.flags & kXsavFlagHasTitleId) != 0u;
   std::optional<uint32_t> title_id;
   if (has_title_id) {
-    title_id = stream->Read<uint32_t>();
+    title_id = parsed.header.title_id;
   }
   if (title_id_ != title_id) {
     // Swapping between titles is unsupported at the moment.
     XELOGE("Emulator::RestoreFromStream: title_id mismatch");
     return false;
   }
-  Clock::SavedState clock_state = {};
-  stream->Read(&clock_state, sizeof(clock_state));
+  Clock::SavedState clock_state{};
+  clock_state.time_scalar = parsed.header.clock_time_scalar;
+  clock_state.tick_frequency = parsed.header.clock_tick_frequency;
+  clock_state.system_time_base = parsed.header.clock_system_time_base;
+  clock_state.guest_tick_count = parsed.header.clock_guest_tick_count;
 
   const bool was_paused = paused_.load(std::memory_order_acquire);
   if (!was_paused) {
@@ -1858,58 +1918,47 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
   auto lock = global_critical_region::AcquireDirect();
   kernel_state_->PrepareForRestore();
 
-  constexpr fourcc_t kSecProc = make_fourcc("PROC");
-  constexpr fourcc_t kSecGrfx = make_fourcc("GRFX");
-  constexpr fourcc_t kSecAudi = make_fourcc("AUDI");
-  constexpr fourcc_t kSecKrnl = make_fourcc("KRNL");
-  constexpr fourcc_t kSecMemo = make_fourcc("MEMO");
-  constexpr fourcc_t kSecEnd = make_fourcc("XEND");
-
-  auto check_sec = [&](fourcc_t expected, const char* name) -> bool {
-    const uint32_t got = stream->Read<uint32_t>();
-    if (stream->has_error() || got != expected) {
-      XELOGE("XSAV restore section mismatch before {}: got={:08X} exp={:08X} "
-             "off={}/{} err={}",
-             name, got, expected, stream->offset(), stream->data_length(),
-             stream->has_error() ? 1 : 0);
+  auto restore_section = [&](size_t idx, const char* name,
+                             auto&& restore_fn) -> bool {
+    const auto& span = parsed.sections[idx];
+    ByteStream sec_stream(const_cast<uint8_t*>(raw_base + span.payload_offset),
+                          span.payload_size);
+    if (!restore_fn(&sec_stream) || sec_stream.has_error()) {
+      XELOGE("Could not restore {}! (sec_off={}/{})", name, sec_stream.offset(),
+             span.payload_size);
       return false;
     }
     return true;
   };
 
   bool ok = true;
-  if (!check_sec(kSecProc, "processor") || !processor_->Restore(stream) ||
-      stream->has_error()) {
-    XELOGE("Could not restore processor! (off={}/{})", stream->offset(),
-           stream->data_length());
+  if (!restore_section(0, "processor",
+                       [this](ByteStream* s) { return processor_->Restore(s); })) {
     ok = false;
   }
-  if (ok && (!check_sec(kSecGrfx, "graphics") ||
-             !graphics_system_->Restore(stream) || stream->has_error())) {
-    XELOGE("Could not restore graphics system! (off={}/{})", stream->offset(),
-           stream->data_length());
+  if (ok && !restore_section(1, "graphics", [this](ByteStream* s) {
+        return graphics_system_->Restore(s);
+      })) {
     ok = false;
   }
-  if (ok && (!check_sec(kSecAudi, "audio") ||
-             !audio_system_->Restore(stream) || stream->has_error())) {
-    XELOGE("Could not restore audio system! (off={}/{})", stream->offset(),
-           stream->data_length());
+  if (ok && !restore_section(2, "audio", [this](ByteStream* s) {
+        return audio_system_->Restore(s);
+      })) {
     ok = false;
   }
-  if (ok && (!check_sec(kSecKrnl, "kernel") ||
-             !kernel_state_->Restore(stream) || stream->has_error())) {
-    XELOGE("Could not restore kernel state! (off={}/{})", stream->offset(),
-           stream->data_length());
+  if (ok && !restore_section(3, "kernel", [this](ByteStream* s) {
+        return kernel_state_->Restore(s);
+      })) {
     ok = false;
   }
-  if (ok && (!check_sec(kSecMemo, "memory") || !memory_->Restore(stream) ||
-             stream->has_error())) {
-    XELOGE("Could not restore memory! (off={}/{})", stream->offset(),
-           stream->data_length());
+  if (ok && !restore_section(4, "memory", [this](ByteStream* s) {
+        return memory_->Restore(s);
+      })) {
     ok = false;
   }
-  if (ok && !check_sec(kSecEnd, "end")) {
-    ok = false;
+  if (ok) {
+    stream->set_offset(base_offset +
+                       static_cast<size_t>(parsed.header.total_size));
   }
 
   if (!ok) {

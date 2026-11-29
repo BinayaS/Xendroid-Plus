@@ -28,12 +28,16 @@
 #include <vector>
 
 #include "third_party/lz4/lz4.h"
+#define XXH_INLINE_ALL
+#include "third_party/xxhash/xxhash.h"
 #include "xenia/base/byte_stream.h"
 
 #define XENIA_APU_AUDIO_SYSTEM_PURE_PAUSE_STATE_ONLY 1
 #include "xenia/apu/audio_system.h"
 #define XENIA_BASE_CLOCK_PURE_LOGIC_ONLY 1
 #include "xenia/base/clock.h"
+#define XENIA_EMULATOR_PURE_LOGIC_ONLY 1
+#include "xenia/emulator.h"
 #define XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY 1
 #include "xenia/memory.h"
 
@@ -426,6 +430,193 @@ void TestClockMulDivAndTripwirePauseSuppression() {
   XSAV_CHECK(tripwire.waited_seconds() == 30);
 }
 
+std::vector<uint8_t> BuildTestXsavEnvelope(
+    uint32_t title_id,
+    const std::array<std::vector<uint8_t>, xe::kXsavExpectedSectionCount>&
+        payloads,
+    uint32_t flags = xe::kXsavFlagHasTitleId, uint64_t timestamp = 0,
+    uint64_t session_cookie = 0, const char* build_tag = nullptr) {
+  auto xxh3 = [](const void* p, size_t n) -> uint64_t {
+    return XXH3_64bits(p, n);
+  };
+  std::vector<uint8_t> buf;
+  xe::ByteStream out(&buf);
+  xe::XsavEnvelopeHeader hdr{};
+  hdr.magic = xe::kXsavMagic;
+  hdr.format_version = xe::kXsavFormatVersion;
+  hdr.header_size = sizeof(xe::XsavEnvelopeHeader);
+  hdr.flags = flags;
+  hdr.title_id = title_id;
+  hdr.section_count = xe::kXsavExpectedSectionCount;
+  hdr.saved_timestamp_unix = timestamp;
+  hdr.session_code_cookie = session_cookie;
+  if (build_tag) {
+    std::strncpy(hdr.build_tag, build_tag, sizeof(hdr.build_tag) - 1);
+  }
+  out.Write(&hdr, sizeof(hdr));
+  for (size_t i = 0; i < xe::kXsavExpectedSectionCount; ++i) {
+    xe::XsavSectionHeader sh{};
+    sh.fourcc = xe::kXsavCanonicalSectionOrder[i];
+    sh.section_version = xe::kXsavSectionVersion;
+    sh.section_size = payloads[i].size();
+    sh.section_xxh3 = xxh3(payloads[i].data(), payloads[i].size());
+    out.Write(&sh, sizeof(sh));
+    if (!payloads[i].empty()) {
+      out.Write(payloads[i].data(), payloads[i].size());
+    }
+  }
+  const size_t payload_begin = sizeof(xe::XsavEnvelopeHeader);
+  const size_t payload_end = out.offset();
+  const uint64_t payload_hash =
+      xxh3(out.data() + payload_begin, payload_end - payload_begin);
+  const uint64_t total_size =
+      static_cast<uint64_t>(payload_end + sizeof(xe::XsavEnvelopeFooter));
+
+  xe::XsavEnvelopeFooter ftr{};
+  ftr.magic = xe::kXsavFooterMagic;
+  ftr.section_count = xe::kXsavExpectedSectionCount;
+  ftr.total_size = total_size;
+  ftr.payload_xxh3 = payload_hash;
+  out.Write(&ftr, sizeof(ftr));
+
+  const size_t end_off = out.offset();
+  hdr.total_size = total_size;
+  hdr.payload_xxh3 = payload_hash;
+  hdr.header_xxh3 =
+      xxh3(&hdr, offsetof(xe::XsavEnvelopeHeader, header_xxh3));
+  out.set_offset(0);
+  out.Write(&hdr, sizeof(hdr));
+  out.set_offset(end_off);
+  buf.resize(end_off);
+  return buf;
+}
+
+void TestXsavEnvelopePrevalidationAndXxh3() {
+  auto xxh3 = [](const void* p, size_t n) -> uint64_t {
+    return XXH3_64bits(p, n);
+  };
+  std::array<std::vector<uint8_t>, xe::kXsavExpectedSectionCount> payloads = {{
+      {0x50, 0x52, 0x4F, 0x43, 0x01, 0x02},
+      {0x47, 0x52, 0x46, 0x58, 0xAA, 0xBB, 0xCC},
+      {0x41, 0x55, 0x44, 0x49},
+      {0x4B, 0x52, 0x4E, 0x4C, 0x10, 0x20, 0x30, 0x40},
+      {0x4D, 0x45, 0x4D, 0x4F, 0xDE, 0xAD, 0xBE, 0xEF, 0x55},
+  }};
+  const std::vector<uint8_t> valid =
+      BuildTestXsavEnvelope(0x4D5307E6u, payloads);
+
+  xe::XsavParsedEnvelope valid_parsed{};
+  XSAV_CHECK(xe::PrevalidateXsavEnvelope(valid.data(), valid.size(), xxh3,
+                                         &valid_parsed) ==
+             xe::XsavValidationStatus::kOk);
+  XSAV_CHECK(valid_parsed.header.title_id == 0x4D5307E6u);
+  for (size_t i = 0; i < xe::kXsavExpectedSectionCount; ++i) {
+    XSAV_CHECK(valid_parsed.sections[i].fourcc ==
+               xe::kXsavCanonicalSectionOrder[i]);
+    XSAV_CHECK(valid_parsed.sections[i].section_version ==
+               xe::kXsavSectionVersion);
+    XSAV_CHECK(valid_parsed.sections[i].payload_size == payloads[i].size());
+    XSAV_CHECK(std::memcmp(valid.data() +
+                               valid_parsed.sections[i].payload_offset,
+                           payloads[i].data(), payloads[i].size()) == 0);
+  }
+
+  // Helper simulating atomic pre-validation gate before touching live state.
+  uint32_t live_state_mutations = 0;
+  xe::XsavParsedEnvelope parsed{};
+  auto try_restore = [&](const std::vector<uint8_t>& blob) {
+    const auto st =
+        xe::PrevalidateXsavEnvelope(blob.data(), blob.size(), xxh3, &parsed);
+    if (st == xe::XsavValidationStatus::kOk) {
+      ++live_state_mutations;
+    }
+    return st;
+  };
+
+  // 1. Truncated below minimum size and truncated by 1 byte.
+  std::vector<uint8_t> tiny(32, 0);
+  XSAV_CHECK(try_restore(tiny) == xe::XsavValidationStatus::kTruncated);
+  std::vector<uint8_t> trunc = valid;
+  trunc.pop_back();
+  XSAV_CHECK(try_restore(trunc) == xe::XsavValidationStatus::kTruncated);
+
+  // 2. Wrong magic.
+  std::vector<uint8_t> bad_magic = valid;
+  bad_magic[0] ^= 0xFFu;
+  XSAV_CHECK(try_restore(bad_magic) == xe::XsavValidationStatus::kInvalidMagic);
+
+  // 3. Unsupported legacy format version (v2).
+  std::vector<uint8_t> bad_ver = valid;
+  const uint32_t old_ver = 2u;
+  std::memcpy(bad_ver.data() + offsetof(xe::XsavEnvelopeHeader, format_version),
+              &old_ver, sizeof(old_ver));
+  XSAV_CHECK(try_restore(bad_ver) ==
+             xe::XsavValidationStatus::kUnsupportedFormatVersion);
+
+  // 4. Corrupted header metadata (fails header XXH3).
+  std::vector<uint8_t> bad_hdr = valid;
+  bad_hdr[offsetof(xe::XsavEnvelopeHeader, title_id)] ^= 0x01u;
+  XSAV_CHECK(try_restore(bad_hdr) ==
+             xe::XsavValidationStatus::kHeaderChecksumMismatch);
+
+  // 5. Single bit flip inside MEMO payload -> fails payload XXH3.
+  std::vector<uint8_t> bitflip = valid;
+  bitflip[valid_parsed.sections[4].payload_offset] ^= 0x01u;
+  XSAV_CHECK(try_restore(bitflip) ==
+             xe::XsavValidationStatus::kPayloadChecksumMismatch);
+
+  // 6. Re-signed payload_xxh3 + header_xxh3 with corrupted section payload ->
+  //    must still be caught by per-section XXH3!
+  auto resign_envelope = [&](std::vector<uint8_t>& blob) {
+    xe::XsavEnvelopeHeader h{};
+    std::memcpy(&h, blob.data(), sizeof(h));
+    const size_t p_begin = sizeof(xe::XsavEnvelopeHeader);
+    const size_t p_end = blob.size() - sizeof(xe::XsavEnvelopeFooter);
+    h.total_size = blob.size();
+    h.payload_xxh3 = xxh3(blob.data() + p_begin, p_end - p_begin);
+    h.header_xxh3 = xxh3(&h, offsetof(xe::XsavEnvelopeHeader, header_xxh3));
+    std::memcpy(blob.data(), &h, sizeof(h));
+    xe::XsavEnvelopeFooter f{};
+    std::memcpy(&f, blob.data() + p_end, sizeof(f));
+    f.total_size = h.total_size;
+    f.payload_xxh3 = h.payload_xxh3;
+    std::memcpy(blob.data() + p_end, &f, sizeof(f));
+  };
+  resign_envelope(bitflip);
+  XSAV_CHECK(try_restore(bitflip) ==
+             xe::XsavValidationStatus::kSectionChecksumMismatch);
+  XSAV_CHECK(parsed.failed_section_index == 4u);
+
+  // 7. Unsupported section_version in AUDI section.
+  std::vector<uint8_t> bad_sec_ver = valid;
+  const size_t audi_hdr_off =
+      valid_parsed.sections[2].payload_offset - sizeof(xe::XsavSectionHeader);
+  const uint32_t future_sec_ver = 99u;
+  std::memcpy(bad_sec_ver.data() + audi_hdr_off +
+                  offsetof(xe::XsavSectionHeader, section_version),
+              &future_sec_ver, sizeof(future_sec_ver));
+  resign_envelope(bad_sec_ver);
+  XSAV_CHECK(try_restore(bad_sec_ver) ==
+             xe::XsavValidationStatus::kUnsupportedSectionVersion);
+
+  // 8. Unexpected section FourCC order.
+  std::vector<uint8_t> bad_fourcc = valid;
+  const uint32_t wrong_cc = xe::MakeXsavFourCC('N', 'O', 'P', 'E');
+  std::memcpy(bad_fourcc.data() + audi_hdr_off, &wrong_cc, sizeof(wrong_cc));
+  resign_envelope(bad_fourcc);
+  XSAV_CHECK(try_restore(bad_fourcc) ==
+             xe::XsavValidationStatus::kUnexpectedSectionFourCC);
+
+  // 9. Corrupted footer magic.
+  std::vector<uint8_t> bad_footer = valid;
+  bad_footer[bad_footer.size() - sizeof(xe::XsavEnvelopeFooter)] ^= 0xFFu;
+  XSAV_CHECK(try_restore(bad_footer) ==
+             xe::XsavValidationStatus::kInvalidFooter);
+
+  // Live state was NEVER touched by any of the rejected snapshots.
+  XSAV_CHECK(live_state_mutations == 0u);
+}
+
 void TestSourceContracts(const fs::path& cpp_root) {
   const fs::path xenia = cpp_root / "xenia" / "src" / "xenia";
 
@@ -525,8 +716,14 @@ void TestSourceContracts(const fs::path& cpp_root) {
              std::string::npos);
   XSAV_CHECK(ks_save.find("seen_threads") != std::string::npos);
 
-  XSAV_CHECK(restore_fn.find("kSecProc") != std::string::npos);
-  XSAV_CHECK(restore_fn.find("kSecEnd") != std::string::npos);
+  XSAV_CHECK(restore_fn.find("PrevalidateXsavEnvelope") != std::string::npos);
+  XSAV_CHECK(restore_fn.find("PrevalidateXsavEnvelope") <
+             restore_fn.find("Pause()"));
+  const std::string save_fn =
+      ExtractFunctionBody(emu_src, "bool Emulator::SaveToStream(");
+  XSAV_CHECK(save_fn.find("kXsavSecProc") != std::string::npos);
+  XSAV_CHECK(save_fn.find("kXsavFooterMagic") != std::string::npos);
+  XSAV_CHECK(save_fn.find("XXH3_64bits") != std::string::npos);
 
   const std::string ks_restore =
       ExtractFunctionBody(ks_src, "bool KernelState::Restore(ByteStream* stream)");
@@ -646,6 +843,7 @@ int main(int argc, char** argv) {
   TestMemoryReadWatchAndHostProtectSpan();
   TestAudioPauseTimeoutCheckpointGuard();
   TestClockMulDivAndTripwirePauseSuppression();
+  TestXsavEnvelopePrevalidationAndXxh3();
   TestSourceContracts(fs::path(argv[1]));
   std::printf("xsav_v2_logic_test: ok\n");
   return 0;

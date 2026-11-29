@@ -14,7 +14,7 @@ target_sources(xenia-core PRIVATE ${_core_sources})
 target_include_directories(xenia-core PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/Vulkan-Headers/include
 )
-target_link_libraries(xenia-core PUBLIC fmt lz4 xenia-base)
+target_link_libraries(xenia-core PUBLIC fmt lz4 xxhash xenia-base)
 xe_target_defaults(xenia-core)
 
 add_subdirectory(base)

@@ -407,6 +407,19 @@ inline std::atomic<PadLiveCallback>& pad_record_live_callback() {
   static std::atomic<PadLiveCallback> v{nullptr};
   return v;
 }
+inline std::atomic<PadLiveCallback>& bench_mark_live_callback() {
+  static std::atomic<PadLiveCallback> v{nullptr};
+  return v;
+}
+inline std::atomic<PadLiveCallback>& xsav_live_callback() {
+  static std::atomic<PadLiveCallback> v{nullptr};
+  return v;
+}
+using CheckpointResetCallback = void (*)();
+inline std::atomic<CheckpointResetCallback>& pad_checkpoint_reset_callback() {
+  static std::atomic<CheckpointResetCallback> v{nullptr};
+  return v;
+}
 }  // namespace internal
 
 // Per-frame guest frame times for run summaries: 1 ms buckets, the last one holds

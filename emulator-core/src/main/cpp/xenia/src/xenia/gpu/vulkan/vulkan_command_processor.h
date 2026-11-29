@@ -1081,6 +1081,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void ClearCaches() override;
   void InvalidateGpuMemory() override;
   void WaitUntilGpuIdleForBench() override;
+  bool Save(ByteStream* stream) override;
+  bool Restore(ByteStream* stream) override;
 
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) override;
 
@@ -1629,6 +1631,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // resources and, if needed, starting capturing - is opened if pending (as
   // opposed to simply resuming after mid-frame synchronization). Returns
   // whether a submission is open currently and the device is not lost.
+  void FlushClearCachesNow();
+
   bool BeginSubmission(bool is_guest_command);
   // If is_swap is true, a full frame is closed - with, if needed, cache
   // clearing and stopping capturing. Returns whether the submission was done

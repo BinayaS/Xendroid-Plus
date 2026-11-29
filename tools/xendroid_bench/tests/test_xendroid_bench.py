@@ -837,6 +837,255 @@ class XendroidBenchTests(unittest.TestCase):
             parsed_title = tomllib.loads(written_configs["/sdcard/x/config/5454082B.config.toml"])
             self.assertEqual(parsed_title["GPU"]["log_gpu_frame_time_breakdown_passes"], expected)
 
+    def test_phase0_notification_suppression_preserves_wifi_adb_and_thermal_gate(self) -> None:
+        cmds = adb_utils.build_notification_suppression_commands()
+        joined = "\n".join(cmds)
+        self.assertIn("set_dnd total", joined)
+        self.assertIn("heads_up_notifications_enabled 0", joined)
+        self.assertNotIn("airplane_mode", joined)
+        self.assertNotIn("svc wifi disable", joined)
+
+        dev = adb_utils.AdbDevice(serial="dev1", adb_bin="adb")
+        shells: list[str] = []
+
+        def _fake_shell(cmd: str, **_kw: object) -> str:
+            shells.append(cmd)
+            if "settings get global zen_mode" in cmd:
+                return "0\n"
+            if "settings get global heads_up_notifications_enabled" in cmd:
+                return "1\n"
+            return ""
+
+        with mock.patch.object(dev, "shell", side_effect=_fake_shell):
+            saved = dev.suppress_notifications()
+            dev.restore_notifications(saved)
+        self.assertEqual(saved, {"zen_mode": "0", "heads_up_notifications_enabled": "1"})
+        self.assertIn("settings put global zen_mode 0", shells)
+        self.assertIn("settings put global heads_up_notifications_enabled 1", shells)
+
+        # Thermal gate: rejects gpu0_c > 35 C when timeout expires, passes <= 35 C.
+        with mock.patch.object(
+            dev,
+            "read_thermal_state",
+            side_effect=[{"gpu0_c": 38.5}, {"gpu0_c": 34.8}],
+        ), mock.patch("time.sleep", return_value=None):
+            res = dev.wait_cooldown(35.0, timeout_s=30, poll_s=1)
+        self.assertTrue(res["cooled"])
+        self.assertAlmostEqual(float(res["gpu0_c"]), 34.8, places=1)
+
+        with mock.patch.object(
+            dev,
+            "read_thermal_state",
+            return_value={"gpu0_c": 39.2},
+        ), mock.patch("time.monotonic", side_effect=[0.0, 5.0, 31.0]):
+            res_fail = dev.wait_cooldown(35.0, timeout_s=30, poll_s=1)
+        self.assertFalse(res_fail["cooled"])
+
+    def test_crop_ssim_rejects_scene_shift_and_ignores_border_popup(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            p_ref = tdir / "ref.png"
+            p_border_popup = tdir / "popup.png"
+            p_shifted = tdir / "shifted.png"
+
+            base = Image.new("RGB", (100, 100), (20, 40, 80))
+            for x in range(25, 75):
+                for y in range(25, 75):
+                    base.putpixel((x, y), ((x * 5) % 250, (y * 3) % 250, 180))
+            base.save(p_ref)
+
+            # Edge banner at top-right corner outside center 60% crop still passes crop_ssim.
+            popup = base.copy()
+            for x in range(0, 100):
+                for y in range(0, 10):
+                    popup.putpixel((x, y), (255, 255, 255))
+            popup.save(p_border_popup)
+            ok = visual_ci.compare_images(p_ref, p_border_popup, metric="crop_ssim", ssim_threshold=0.90)
+            self.assertTrue(ok["passed"])
+            self.assertGreater(float(ok["crop_ssim"]), 0.99)
+
+            # Divergent center scene must fail crop_ssim.
+            shifted = Image.new("RGB", (100, 100), (200, 20, 20))
+            shifted.save(p_shifted)
+            bad = visual_ci.compare_images(p_ref, p_shifted, metric="crop_ssim", ssim_threshold=0.90)
+            self.assertFalse(bad["passed"])
+            self.assertLess(float(bad["crop_ssim"]), 0.90)
+
+    def test_live_abba_parser_gates_and_orchestrator(self) -> None:
+        from xendroid_bench import cli, live_abba
+
+        # Build synthetic ABBA log:
+        # Block 0 (base), Block 1 (opt), Block 2 (opt), Block 3 (base) -> valid pair 0 & 1
+        # Block 4 (base), Block 5 (opt) -> rejected by entry_draws divergence > 5%
+        # Block 6 (opt), Block 7 (base) -> rejected by crop_ssim < 0.90
+        log_lines = [
+            "i> XDROID-XSAV: saved op=save_mem bytes=123456789 elapsed_ms=850.50 frame=4595",
+        ]
+        blocks_cfg = [
+            (0, "base", 4595, 2900, 33.3, 12.0),
+            (1, "opt", 4595, 2910, 29.0, 10.0),
+            (2, "opt", 4595, 2905, 29.1, 10.1),
+            (3, "base", 4595, 2895, 33.2, 11.9),
+            (4, "base", 4595, 2900, 33.0, 12.0),
+            (5, "opt", 4595, 3200, 28.0, 9.5),   # +10.3% entry draws -> reject!
+            (6, "opt", 4595, 2900, 28.5, 9.8),   # crop_ssim 0.72 -> reject!
+            (7, "base", 4595, 2900, 33.1, 12.1),
+        ]
+        for blk, arm, frm, edraws, iv_ms, gexec_ms in blocks_cfg:
+            if blk > 0:
+                log_lines.append(
+                    f"i> XDROID-XSAV: restored op=restore_mem bytes=123456789 elapsed_ms=1120.00 frame={frm}"
+                )
+            log_lines.append(
+                f"i> XDROID-BENCH-LIVE: phase=begin arm={arm} block={blk} tick=0 frame={frm} draws={edraws}"
+            )
+            # 1 transient sample (~1.0s) + 3 clean samples (~3.0s)
+            log_lines.append(
+                f"i> GpuFrame: 30 frames, interval avg=45.0ms max=60.0ms | per frame: exec=8.0ms draws={edraws} draw=6.0ms swap=1.0ms stall=10.0ms"
+            )
+            log_lines.append(
+                f"i> VkFrameSync: 30 frames | submissions=2.0 resolves=10.0 | gpu exec avg=9.0ms max=15.0ms gap avg=0.2ms | draws={edraws} rp_begins=100 splits=1.0 replay=2.0ms"
+            )
+            for _ in range(3):
+                log_lines.append(
+                    f"i> GpuFrame: 30 frames, interval avg={iv_ms:.1f}ms max={iv_ms + 2:.1f}ms | per frame: exec=4.0ms draws={edraws} draw=3.0ms swap=0.4ms stall=1.0ms"
+                )
+                log_lines.append(
+                    f"i> VkFrameSync: 30 frames | submissions=2.0 resolves=10.0 | gpu exec avg={gexec_ms / 2.0:.1f}ms max=8.0ms gap avg=0.1ms | draws={edraws} rp_begins=100 splits=1.0 replay=1.5ms"
+                )
+            log_lines.append(
+                f"i> XDROID-BENCH-LIVE: phase=end arm={arm} block={blk} tick=120 frame={frm + 120} draws={edraws}"
+            )
+
+        bmeta = {
+            0: {"gpu0_c": 34.0, "crop_ssim": 0.99},
+            1: {"gpu0_c": 34.2, "crop_ssim": 0.98},
+            2: {"gpu0_c": 34.3, "crop_ssim": 0.98},
+            3: {"gpu0_c": 34.4, "crop_ssim": 0.99},
+            4: {"gpu0_c": 34.5, "crop_ssim": 0.99},
+            5: {"gpu0_c": 34.6, "crop_ssim": 0.99},
+            6: {"gpu0_c": 34.5, "crop_ssim": 0.72},
+            7: {"gpu0_c": 34.5, "crop_ssim": 0.99},
+        }
+        parsed = live_abba.parse_live_abba_log(
+            "\n".join(log_lines),
+            transient_drop_s=1.2,
+            max_entry_draws_diff_pct=5.0,
+            min_crop_ssim=0.90,
+            max_start_gpu0_c=35.0,
+            block_metadata=bmeta,
+        )
+        self.assertEqual(parsed["accepted_pairs"], 2)
+        self.assertEqual(parsed["rejected_pairs"], 2)
+        self.assertEqual(parsed["xsav"]["restores"], 7)
+        self.assertAlmostEqual(float(parsed["xsav"]["restore_ms"]["median"]), 1120.0, places=1)
+        fps_delta = parsed["abba_metrics"]["guest_fps_med"]["delta_ci"]["estimate"]
+        self.assertGreater(float(fps_delta), 3.0)
+
+        # CLI parser includes live-abba subcommand.
+        parser = cli.build_parser()
+        cli_args = parser.parse_args(
+            ["live-abba", "--arms", "base:debug.xendroid.foo=0;opt:debug.xendroid.foo=1", "--use-xsav"]
+        )
+        self.assertEqual(cli_args.cmd, "live-abba")
+        self.assertTrue(cli_args.use_xsav)
+
+        # Mocked run_live_abba_adb verifies thermal gate, notifications, nonces, and live_bench=1.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "live_abba_out"
+            props_set: list[tuple[str, str]] = []
+            fake_log: list[str] = []
+            cur_arm = "base"
+            cur_blk = 0
+
+            def _record_prop(k: str, v: str) -> None:
+                nonlocal cur_arm, cur_blk
+                props_set.append((k, v))
+                if k == "debug.xendroid.bench_mark" and v:
+                    arm_p, blk_s, rest = v.split(":", 2)
+                    cur_arm = arm_p
+                    cur_blk = int(blk_s)
+                    phase_p, nonce_p = rest.split("#", 1)
+                    if phase_p == "begin":
+                        fake_log.append(
+                            f"i> XDROID-BENCH-LIVE: phase=begin arm={cur_arm} block={cur_blk} tick=0 frame=4595 draws=2900 nonce={nonce_p}"
+                        )
+                        fake_log.append("i> GpuFrame: 30 frames, interval avg=45.0ms max=60.0ms | per frame: exec=8.0ms draws=2900 draw=6.0ms swap=1.0ms stall=10.0ms")
+                        for _ in range(9):
+                            fake_log.append("i> GpuFrame: 30 frames, interval avg=31.0ms max=33.0ms | per frame: exec=4.0ms draws=2900 draw=3.0ms swap=0.4ms stall=1.0ms")
+                    elif phase_p == "end":
+                        fake_log.append(
+                            f"i> XDROID-BENCH-LIVE: phase=end arm={cur_arm} block={cur_blk} tick=120 frame=4715 draws=2900 nonce={nonce_p}"
+                        )
+                elif k == "debug.xendroid.xsav_cmd" and v:
+                    op_p, nonce_p = v.split("#", 1)
+                    if op_p.startswith("save_mem"):
+                        fake_log.append(f"i> XDROID-XSAV: saved op=save_mem bytes=1000 elapsed_ms=500.0 frame=4595 nonce={nonce_p}")
+                    elif op_p == "pause":
+                        fake_log.append(f"i> XDROID-XSAV: paused op=pause bytes=1000 elapsed_ms=12.0 frame=4595 nonce={nonce_p}")
+                    elif op_p == "resume":
+                        fake_log.append(f"i> XDROID-XSAV: resumed op=resume bytes=1000 elapsed_ms=5.0 frame=4595 nonce={nonce_p}")
+                    elif op_p == "restore_mem":
+                        fake_log.append(f"i> XDROID-XSAV: restored op=restore_mem bytes=1000 elapsed_ms=900.0 frame=4595 nonce={nonce_p}")
+                        fake_log.append(f"i> XDROID-BENCH-LIVE: phase=begin arm={cur_arm} block={cur_blk} tick=0 frame=4595 draws=2900 nonce={nonce_p}")
+                        fake_log.append("i> GpuFrame: 30 frames, interval avg=45.0ms max=60.0ms | per frame: exec=8.0ms draws=2900 draw=6.0ms swap=1.0ms stall=10.0ms")
+                        iv = 28.0 if cur_arm == "opt" else 33.0
+                        for _ in range(9):
+                            fake_log.append(f"i> GpuFrame: 30 frames, interval avg={iv:.1f}ms max=35.0ms | per frame: exec=4.0ms draws=2900 draw=3.0ms swap=0.4ms stall=1.0ms")
+
+            def _fake_shell_cmd(cmd: str, **_kw: object) -> str:
+                if "wc -l" in cmd:
+                    return "0\n"
+                if cmd.startswith("tail -n +"):
+                    start = int(cmd.split("tail -n +", 1)[1].split(" ", 1)[0]) - 1
+                    return "\n".join(fake_log[start:]) + ("\n" if fake_log[start:] else "")
+                return ""
+
+            with mock.patch("xendroid_bench.live_abba.AdbDevice") as dev_cls, mock.patch(
+                "xendroid_bench.live_abba.compare_images",
+                return_value={"crop_ssim": 0.985, "passed": True},
+            ), mock.patch("xendroid_bench.live_abba.time.sleep", return_value=None):
+                inst = dev_cls.return_value
+                inst.storage_root.return_value = "/sdcard/x"
+                inst.suppress_notifications.return_value = {"zen_mode": "0"}
+                inst.wait_cooldown.return_value = {"cooled": True, "gpu0_c": 33.5}
+                inst.read_thermal_state.return_value = {"gpu0_c": 34.0}
+                inst.set_prop.side_effect = _record_prop
+                inst.screencap.side_effect = lambda p: pathlib.Path(p).write_bytes(b"png")
+                inst.shell.side_effect = _fake_shell_cmd
+                inst.run.side_effect = lambda _args, **_kw: "\n".join(fake_log) + "\n"
+                res = live_abba.run_live_abba_adb(
+                    serial="dev1",
+                    adb_bin="adb",
+                    package="xendroid.compose.fork",
+                    arms_spec="base:debug.xendroid.a=0;opt:debug.xendroid.a=1",
+                    out_dir=out_dir,
+                    rounds=1,
+                    block_s=10.5,
+                    transient_drop_s=1.5,
+                    use_xsav=True,
+                )
+            self.assertIn(("debug.xendroid.live_bench", "1"), props_set)
+            self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_mem#") for k, v in props_set))
+            self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("restore_mem#") for k, v in props_set))
+            inst.suppress_notifications.assert_called_once()
+            inst.restore_notifications.assert_called_once_with({"zen_mode": "0"})
+            self.assertEqual(res["verdict"], "PASS")
+            with self.assertRaises(ValueError):
+                live_abba.run_live_abba_adb(
+                    serial="dev1", adb_bin="adb", package="p",
+                    arms_spec="a:x=0;b:x=1", out_dir=out_dir, block_s=2.0,
+                )
+            with self.assertRaises(ValueError):
+                live_abba.run_live_abba_adb(
+                    serial="dev1", adb_bin="adb", package="p",
+                    arms_spec="a:x=0;b:x=1", out_dir=out_dir, max_start_gpu0_c=40.0,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

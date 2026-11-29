@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/command_processor.h"
 
+#include "../../../../xe_live_bench_logic.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -1039,8 +1041,7 @@ void PollGpuThreadNiceProperty() {
 
 void ApplyGpuCommandsThreadNice(int32_t& last_logged_nice) {
   const int32_t desired = cvars::gpu_commands_thread_nice;
-  if (desired == 0) {
-    last_logged_nice = 0;
+  if (desired == 0 && last_logged_nice == 0) {
     return;
   }
   if (desired < -20 || desired > 19) {
@@ -1072,6 +1073,11 @@ void ApplyGpuCommandsThreadNice(int32_t& last_logged_nice) {
     last_logged_nice = desired;
     XELOGI("GPU Commands: nice set to {} (requested {})", applied, desired);
   }
+}
+
+int32_t& GpuCommandsLastLoggedNiceState() {
+  static int32_t state = 0;
+  return state;
 }
 #endif
 
@@ -1110,12 +1116,22 @@ void CommandProcessor::PollLateSwapProperty() {
 void CommandProcessor::BinTracePoll() {
 #if defined(__ANDROID__)
   auto& t = bin_trace_;
-  if (++t.frames_since_poll < 30) {
+  char live_bench_value[PROP_VALUE_MAX] = {};
+  const bool live_bench =
+      __system_property_get("debug.xendroid.live_bench", live_bench_value) >
+          0 &&
+      xendroid::ParseLiveBenchFlag(live_bench_value);
+  const uint32_t poll_interval = xendroid::ComputeDebugPollInterval(live_bench);
+  if (++t.frames_since_poll < poll_interval) {
     return;
   }
   t.frames_since_poll = 0;
   char value[PROP_VALUE_MAX] = {};
+  const int32_t prev_nice = cvars::gpu_commands_thread_nice;
   PollGpuThreadNiceProperty();
+  if (cvars::gpu_commands_thread_nice != prev_nice) {
+    ApplyGpuCommandsThreadNice(GpuCommandsLastLoggedNiceState());
+  }
   PollPm4OptimizationProperties();
   PollLateSwapProperty();
   // Read by the spin_park_guest_functions wait helper at run time.
@@ -1800,7 +1816,8 @@ void CommandProcessor::WorkerThreadMain() {
   }
 
 #if defined(__ANDROID__)
-  int32_t last_logged_nice = 0;
+  int32_t& last_logged_nice = GpuCommandsLastLoggedNiceState();
+  last_logged_nice = 0;
   PollGpuThreadNiceProperty();
   PollPm4OptimizationProperties();
   PollLateSwapProperty();
@@ -1906,6 +1923,7 @@ void CommandProcessor::Pause() {
 
   threading::Fence fence;
   CallInThread([this, &fence]() {
+    AwaitHeldSignalsAndMemexport();
     // Allow backends (e.g. Vulkan async Submit Worker) to drain all queued
     // submissions BEFORE signalling Pause() completion and parking on
     // pause_resume_event_, eliminating concurrent vkQueueSubmit / replay races
@@ -1929,6 +1947,12 @@ void CommandProcessor::Resume() {
   pause_resume_event_->Set();
 }
 
+void CommandProcessor::RebindHostThreadHandle() {
+  if (kernel_state_ && worker_thread_) {
+    kernel_state_->RebindHostThreadHandle(worker_thread_.get());
+  }
+}
+
 bool CommandProcessor::Save(ByteStream* stream) {
   assert_true(paused_);
 
@@ -1938,6 +1962,20 @@ bool CommandProcessor::Save(ByteStream* stream) {
   stream->Write<uint32_t>(read_ptr_update_freq_);
   stream->Write<uint32_t>(read_ptr_writeback_ptr_);
   stream->Write<uint32_t>(write_ptr_index_.load());
+  stream->Write<uint32_t>(counter_);
+  stream->Write<uint64_t>(guest_sync_count_);
+  stream->Write<uint64_t>(bin_select_);
+  stream->Write<uint64_t>(bin_mask_);
+  stream->Write<uint32_t>(static_cast<uint32_t>(me_bin_.size()));
+  if (!me_bin_.empty()) {
+    stream->Write(me_bin_.data(), me_bin_.size() * sizeof(uint32_t));
+  }
+  stream->Write(register_file_->values,
+                RegisterFile::kRegisterCount * sizeof(uint32_t));
+  stream->Write(gamma_ramp_256_entry_table_,
+                sizeof(gamma_ramp_256_entry_table_));
+  stream->Write(gamma_ramp_pwl_rgb_, sizeof(gamma_ramp_pwl_rgb_));
+  stream->Write<uint32_t>(gamma_ramp_rw_component_);
 
   return true;
 }
@@ -1951,6 +1989,35 @@ bool CommandProcessor::Restore(ByteStream* stream) {
   read_ptr_update_freq_ = stream->Read<uint32_t>();
   read_ptr_writeback_ptr_ = stream->Read<uint32_t>();
   write_ptr_index_.store(stream->Read<uint32_t>());
+  counter_ = stream->Read<uint32_t>();
+  guest_sync_count_ = stream->Read<uint64_t>();
+  bin_select_ = stream->Read<uint64_t>();
+  bin_mask_ = stream->Read<uint64_t>();
+  const uint32_t me_bin_count = stream->Read<uint32_t>();
+  me_bin_.resize(me_bin_count);
+  if (me_bin_count > 0) {
+    stream->Read(me_bin_.data(), me_bin_count * sizeof(uint32_t));
+  }
+  std::vector<uint32_t> regs(RegisterFile::kRegisterCount);
+  stream->Read(regs.data(), RegisterFile::kRegisterCount * sizeof(uint32_t));
+  RestoreRegisters(0, regs.data(), RegisterFile::kRegisterCount, false);
+
+  reg::DC_LUT_30_COLOR lut256[256];
+  reg::DC_LUT_PWL_DATA lut_pwl[128][3];
+  stream->Read(lut256, sizeof(lut256));
+  stream->Read(lut_pwl, sizeof(lut_pwl));
+  const uint32_t rw_comp = stream->Read<uint32_t>();
+  RestoreGammaRamp(lut256, &lut_pwl[0][0], rw_comp);
+
+  active_vertex_shader_ = nullptr;
+  active_pixel_shader_ = nullptr;
+  active_vertex_shader_ucode_address_ = 0;
+  held_guest_signals_.clear();
+  ResetZPDState();
+  ResetVIZState();
+  ClearTilingBandDraws();
+  ib_call_depth_ = 0;
+  recent_packets_read_ = 0;
   InvalidatePm4IbCache();
 
   return true;

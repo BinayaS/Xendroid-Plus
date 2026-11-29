@@ -13,6 +13,7 @@
 #include "xe_audio_sanity.h"
 #include "xe_gpu_bench_logic.h"
 #include "xe_hle_census_logic.h"
+#include "xe_live_bench_logic.h"
 #include "xe_pad_script_parser.h"
 
 namespace {
@@ -226,6 +227,65 @@ void TestPadRecordLogic() {
   assert(cmds[5].op == xendroid::PadScriptOp::kEnd);
 }
 
+void TestLiveBenchAndXsavLogic() {
+  // 1-frame live polling vs 30-frame default polling.
+  assert(xendroid::ParseLiveBenchFlag("1"));
+  assert(xendroid::ParseLiveBenchFlag("true"));
+  assert(!xendroid::ParseLiveBenchFlag("0"));
+  assert(!xendroid::ParseLiveBenchFlag(""));
+  assert(xendroid::ComputeDebugPollInterval(false) == 30);
+  assert(xendroid::ComputeDebugPollInterval(true) == 1);
+
+  // Live ABBA marker parsing (colon and KV forms, with and without nonce).
+  auto m1 = xendroid::ParseLiveBenchMarkSpec("opt:3:begin#ab12");
+  assert(m1.valid && m1.arm == "opt" && m1.block == 3 && m1.phase == "begin" &&
+         m1.nonce == "ab12");
+  auto m2 = xendroid::ParseLiveBenchMarkSpec("arm=base,block=0,phase=end");
+  assert(m2.valid && m2.arm == "base" && m2.block == 0 && m2.phase == "end");
+  assert(!xendroid::ParseLiveBenchMarkSpec("broken_marker").valid);
+
+  const std::string line =
+      xendroid::FormatLiveBenchMarker("begin", "opt", 2, 105, 4600, 2910);
+  assert(line ==
+         "XDROID-BENCH-LIVE: phase=begin arm=opt block=2 tick=105 frame=4600 "
+         "draws=2910");
+
+  // Checkpoint-relative PadScript tick clock resets to 0 on XSAV restore.
+  xendroid::CheckpointRelativeTickClock tick_clock;
+  assert(tick_clock.RelativeTick(500) == 500);
+  tick_clock.ResetOrigin(4595);
+  assert(tick_clock.RelativeTick(4595) == 0);
+  assert(tick_clock.RelativeTick(4600) == 5);
+  assert(tick_clock.RelativeTick(4500) == 0);
+
+  // XSAV command parsing and path traversal jail.
+  auto c_sm = xendroid::ParseXsavCommandSpec("save_mem#n1");
+  assert(c_sm.valid && c_sm.kind == xendroid::XsavCommandKind::kSaveMem &&
+         c_sm.nonce == "n1");
+  auto c_rm = xendroid::ParseXsavCommandSpec("restore_mem#n2");
+  assert(c_rm.valid && c_rm.kind == xendroid::XsavCommandKind::kRestoreMem);
+  auto c_sf = xendroid::ParseXsavCommandSpec("save_file:gta4/entry.xsav#7");
+  assert(c_sf.valid && c_sf.kind == xendroid::XsavCommandKind::kSaveFile &&
+         c_sf.path == "gta4/entry.xsav");
+  auto c_rf = xendroid::ParseXsavCommandSpec("restore_file:gta4/entry.xsav");
+  assert(c_rf.valid && c_rf.kind == xendroid::XsavCommandKind::kRestoreFile);
+  auto c_ps = xendroid::ParseXsavCommandSpec("pause#p1");
+  assert(c_ps.valid && c_ps.kind == xendroid::XsavCommandKind::kPause &&
+         c_ps.nonce == "p1");
+  auto c_rs = xendroid::ParseXsavCommandSpec("resume#r1");
+  assert(c_rs.valid && c_rs.kind == xendroid::XsavCommandKind::kResume &&
+         c_rs.nonce == "r1");
+  assert(!xendroid::ParseXsavCommandSpec("save_file:").valid);
+  assert(!xendroid::ParseXsavCommandSpec("bogus").valid);
+
+  const std::filesystem::path root = "/sdcard/Android/data/xendroid/files";
+  std::filesystem::path resolved;
+  assert(xendroid::ResolveSafeXsavPath(root, "gta4/entry.xsav", resolved));
+  assert(!xendroid::ResolveSafeXsavPath(root, "../secret.xsav", resolved));
+  assert(!xendroid::ResolveSafeXsavPath(root, "/etc/passwd", resolved));
+  assert(!xendroid::ResolveSafeXsavPath(root, "", resolved));
+}
+
 }  // namespace
 
 int main() {
@@ -234,6 +294,7 @@ int main() {
   TestPadScriptParser();
   TestPadRecordLogic();
   TestGpuBenchLogic();
+  TestLiveBenchAndXsavLogic();
   std::printf("bench_tools_logic_test: ok\n");
   return 0;
 }

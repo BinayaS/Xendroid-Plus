@@ -260,6 +260,7 @@ target_link_libraries(emu
         libavutil
         libavformat
         mspack
+        lz4
         snappy
         xxhash
         android

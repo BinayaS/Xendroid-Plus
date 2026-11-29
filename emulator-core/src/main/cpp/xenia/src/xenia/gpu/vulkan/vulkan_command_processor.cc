@@ -13,6 +13,8 @@
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 
+#include "../../../../../xe_live_bench_logic.h"
+
 #include "xenia/ui/vulkan/zerofg_config.h"
 
 #include <atomic>
@@ -30,9 +32,11 @@
 #include <sys/system_properties.h>
 #endif
 
+#include "third_party/lz4/lz4.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/android_thermal.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/frame_stats.h"
@@ -667,7 +671,13 @@ void PollDebugPropertyOverrides(CommandProcessor& command_processor) {
   ApplyLiveOptions();
 #if defined(__ANDROID__)
   static uint32_t frames_since_poll = 0;
-  if (++frames_since_poll < 30) {
+  char live_bench_value[PROP_VALUE_MAX] = {};
+  const bool live_bench =
+      __system_property_get("debug.xendroid.live_bench", live_bench_value) >
+          0 &&
+      xendroid::ParseLiveBenchFlag(live_bench_value);
+  const uint32_t poll_interval = xendroid::ComputeDebugPollInterval(live_bench);
+  if (++frames_since_poll < poll_interval) {
     return;
   }
   frames_since_poll = 0;
@@ -1187,6 +1197,98 @@ void VulkanCommandProcessor::ClearCaches() {
 
 void VulkanCommandProcessor::WaitUntilGpuIdleForBench() {
   AwaitAllQueueOperationsCompletion();
+}
+
+bool VulkanCommandProcessor::Save(ByteStream* stream) {
+  if (!render_target_cache_ || !AwaitAllQueueOperationsCompletion() ||
+      device_lost_ || !CommandProcessor::Save(stream) ||
+      !BeginSubmission(false)) {
+    return false;
+  }
+  const bool recorded = render_target_cache_->BeginCheckpointEdramReadback();
+  // Also submits any partially recorded dump and drains the async submit worker.
+  if (!AwaitAllQueueOperationsCompletion() || device_lost_) {
+    return false;
+  }
+  const void* snapshot =
+      recorded ? render_target_cache_->MapEdramSnapshotReadback() : nullptr;
+  if (!snapshot) {
+    render_target_cache_->EndEdramSnapshotReadback();
+    XELOGE("XSAV: no complete native-resolution EDRAM readback");
+    return false;
+  }
+  const int raw_bytes = static_cast<int>(xenos::kEdramSizeBytes);
+  std::vector<char> comp(LZ4_compressBound(raw_bytes));
+  const int comp_size = LZ4_compress_default(
+      static_cast<const char*>(snapshot), comp.data(), raw_bytes,
+      static_cast<int>(comp.size()));
+  stream->Write<bool>(true);
+  if (comp_size > 0 && comp_size < raw_bytes) {
+    stream->Write<uint32_t>(static_cast<uint32_t>(comp_size));
+    stream->Write(comp.data(), comp_size);
+  } else {
+    stream->Write<uint32_t>(0);
+    stream->Write(snapshot, xenos::kEdramSizeBytes);
+  }
+  render_target_cache_->EndEdramSnapshotReadback();
+  return true;
+}
+
+bool VulkanCommandProcessor::Restore(ByteStream* stream) {
+  if (!CommandProcessor::Restore(stream)) {
+    return false;
+  }
+
+  if (stream->offset() >= stream->data_length() || !stream->Read<bool>() ||
+      stream->data_length() - stream->offset() < sizeof(uint32_t)) {
+    return false;
+  }
+  const uint32_t comp_size = stream->Read<uint32_t>();
+  const size_t payload_size = comp_size ? comp_size : xenos::kEdramSizeBytes;
+  if (payload_size > stream->data_length() - stream->offset() ||
+      comp_size >= xenos::kEdramSizeBytes) {
+    return false;
+  }
+  const uint8_t* snapshot = stream->data() + stream->offset();
+  std::vector<uint8_t> decoded;
+  if (comp_size) {
+    decoded.resize(xenos::kEdramSizeBytes);
+    if (LZ4_decompress_safe(reinterpret_cast<const char*>(snapshot),
+                            reinterpret_cast<char*>(decoded.data()), comp_size,
+                            decoded.size()) !=
+        static_cast<int>(decoded.size())) {
+      XELOGE("XSAV: invalid compressed EDRAM");
+      return false;
+    }
+    snapshot = decoded.data();
+  }
+  stream->Advance(payload_size);
+  if (!render_target_cache_ || !AwaitAllQueueOperationsCompletion() ||
+      device_lost_) {
+    return false;
+  }
+  FlushClearCachesNow();
+  sysconst_dirty_tracker_.InvalidateAll();
+  sysconst_memo_.valid = false;
+  if (pipeline_cache_) {
+    pipeline_cache_->InvalidateShaderLoadWatchCache();
+  }
+  msaa_4x_scene_depth_surfaces_.clear();
+  draw_samples_as_pixels_coarse_ = false;
+  frame_draw_index_ = 0;
+  guest_draw_count_ = 0;
+  memexport_batch_ = 0;
+  memexport_batch_vertex_shader_ = 0;
+  memexport_batch_pixel_shader_ = 0;
+  memexport_batch_next_draw_ = 0;
+  memexport_batch_sync_count_ = 0;
+
+  if (!BeginSubmission(true)) {
+    return false;
+  }
+  const bool uploaded = render_target_cache_->RestoreEdramSnapshot(snapshot);
+  return EndSubmission(true) && AwaitAllQueueOperationsCompletion() &&
+         !device_lost_ && uploaded;
 }
 
 void VulkanCommandProcessor::InvalidateGpuMemory() {
@@ -5758,8 +5860,27 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 
   // Frame boundary (!submission_open_): safe point to poll and apply live
   // debug.xendroid.async_submit_worker / debug.xendroid.submit_worker_nice
-  // toggles (draining before any 1 -> 0 transition).
+  // toggles (draining before any 1 -> 0 transition), then emit swap-synced
+  // live bench markers / checkpoint commands.
   PollAsyncSubmitWorkerProperties();
+#if defined(__ANDROID__)
+  {
+    char bench_mark_value[PROP_VALUE_MAX] = {};
+    const int bench_mark_len =
+        __system_property_get("debug.xendroid.bench_mark", bench_mark_value);
+    if (auto cb = xe::internal::bench_mark_live_callback().load(
+            std::memory_order_acquire)) {
+      cb(bench_mark_len > 0 ? bench_mark_value : "");
+    }
+    char xsav_cmd_value[PROP_VALUE_MAX] = {};
+    const int xsav_cmd_len =
+        __system_property_get("debug.xendroid.xsav_cmd", xsav_cmd_value);
+    if (auto cb = xe::internal::xsav_live_callback().load(
+            std::memory_order_acquire)) {
+      cb(xsav_cmd_len > 0 ? xsav_cmd_value : "");
+    }
+  }
+#endif
 }
 
 void VulkanCommandProcessor::OnPrimaryBufferEnd() {
@@ -13191,36 +13312,47 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     closed_frame_submissions_[(frame_current_++) % kMaxFramesInFlight] =
         GetCurrentSubmission() - 1;
 
-    if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
-      DrainSubmitWorker();
-      cache_clear_requested_ = false;
-
-      DestroyScratchBuffer();
-
-      assert_true(command_buffers_submitted_.empty());
-      for (const CommandBuffer& command_buffer : command_buffers_writable_) {
-        dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
-      }
-      command_buffers_writable_.clear();
-
-      ClearTransientDescriptorPools();
-
-      uniform_buffer_pool_->ClearCache();
-
-      texture_cache_->ClearCache();
-
-      render_target_cache_->ClearCache();
-
-      // Not clearing the pipeline layouts and the descriptor set layouts as
-      // they're referenced by pipelines, which are not destroyed.
-
-      primitive_processor_->ClearCache();
-
-      shared_memory_->ClearCache();
+    if (cache_clear_requested_) {
+      FlushClearCachesNow();
     }
   }
 
   return true;
+}
+
+void VulkanCommandProcessor::FlushClearCachesNow() {
+  if (!AwaitAllQueueOperationsCompletion()) {
+    return;
+  }
+  DrainSubmitWorker();
+  cache_clear_requested_ = false;
+
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  DestroyScratchBuffer();
+
+  assert_true(command_buffers_submitted_.empty());
+  for (const CommandBuffer& command_buffer : command_buffers_writable_) {
+    dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
+  }
+  command_buffers_writable_.clear();
+
+  ClearTransientDescriptorPools();
+
+  uniform_buffer_pool_->ClearCache();
+
+  texture_cache_->ClearCache();
+
+  render_target_cache_->ClearCache();
+
+  // Not clearing the pipeline layouts and the descriptor set layouts as
+  // they're referenced by pipelines, which are not destroyed.
+
+  primitive_processor_->ClearCache();
+
+  shared_memory_->ClearCache();
 }
 
 void VulkanCommandProcessor::ClearTransientDescriptorPools() {

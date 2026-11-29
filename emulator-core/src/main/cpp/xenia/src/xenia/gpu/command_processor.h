@@ -369,13 +369,14 @@ class CommandProcessor {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+  void RebindHostThreadHandle();
   // Times Resume() ended a pause, for state to restore after one.
   uint32_t resume_count() const {
     return resume_count_.load(std::memory_order_relaxed);
   }
 
-  bool Save(ByteStream* stream);
-  bool Restore(ByteStream* stream);
+  virtual bool Save(ByteStream* stream);
+  virtual bool Restore(ByteStream* stream);
 
  protected:
   struct IndexBufferInfo {

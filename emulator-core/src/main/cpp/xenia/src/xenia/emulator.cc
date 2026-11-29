@@ -288,11 +288,7 @@ void Emulator::Shutdown() {
                                              std::memory_order_release);
   }
   StopXsavWorker();
-  {
-    std::lock_guard<std::mutex> lock(xsav_memory_mutex_);
-    in_memory_xsav_.clear();
-    in_memory_xsav_.shrink_to_fit();
-  }
+  xsav_slots_.Clear();
 
   // During relaunch, notify listeners before teardown so they can disconnect
   // UI resources while subsystems are still alive. Skip during normal
@@ -1746,9 +1742,26 @@ bool Emulator::SaveToStream(ByteStream* stream) {
       !memory_ || !processor_) {
     return false;
   }
+  std::string gpu_reject_reason;
+  if (!graphics_system_->CanSaveOrRestoreState(&gpu_reject_reason)) {
+    XELOGE("Emulator::SaveToStream: pre-check rejected save: {}",
+           gpu_reject_reason);
+    return false;
+  }
   const bool was_paused = paused_.load(std::memory_order_acquire);
   if (!was_paused) {
     Pause();
+  }
+  if (!audio_system_->WaitForWorkerParkedForCheckpoint(
+          std::chrono::milliseconds(1000))) {
+    XELOGE(
+        "Emulator::SaveToStream: aborting because audio worker is still active "
+        "(pause_state={})",
+        static_cast<int>(audio_system_->pause_state()));
+    if (!was_paused) {
+      Resume();
+    }
+    return false;
   }
 
   auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
@@ -1859,6 +1872,10 @@ bool Emulator::SaveToStream(ByteStream* stream) {
     stream->Write(&ftr, sizeof(ftr));
 
     const size_t end_offset = stream->offset();
+    if (!has_session_jit_stacks ||
+        kernel_state_->last_save_jit_stacks_relocatable()) {
+      hdr.flags |= kXsavFlagRelocatableJitStacks;
+    }
     hdr.total_size = total_size;
     hdr.payload_xxh3 = payload_hash;
     hdr.header_xxh3 =
@@ -1915,9 +1932,17 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
   }
   if (!ValidateXsavSessionCompatibility(parsed.header, xsav_session_cookie_)) {
     XELOGE(
-        "Emulator::RestoreFromStream: rejecting cross-session snapshot with "
-        "session-bound JIT stacks (saved_cookie={:016X}, current={:016X})",
-        parsed.header.session_code_cookie, xsav_session_cookie_);
+        "Emulator::RestoreFromStream: rejecting incompatible snapshot "
+        "(flags={:08X}, saved_cookie={:016X}, current={:016X})",
+        parsed.header.flags, parsed.header.session_code_cookie,
+        xsav_session_cookie_);
+    return false;
+  }
+  std::string gpu_reject_reason;
+  if (!graphics_system_->CanSaveOrRestoreState(&gpu_reject_reason)) {
+    XELOGE("Emulator::RestoreFromStream: pre-check rejected restore before "
+           "mutating state: {}",
+           gpu_reject_reason);
     return false;
   }
   Clock::SavedState clock_state{};
@@ -2018,6 +2043,24 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
   if (processor_->backend()) {
     processor_->backend()->OnPostMemoryRestore(
         processor_->dynamic_code_enabled());
+  }
+  const bool needs_cross_session_jit_reloc =
+      (parsed.header.flags & kXsavFlagHasSessionJitStacks) != 0u &&
+      (xsav_session_cookie_ == 0u ||
+       parsed.header.session_code_cookie != xsav_session_cookie_);
+  if (needs_cross_session_jit_reloc &&
+      !kernel_state_->RelocateRestoredJitStacks()) {
+    XELOGE(
+        "Emulator::RestoreFromStream: cross-session A64 JIT stack relocation "
+        "failed (saved_cookie={:016X}, current={:016X})",
+        parsed.header.session_code_cookie, xsav_session_cookie_);
+    {
+      std::lock_guard<std::mutex> exit_lock(exit_wait_mutex_);
+      restoring_.store(false, std::memory_order_release);
+    }
+    exit_wait_cv_.notify_all();
+    restore_fence_.Signal();
+    return false;
   }
   if (graphics_system_->command_processor()) {
     graphics_system_->command_processor()->InvalidateGpuMemory();

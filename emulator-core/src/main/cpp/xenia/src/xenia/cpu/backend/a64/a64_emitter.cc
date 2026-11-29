@@ -768,6 +768,7 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, size_t stack_size,
     add(sp, sp, x17, UXTX);
   }
   ret();
+  tail_code_offset_ = getSize();
 
   // ========================================================================
   // TAIL CODE

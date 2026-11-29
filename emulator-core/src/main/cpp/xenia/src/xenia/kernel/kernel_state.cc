@@ -1464,6 +1464,7 @@ void KernelState::CompleteOverlappedDeferredEx(
 
 bool KernelState::Save(ByteStream* stream) {
   XELOGD("Serializing the kernel...");
+  last_save_jit_stacks_relocatable_ = true;
   stream->Write(kKernelSaveSignature);
 
   // Save the object table
@@ -1521,6 +1522,9 @@ bool KernelState::Save(ByteStream* stream) {
       XELOGE("XSAV: failed to save guest thread {:08X} ({})", thread->handle(),
              thread->name());
       return false;
+    }
+    if (!thread->last_save_jit_stack_relocatable()) {
+      last_save_jit_stacks_relocatable_ = false;
     }
     ++num_threads;
   }
@@ -1894,6 +1898,22 @@ void KernelState::PrepareForRestore() {
   }
 
   object_table_.Reset();
+}
+
+bool KernelState::RelocateRestoredJitStacks() {
+  auto threads = object_table_.GetObjectsByType<XThread>();
+  std::unordered_set<XThread*> seen_threads;
+  for (auto& thread : threads) {
+    if (!thread || !seen_threads.insert(thread.get()).second) {
+      continue;
+    }
+    if (thread->fiber() && thread->HasRestoredJitStack()) {
+      if (!thread->RelocateRestoredJitStack()) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 void KernelState::PostMemoryRestore() {

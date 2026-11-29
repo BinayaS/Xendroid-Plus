@@ -1750,12 +1750,33 @@ void XThread::ExecuteCheckpointResumeImpl() {
   if (!restored_jit_stack_.empty()) {
     std::vector<uint8_t> stack_copy = std::move(restored_jit_stack_);
     restored_jit_stack_.clear();
+    restored_jit_reloc_blob_.clear();
     const uint32_t g2h_kind = restored_g2h_kind_;
     const uint64_t old_h2g_sp = restored_old_h2g_sp_;
     emulator()->processor()->backend()->ResumePureJitStack(
         thread_state_->context(), stack_copy.data(), stack_copy.size(),
         g2h_kind, old_h2g_sp);
   }
+}
+
+bool XThread::RelocateRestoredJitStack() {
+  if (restored_jit_stack_.empty()) {
+    return true;
+  }
+  auto* backend = (kernel_state_ && kernel_state_->processor())
+                      ? kernel_state_->processor()->backend()
+                      : nullptr;
+  if (!backend) {
+    return false;
+  }
+  if (!backend->RelocatePureJitStack(restored_jit_stack_, restored_g2h_kind_,
+                                     restored_jit_reloc_blob_)) {
+    XELOGE("XThread::RelocateRestoredJitStack {:08X} ('{}'): failed", handle(),
+           thread_name_);
+    return false;
+  }
+  restored_jit_reloc_blob_.clear();
+  return true;
 }
 
 void XThread::ExecuteRestored() {
@@ -1895,6 +1916,7 @@ struct ThreadSavedState {
 };
 
 bool XThread::Save(ByteStream* stream) {
+  last_save_jit_stack_relocatable_ = true;
   if (!guest_thread_) {
     // Host XThreads are expected to be recreated/re-bound on their own.
     return false;
@@ -1994,15 +2016,19 @@ bool XThread::Save(ByteStream* stream) {
     }
 
     std::vector<uint8_t> jit_stack;
+    std::vector<uint8_t> jit_reloc_blob;
     uint32_t g2h_kind = 0;
     uint64_t old_h2g_sp = 0;
     if (scheduler_links_.has_run) {
       if (!backend->CapturePureJitStack(thread_state_->context(), jit_stack,
-                                        g2h_kind, old_h2g_sp)) {
+                                        g2h_kind, old_h2g_sp,
+                                        &jit_reloc_blob)) {
         XELOGE("XThread::Save {:08X}: CapturePureJitStack failed!", handle());
         return false;
       }
     }
+    last_save_jit_stack_relocatable_ =
+        jit_stack.empty() || !jit_reloc_blob.empty();
     stream->Write<uint32_t>(g2h_kind);
     stream->Write<uint64_t>(old_h2g_sp);
     stream->Write<uint32_t>(static_cast<uint32_t>(jit_stack.size()));
@@ -2019,6 +2045,10 @@ bool XThread::Save(ByteStream* stream) {
       } else {
         stream->Write<uint32_t>(0);
         stream->Write(jit_stack.data(), jit_stack.size());
+      }
+      stream->Write<uint32_t>(static_cast<uint32_t>(jit_reloc_blob.size()));
+      if (!jit_reloc_blob.empty()) {
+        stream->Write(jit_reloc_blob.data(), jit_reloc_blob.size());
       }
     }
 
@@ -2208,8 +2238,28 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
             return nullptr;
           }
         }
+        const uint32_t reloc_blob_size = stream->Read<uint32_t>();
+        constexpr uint32_t kMaxJitRelocBlobBytes = 1024u * 1024u;
+        if (stream->has_error() || reloc_blob_size > kMaxJitRelocBlobBytes ||
+            reloc_blob_size > stream->remaining()) {
+          XELOGE("XThread::Restore {:08X}: invalid JIT reloc blob size {}",
+                 thread->handle(), reloc_blob_size);
+          stream->set_error();
+          return nullptr;
+        }
+        if (reloc_blob_size > 0) {
+          thread->restored_jit_reloc_blob_.resize(reloc_blob_size);
+          stream->Read(thread->restored_jit_reloc_blob_.data(),
+                       reloc_blob_size);
+          if (stream->has_error()) {
+            return nullptr;
+          }
+        } else {
+          thread->restored_jit_reloc_blob_.clear();
+        }
       } else {
         thread->restored_jit_stack_.clear();
+        thread->restored_jit_reloc_blob_.clear();
       }
 
       auto& desc = thread->checkpoint_yield_;

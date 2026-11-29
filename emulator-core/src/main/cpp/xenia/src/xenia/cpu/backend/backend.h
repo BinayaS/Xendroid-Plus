@@ -102,9 +102,18 @@ class Backend {
     return true;
   }
   virtual uint32_t HostToGuestNestDepth(void* ctx) const { return 0; }
-  virtual bool CapturePureJitStack(void* ctx, std::vector<uint8_t>& out_stack,
-                                   uint32_t& out_g2h_kind,
-                                   uint64_t& out_old_h2g_sp) const {
+  virtual bool CapturePureJitStack(
+      void* ctx, std::vector<uint8_t>& out_stack, uint32_t& out_g2h_kind,
+      uint64_t& out_old_h2g_sp,
+      std::vector<uint8_t>* out_reloc_blob = nullptr) const {
+    return false;
+  }
+  virtual bool RelocatePureJitStack(std::vector<uint8_t>& jit_stack,
+                                    uint32_t g2h_kind,
+                                    const std::vector<uint8_t>& reloc_blob) {
+    (void)jit_stack;
+    (void)g2h_kind;
+    (void)reloc_blob;
     return false;
   }
   virtual void ResumePureJitStack(void* ctx, const void* saved_stack,

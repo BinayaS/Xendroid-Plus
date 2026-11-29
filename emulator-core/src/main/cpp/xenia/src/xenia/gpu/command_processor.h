@@ -375,6 +375,11 @@ class CommandProcessor {
     return resume_count_.load(std::memory_order_relaxed);
   }
 
+  virtual bool CanSaveOrRestoreState(
+      std::string* reject_reason = nullptr) const {
+    (void)reject_reason;
+    return true;
+  }
   virtual bool Save(ByteStream* stream);
   virtual bool Restore(ByteStream* stream);
 

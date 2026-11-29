@@ -168,7 +168,7 @@ class A64HelperEmitter : public A64Emitter {
  public:
   A64HelperEmitter(A64Backend* backend, XbyakA64Allocator* allocator);
 
-  HostToGuestThunk EmitHostToGuestThunk();
+  HostToGuestThunk EmitHostToGuestThunk(void** out_post_blr = nullptr);
   HostToGuestResumeThunk EmitHostToGuestResumeThunk(void* post_call_full,
                                                      void* post_call_novec);
   GuestToHostThunk EmitGuestToHostThunk(void** out_post_call = nullptr);
@@ -233,7 +233,7 @@ void A64HelperEmitter::EmitRestoreGuestFpcr() {
 //
 // We save all callee-saved regs, set up context (x20) and membase (x21),
 // then call the target. On return, restore and return to host.
-HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
+HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk(void** out_post_blr) {
   struct {
     size_t prolog;
     size_t prolog_stack_alloc;
@@ -305,6 +305,7 @@ HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
 
   // Call the guest function.
   blr(x9);
+  const size_t post_blr_offset = getSize();
 
   // Restore previous host_to_guest_sp & decrement nest depth.
   ldr(w10, ptr(x19, static_cast<uint32_t>(
@@ -360,6 +361,9 @@ HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
   func_info.lr_save_offset = 0x058;  // stp x29, x30, [sp, #0x50]
 
   void* fn = Emplace(func_info);
+  if (out_post_blr) {
+    *out_post_blr = reinterpret_cast<uint8_t*>(fn) + post_blr_offset;
+  }
   return reinterpret_cast<HostToGuestThunk>(fn);
 }
 
@@ -2760,7 +2764,8 @@ bool A64Backend::Initialize(Processor* processor) {
       thunk_emitter.EmitReemitWithoutStackSkewThunk();
   void* g2h_post_call_full = nullptr;
   void* g2h_post_call_novec = nullptr;
-  host_to_guest_thunk_ = thunk_emitter.EmitHostToGuestThunk();
+  host_to_guest_thunk_ =
+      thunk_emitter.EmitHostToGuestThunk(&host_to_guest_post_blr_);
   guest_to_host_thunk_ =
       thunk_emitter.EmitGuestToHostThunk(&g2h_post_call_full);
   guest_to_host_thunk_no_vec_ =
@@ -3252,9 +3257,12 @@ uint32_t A64Backend::HostToGuestNestDepth(void* ctx) const {
   return bctx->host_to_guest_nest_depth;
 }
 
-bool A64Backend::CapturePureJitStack(void* ctx, std::vector<uint8_t>& out_stack,
-                                     uint32_t& out_g2h_kind,
-                                     uint64_t& out_old_h2g_sp) const {
+bool A64Backend::CapturePureJitStack(
+    void* ctx, std::vector<uint8_t>& out_stack, uint32_t& out_g2h_kind,
+    uint64_t& out_old_h2g_sp, std::vector<uint8_t>* out_reloc_blob) const {
+  if (out_reloc_blob) {
+    out_reloc_blob->clear();
+  }
   if (!ctx) {
     return false;
   }
@@ -3286,7 +3294,186 @@ bool A64Backend::CapturePureJitStack(void* ctx, std::vector<uint8_t>& out_stack,
               static_cast<size_t>(span));
   out_g2h_kind = bctx->guest_to_host_kind;
   out_old_h2g_sp = bctx->host_to_guest_sp;
+
+  // Build cross-process cold-start relocation table walking every captured
+  // frame from GuestToHostThunk up to HostToGuestThunk. Failure to classify
+  // any frame leaves |out_reloc_blob| empty (same-session restore still works;
+  // cross-session restore will detect non-relocatable cleanly).
+  if (out_reloc_blob && code_cache_ && host_to_guest_post_blr_) {
+    size_t g2h_stack = 0;
+    size_t g2h_lr_off = 0;
+    if (GetA64GuestToHostFrameLayout(out_g2h_kind, &g2h_stack, nullptr,
+                                     &g2h_lr_off) &&
+        out_stack.size() >= g2h_stack) {
+      std::vector<A64JitStackFrameReloc> relocs;
+      std::vector<A64SourceMapViewEntry> sm_view;
+      size_t slot_off = g2h_lr_off;
+      size_t cursor = g2h_stack;
+      bool has_callee_guest_ret = false;
+      uint32_t callee_guest_ret = 0;
+      bool all_ok = false;
+      const uint64_t expected_h2g_ret =
+          reinterpret_cast<uint64_t>(host_to_guest_post_blr_);
+
+      for (uint32_t frame_idx = 0; frame_idx < kA64MaxJitRelocFrames;
+           ++frame_idx) {
+        if (slot_off + sizeof(uint64_t) > out_stack.size()) {
+          break;
+        }
+        uint64_t host_ret = 0;
+        std::memcpy(&host_ret, out_stack.data() + slot_off, sizeof(uint64_t));
+        if (cursor == out_stack.size()) {
+          if (host_ret == expected_h2g_ret) {
+            A64JitStackFrameReloc term{};
+            term.stack_slot_offset = static_cast<uint32_t>(slot_off);
+            term.kind =
+                static_cast<uint8_t>(A64JitFrameRelocKind::kHostToGuestReturn);
+            relocs.push_back(term);
+            all_ok = true;
+          }
+          break;
+        }
+        if (host_ret < 4u) {
+          break;
+        }
+        auto* fn =
+            static_cast<A64Function*>(code_cache_->LookupFunction(host_ret - 4));
+        if (!fn) {
+          break;
+        }
+        const uint8_t* fn_code = fn->machine_code();
+        const size_t fn_size = fn->machine_code_length();
+        const size_t fn_stack = fn->stack_size();
+        const uintptr_t fn_base = reinterpret_cast<uintptr_t>(fn_code);
+        if (!fn_code || fn_size < 4u || fn_stack < StackLayout::GUEST_STACK_SIZE ||
+            (fn_stack & 15u) != 0u || cursor + fn_stack > out_stack.size() ||
+            host_ret < fn_base + 4u || host_ret > fn_base + fn_size) {
+          break;
+        }
+        sm_view.clear();
+        {
+          std::lock_guard<std::mutex> sm_lock(fn->source_map_mutex());
+          const auto& sm = fn->source_map();
+          sm_view.reserve(sm.size());
+          for (const auto& entry : sm) {
+            sm_view.push_back(
+                A64SourceMapViewEntry{entry.guest_address, entry.code_offset});
+          }
+        }
+        A64JitStackFrameReloc entry{};
+        if (!ClassifyA64CallReturnSite(
+                fn_code, fn_size, fn->tail_code_offset(), sm_view.data(),
+                sm_view.size(), fn->address(),
+                static_cast<uint32_t>(fn_stack),
+                static_cast<uint32_t>(slot_off),
+                static_cast<size_t>(host_ret - fn_base), has_callee_guest_ret,
+                callee_guest_ret, fn->forbid_stack_skew_skip(), &entry)) {
+          break;
+        }
+        relocs.push_back(entry);
+
+        uint32_t this_guest_ret = 0;
+        std::memcpy(&this_guest_ret,
+                    out_stack.data() + cursor + StackLayout::GUEST_RET_ADDR,
+                    sizeof(uint32_t));
+        slot_off = cursor + StackLayout::HOST_RET_ADDR;
+        callee_guest_ret = this_guest_ret;
+        has_callee_guest_ret = true;
+        cursor += fn_stack;
+      }
+
+      if (all_ok) {
+        SerializeA64JitRelocBlob(relocs, *out_reloc_blob);
+      } else {
+        XELOGW(
+            "A64Backend::CapturePureJitStack: unable to classify frame at "
+            "cursor={}/{} (snapshot will remain same-session only)",
+            cursor, out_stack.size());
+      }
+    }
+  }
+
   return true;
+}
+
+bool A64Backend::RelocatePureJitStack(std::vector<uint8_t>& jit_stack,
+                                      uint32_t g2h_kind,
+                                      const std::vector<uint8_t>& reloc_blob) {
+  if (jit_stack.empty()) {
+    return true;
+  }
+  if (!processor_ || !host_to_guest_post_blr_) {
+    XELOGE("A64Backend::RelocatePureJitStack: backend not initialized");
+    return false;
+  }
+  std::vector<A64JitStackFrameReloc> relocs;
+  if (!DeserializeA64JitRelocBlob(reloc_blob.data(), reloc_blob.size(),
+                                  relocs)) {
+    XELOGE(
+        "A64Backend::RelocatePureJitStack: missing or corrupt relocation "
+        "table (blob_size={})",
+        reloc_blob.size());
+    return false;
+  }
+
+  std::vector<A64SourceMapViewEntry> sm_view;
+  const bool ok = ApplyA64PureJitStackRelocations(
+      jit_stack, g2h_kind, relocs,
+      reinterpret_cast<uint64_t>(host_to_guest_post_blr_),
+      [&](const A64JitStackFrameReloc& r, uint64_t* new_host_ret) -> bool {
+        if ((r.flags & kA64JitRelocFlagForbidStackSkewSkip) != 0u) {
+          MarkForbidStackSkewSkip(r.guest_func_addr);
+        }
+        Function* base_fn = processor_->ResolveFunction(r.guest_func_addr);
+        if (!base_fn || !base_fn->is_guest()) {
+          XELOGE(
+              "A64Backend::RelocatePureJitStack: ResolveFunction({:08X}) "
+              "failed",
+              r.guest_func_addr);
+          return false;
+        }
+        auto* fn = static_cast<A64Function*>(base_fn);
+        const uint8_t* fn_code = fn->machine_code();
+        const size_t fn_size = fn->machine_code_length();
+        const size_t fn_stack = fn->stack_size();
+        if (!fn_code || fn_size < 4u) {
+          XELOGE(
+              "A64Backend::RelocatePureJitStack: {:08X} has no machine code",
+              r.guest_func_addr);
+          return false;
+        }
+        sm_view.clear();
+        {
+          std::lock_guard<std::mutex> sm_lock(fn->source_map_mutex());
+          const auto& sm = fn->source_map();
+          sm_view.reserve(sm.size());
+          for (const auto& entry : sm) {
+            sm_view.push_back(
+                A64SourceMapViewEntry{entry.guest_address, entry.code_offset});
+          }
+        }
+        size_t new_ret_off = 0;
+        if (!ResolveA64RelocatedReturnOffset(
+                r, fn_code, fn_size, fn->tail_code_offset(),
+                static_cast<uint32_t>(fn_stack), sm_view.data(), sm_view.size(),
+                &new_ret_off)) {
+          XELOGE(
+              "A64Backend::RelocatePureJitStack: failed to match return site "
+              "in {:08X} (kind={}, target_pc={:08X}, ord={}/{}, "
+              "stack_size={}/{})",
+              r.guest_func_addr, static_cast<unsigned>(r.kind),
+              r.guest_target_pc, r.call_ordinal, r.total_calls, fn_stack,
+              r.frame_stack_size);
+          return false;
+        }
+        *new_host_ret =
+            reinterpret_cast<uint64_t>(fn_code) + static_cast<uint64_t>(new_ret_off);
+        return true;
+      });
+  if (!ok) {
+    XELOGE("A64Backend::RelocatePureJitStack: stack relocation failed");
+  }
+  return ok;
 }
 
 void A64Backend::ResumePureJitStack(void* ctx, const void* saved_stack,

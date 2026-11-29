@@ -147,6 +147,7 @@ enum XsavHeaderFlags : uint32_t {
   kXsavFlagNone = 0u,
   kXsavFlagHasTitleId = 1u << 0,
   kXsavFlagHasSessionJitStacks = 1u << 1,
+  kXsavFlagRelocatableJitStacks = 1u << 2,
 };
 
 struct XsavEnvelopeHeader {
@@ -437,6 +438,7 @@ struct XsavMetadata {
   uint64_t session_code_cookie = 0;
   uint64_t total_size = 0;
   bool has_session_jit_stacks = false;
+  bool has_relocatable_jit_stacks = false;
   std::string build_tag;
 };
 
@@ -450,6 +452,8 @@ inline XsavMetadata ExtractXsavMetadata(const XsavEnvelopeHeader& hdr) {
   meta.total_size = hdr.total_size;
   meta.has_session_jit_stacks =
       (hdr.flags & kXsavFlagHasSessionJitStacks) != 0u;
+  meta.has_relocatable_jit_stacks =
+      (hdr.flags & kXsavFlagRelocatableJitStacks) != 0u;
   size_t tag_len = 0;
   while (tag_len < sizeof(hdr.build_tag) && hdr.build_tag[tag_len] != '\0') {
     ++tag_len;
@@ -488,17 +492,35 @@ inline XsavValidationStatus ReadXsavMetadataFromBuffer(
   return XsavValidationStatus::kOk;
 }
 
-// Snapshots containing captured native A64 fiber JIT stacks hold host code
-// addresses tied to the current process/code-cache layout (ASLR). Reject
-// cross-session restores of such snapshots during pre-validation before
-// mutating live emulator state.
+// Validates build ABI tag and cross-session JIT stack compatibility BEFORE
+// pausing or mutating live emulator state:
+//  - Non-empty expected_build_tag must match hdr.build_tag exactly.
+//  - Snapshots without captured JIT stacks are always cross-session compatible.
+//  - Same-session snapshots (matching non-zero session_code_cookie) take the
+//    zero-overhead direct-copy fast path.
+//  - Cross-session cold-start snapshots (different process ASLR) with captured
+//    A64 JIT stacks are accepted iff kXsavFlagRelocatableJitStacks is set so
+//    A64Backend::RelocatePureJitStack can re-resolve every return PC safely.
 inline bool ValidateXsavSessionCompatibility(
-    const XsavEnvelopeHeader& hdr, uint64_t current_session_cookie) {
+    const XsavEnvelopeHeader& hdr, uint64_t current_session_cookie,
+    std::string_view expected_build_tag = "xendroid-xsav-v3") {
+  if (!expected_build_tag.empty()) {
+    size_t tag_len = 0;
+    while (tag_len < sizeof(hdr.build_tag) && hdr.build_tag[tag_len] != '\0') {
+      ++tag_len;
+    }
+    if (std::string_view(hdr.build_tag, tag_len) != expected_build_tag) {
+      return false;
+    }
+  }
   if ((hdr.flags & kXsavFlagHasSessionJitStacks) == 0u) {
     return true;
   }
-  return current_session_cookie != 0u &&
-         hdr.session_code_cookie == current_session_cookie;
+  if (current_session_cookie != 0u &&
+      hdr.session_code_cookie == current_session_cookie) {
+    return true;
+  }
+  return (hdr.flags & kXsavFlagRelocatableJitStacks) != 0u;
 }
 
 // Identifies mutable content:/cache: paths that may be purged or absent across

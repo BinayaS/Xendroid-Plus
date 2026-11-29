@@ -622,6 +622,16 @@ void GraphicsSystem::RebindHostThreadHandle() {
   }
 }
 
+bool GraphicsSystem::CanSaveOrRestoreState(std::string* reject_reason) const {
+  if (!command_processor_) {
+    if (reject_reason) {
+      *reject_reason = "no active command processor";
+    }
+    return false;
+  }
+  return command_processor_->CanSaveOrRestoreState(reject_reason);
+}
+
 bool GraphicsSystem::Save(ByteStream* stream) {
   if (!stream || !command_processor_) {
     return false;

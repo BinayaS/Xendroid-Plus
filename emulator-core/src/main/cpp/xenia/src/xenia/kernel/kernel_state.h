@@ -341,7 +341,11 @@ class KernelState {
   void PauseForCheckpoint();
   void ResumeFromCheckpoint();
   void PrepareForRestore();
+  bool RelocateRestoredJitStacks();
   void PostMemoryRestore();
+  bool last_save_jit_stacks_relocatable() const {
+    return last_save_jit_stacks_relocatable_;
+  }
   object_ref<UserModule> TakeRetainedUserModuleForRestore(
       const std::string_view path);
   void RebindHostThreadHandle(XHostThread* thread);
@@ -504,6 +508,7 @@ class KernelState {
   void RunProcessorDpcs(uint8_t cpu);
 
   uint32_t ke_timestamp_bundle_ptr_ = 0;
+  bool last_save_jit_stacks_relocatable_ = true;
   std::unique_ptr<xe::threading::HighResolutionTimer> timestamp_timer_;
   cpu::backend::GuestTrampolineGroup kernel_trampoline_group_;
   // fixed address referenced by dashboards. Data is currently unknown

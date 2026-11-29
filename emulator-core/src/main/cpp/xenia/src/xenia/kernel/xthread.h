@@ -860,6 +860,11 @@ class XThread : public XObject, public cpu::Thread {
   virtual bool Save(ByteStream* stream) override;
   static object_ref<XThread> Restore(KernelState* kernel_state,
                                      ByteStream* stream);
+  bool last_save_jit_stack_relocatable() const {
+    return last_save_jit_stack_relocatable_;
+  }
+  bool HasRestoredJitStack() const { return !restored_jit_stack_.empty(); }
+  bool RelocateRestoredJitStack();
 
   // Internal - do not use.
   void AcquireMutantOnStartup(object_ref<XMutant> mutant) {
@@ -967,8 +972,10 @@ class XThread : public XObject, public cpu::Thread {
   CheckpointYieldDescriptor checkpoint_yield_;
   std::atomic<uint32_t> uncheckpointable_depth_{0};
   std::vector<uint8_t> restored_jit_stack_;
+  std::vector<uint8_t> restored_jit_reloc_blob_;
   uint32_t restored_g2h_kind_ = 0;
   uint64_t restored_old_h2g_sp_ = 0;
+  bool last_save_jit_stack_relocatable_ = true;
 
   std::mutex thread_lock_;
 };

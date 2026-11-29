@@ -1081,6 +1081,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void ClearCaches() override;
   void InvalidateGpuMemory() override;
   void WaitUntilGpuIdleForBench() override;
+  bool CanSaveOrRestoreState(
+      std::string* reject_reason = nullptr) const override;
   bool Save(ByteStream* stream) override;
   bool Restore(ByteStream* stream) override;
 

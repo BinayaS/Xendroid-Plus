@@ -270,9 +270,12 @@ class A64Backend : public Backend {
   bool SaveThreadContext(ByteStream* stream, void* ctx) override;
   bool RestoreThreadContext(ByteStream* stream, void* ctx) override;
   uint32_t HostToGuestNestDepth(void* ctx) const override;
-  bool CapturePureJitStack(void* ctx, std::vector<uint8_t>& out_stack,
-                           uint32_t& out_g2h_kind,
-                           uint64_t& out_old_h2g_sp) const override;
+  bool CapturePureJitStack(
+      void* ctx, std::vector<uint8_t>& out_stack, uint32_t& out_g2h_kind,
+      uint64_t& out_old_h2g_sp,
+      std::vector<uint8_t>* out_reloc_blob = nullptr) const override;
+  bool RelocatePureJitStack(std::vector<uint8_t>& jit_stack, uint32_t g2h_kind,
+                            const std::vector<uint8_t>& reloc_blob) override;
   void ResumePureJitStack(void* ctx, const void* saved_stack,
                           size_t saved_stack_size, uint32_t g2h_kind,
                           uint64_t old_h2g_sp) override;
@@ -333,6 +336,7 @@ class A64Backend : public Backend {
   uintptr_t emitter_data_ = 0;
 
   HostToGuestThunk host_to_guest_thunk_ = nullptr;
+  void* host_to_guest_post_blr_ = nullptr;
   HostToGuestResumeThunk host_to_guest_resume_thunk_ = nullptr;
   GuestToHostThunk guest_to_host_thunk_ = nullptr;
   GuestToHostThunk guest_to_host_thunk_no_vec_ = nullptr;

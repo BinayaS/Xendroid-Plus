@@ -1199,6 +1199,35 @@ void VulkanCommandProcessor::WaitUntilGpuIdleForBench() {
   AwaitAllQueueOperationsCompletion();
 }
 
+bool VulkanCommandProcessor::CanSaveOrRestoreState(
+    std::string* reject_reason) const {
+  if (device_lost_) {
+    if (reject_reason) {
+      *reject_reason = "Vulkan device lost";
+    }
+    return false;
+  }
+  if (!render_target_cache_) {
+    if (reject_reason) {
+      *reject_reason = "render_target_cache unavailable";
+    }
+    return false;
+  }
+  const uint32_t scale_x = render_target_cache_->draw_resolution_scale_x();
+  const uint32_t scale_y = render_target_cache_->draw_resolution_scale_y();
+  const auto scale_policy =
+      xendroid::EvaluateXsavEdramScalePolicy(scale_x, scale_y);
+  if (!scale_policy.supported) {
+    if (reject_reason) {
+      *reject_reason = scale_policy.reject_reason
+                           ? std::string(scale_policy.reject_reason)
+                           : std::string("draw_resolution_scale > 1x unsupported");
+    }
+    return false;
+  }
+  return true;
+}
+
 bool VulkanCommandProcessor::Save(ByteStream* stream) {
   if (!stream || !render_target_cache_) {
     return false;

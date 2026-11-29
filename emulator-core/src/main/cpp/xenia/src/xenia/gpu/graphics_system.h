@@ -122,6 +122,7 @@ class GraphicsSystem {
   void Resume();
   void RebindHostThreadHandle();
 
+  bool CanSaveOrRestoreState(std::string* reject_reason = nullptr) const;
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
 

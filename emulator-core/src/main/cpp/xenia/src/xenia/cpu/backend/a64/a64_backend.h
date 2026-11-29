@@ -277,6 +277,7 @@ class A64Backend : public Backend {
                           size_t saved_stack_size, uint32_t g2h_kind,
                           uint64_t old_h2g_sp) override;
   void InvalidateDynamicCalls(uint32_t start, uint32_t end) override;
+  void OnPostMemoryRestore(bool dynamic_code_enabled) override;
   static A64BackendStackpoint* AllocStackpoints();
   void* CreateStackpointState() override;
   void DestroyStackpointState(void* state) override;
@@ -315,6 +316,7 @@ class A64Backend : public Backend {
   void RecordMMIOExceptionForGuestInstruction(void* host_address);
 
  private:
+  void ClearAllDynamicCallCaches();
   static bool ExceptionCallbackThunk(Exception* ex, void* data);
   bool ExceptionCallback(Exception* ex);
   static uint64_t ReleaseFaultingReservedStore(void* data, Exception* ex);

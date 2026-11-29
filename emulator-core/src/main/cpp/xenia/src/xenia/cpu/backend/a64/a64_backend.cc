@@ -3052,6 +3052,32 @@ void A64Backend::InvalidateDynamicCalls(uint32_t start, uint32_t end) {
   }
 }
 
+void A64Backend::ClearAllDynamicCallCaches() {
+  auto global_lock = global_critical_region_.Acquire();
+  for (void* ctx : backend_contexts_) {
+    A64BackendContext* bctx = BackendContextForGuestContext(ctx);
+    if (!bctx->dynamic_call_cache) {
+      continue;
+    }
+    for (uint32_t i = 0; i < kA64DynamicCallCacheSize; ++i) {
+      auto& entry = bctx->dynamic_call_cache[i];
+      entry.host_address = 0;
+      entry.return_host_address = 0;
+      entry.guest_address = UINT32_MAX;
+    }
+  }
+}
+
+void A64Backend::OnPostMemoryRestore(bool dynamic_code_enabled) {
+  // Always flush per-thread dynamic call / return-site caches (including
+  // return_host_address used by a64_dynamic_return_site_helper=true) across
+  // every active context so no stale entry survives restore. When dynamic code
+  // is enabled, Processor::Restore already invalidated each dynamic code
+  // function's direct-call/PIC sites and indirection entries.
+  (void)dynamic_code_enabled;
+  ClearAllDynamicCallCaches();
+}
+
 void A64Backend::PrepareForReentry(void* ctx) {
   auto* a64_ctx = BackendContextForGuestContext(ctx);
   a64_ctx->current_stackpoint_depth = 0;
@@ -3089,12 +3115,12 @@ bool A64Backend::Save(ByteStream* stream) {
 
 bool A64Backend::Restore(ByteStream* stream) {
   constexpr uint32_t kReserveSaveMagic = make_fourcc('A', 'R', 'S', '4');
-  if (stream->Read<uint32_t>() != kReserveSaveMagic) {
+  if (stream->Read<uint32_t>() != kReserveSaveMagic || stream->has_error()) {
     XELOGE("A64Backend::Restore: bad ReserveHelper magic");
     return false;
   }
   const uint32_t count = stream->Read<uint32_t>();
-  if (count != A64_RESERVE_NUM_ENTRIES) {
+  if (stream->has_error() || count != A64_RESERVE_NUM_ENTRIES) {
     XELOGE("A64Backend::Restore: ReserveHelper count mismatch {} != {}", count,
            A64_RESERVE_NUM_ENTRIES);
     return false;
@@ -3102,11 +3128,32 @@ bool A64Backend::Restore(ByteStream* stream) {
   const size_t raw_bytes = size_t(A64_RESERVE_NUM_ENTRIES) * sizeof(uint32_t);
   std::vector<uint32_t> raw(A64_RESERVE_NUM_ENTRIES);
   const uint32_t comp_size = stream->Read<uint32_t>();
+  if (stream->has_error()) {
+    XELOGE("A64Backend::Restore: truncated ReserveHelper header");
+    return false;
+  }
   if (comp_size == 0) {
+    if (raw_bytes > stream->remaining()) {
+      XELOGE("A64Backend::Restore: truncated raw ReserveHelper payload");
+      stream->set_error();
+      return false;
+    }
     stream->Read(raw.data(), raw_bytes);
+    if (stream->has_error()) {
+      return false;
+    }
   } else {
+    if (comp_size > stream->remaining() || comp_size >= raw_bytes) {
+      XELOGE("A64Backend::Restore: invalid ReserveHelper comp_size {}",
+             comp_size);
+      stream->set_error();
+      return false;
+    }
     std::vector<char> comp(comp_size);
     stream->Read(comp.data(), comp_size);
+    if (stream->has_error()) {
+      return false;
+    }
     const int decoded = LZ4_decompress_safe(
         comp.data(), reinterpret_cast<char*>(raw.data()),
         static_cast<int>(comp_size), static_cast<int>(raw_bytes));
@@ -3119,7 +3166,8 @@ bool A64Backend::Restore(ByteStream* stream) {
     reserve_helper_.generations[i].store(raw[i] & ~1u,
                                          std::memory_order_relaxed);
   }
-  return true;
+  ClearAllDynamicCallCaches();
+  return stream->ok();
 }
 
 bool A64Backend::SaveThreadContext(ByteStream* stream, void* ctx) {
@@ -3148,7 +3196,7 @@ bool A64Backend::SaveThreadContext(ByteStream* stream, void* ctx) {
 bool A64Backend::RestoreThreadContext(ByteStream* stream, void* ctx) {
   auto* bctx = BackendContextForGuestContext(ctx);
   constexpr uint32_t kCtxMagic = make_fourcc('A', 'B', 'C', 'X');
-  if (stream->Read<uint32_t>() != kCtxMagic) {
+  if (stream->Read<uint32_t>() != kCtxMagic || stream->has_error()) {
     XELOGE("A64Backend::RestoreThreadContext: bad magic");
     return false;
   }
@@ -3163,20 +3211,37 @@ bool A64Backend::RestoreThreadContext(ByteStream* stream, void* ctx) {
   bctx->spin_park_last_generation = stream->Read<uint32_t>();
   bctx->dynamic_target_in_body = stream->Read<uint32_t>();
   const uint32_t depth = stream->Read<uint32_t>();
-  bctx->pending_stackpoint_sync_depth = stream->Read<uint32_t>();
+  const uint32_t pending_sync_depth = stream->Read<uint32_t>();
+  if (stream->has_error()) {
+    XELOGE("A64Backend::RestoreThreadContext: truncated context fields");
+    return false;
+  }
   if (depth > 0) {
-    if (!bctx->stackpoints ||
-        depth > static_cast<uint32_t>(cvars::a64_max_stackpoints)) {
-      XELOGE("A64Backend::RestoreThreadContext: invalid stackpoint depth {}",
-             depth);
+    const uint32_t max_depth =
+        cvars::a64_max_stackpoints > 0
+            ? static_cast<uint32_t>(cvars::a64_max_stackpoints)
+            : 0u;
+    const size_t stackpoint_bytes = size_t(depth) * sizeof(A64BackendStackpoint);
+    if (!bctx->stackpoints || depth > max_depth ||
+        pending_sync_depth > depth || stackpoint_bytes > stream->remaining()) {
+      XELOGE(
+          "A64Backend::RestoreThreadContext: invalid stackpoint depth={} "
+          "pending={} max={} rem={}",
+          depth, pending_sync_depth, max_depth, stream->remaining());
+      stream->set_error();
       return false;
     }
-    stream->Read(bctx->stackpoints, depth * sizeof(A64BackendStackpoint));
+    stream->Read(bctx->stackpoints, stackpoint_bytes);
+    if (stream->has_error()) {
+      return false;
+    }
     bctx->current_stackpoint_depth = depth;
+    bctx->pending_stackpoint_sync_depth = pending_sync_depth;
   } else {
     bctx->current_stackpoint_depth = 0;
+    bctx->pending_stackpoint_sync_depth = 0;
   }
-  return true;
+  return stream->ok();
 }
 
 uint32_t A64Backend::HostToGuestNestDepth(void* ctx) const {

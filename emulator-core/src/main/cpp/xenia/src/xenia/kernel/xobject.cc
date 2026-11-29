@@ -594,16 +594,25 @@ X_STATUS XObject::WaitWithRemainingMs(uint32_t wait_reason,
   xe::threading::WaitResult result;
   if (timeout_ms == std::chrono::milliseconds::max()) {
     // Infinite host wait, e.g. guest code running on the kernel dispatch
-    // thread. Tripwire in slices so a deadlock names itself in the log.
-    int waited_s = 0;
-    while ((result = xe::threading::Wait(wait_handle, alertable ? true : false,
-                                         std::chrono::seconds(30))) ==
-           xe::threading::WaitResult::kTimeout) {
-      waited_s += 30;
-      XELOGW(
-          "XObject::Wait: host thread has waited {}s on a {} (tid={:08X})",
-          waited_s, static_cast<uint32_t>(type()),
-          XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id() : 0);
+    // thread. Tripwire in slices so a deadlock names itself in the log without
+    // firing false positives when guest time is held (XSAV / pause / cooldown).
+    HostWaitTripwireTracker tripwire(30);
+    for (;;) {
+      const auto slice = tripwire.BeginSlice(Clock::is_guest_time_held(),
+                                             Clock::GuestTimeHoldEpoch());
+      result = xe::threading::Wait(wait_handle, alertable ? true : false,
+                                   std::chrono::seconds(30));
+      if (result != xe::threading::WaitResult::kTimeout) {
+        break;
+      }
+      if (tripwire.OnSliceTimeout(slice, Clock::is_guest_time_held(),
+                                  Clock::GuestTimeHoldEpoch())) {
+        XELOGW(
+            "XObject::Wait: host thread has waited {}s on a {} (tid={:08X})",
+            tripwire.waited_seconds(), static_cast<uint32_t>(type()),
+            XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id()
+                                  : 0);
+      }
     }
   } else {
     result =
@@ -945,19 +954,27 @@ X_STATUS XObject::WaitMultipleWithRemainingMs(
     if (timeout_ms == std::chrono::milliseconds::max() && count > 0) {
       // Infinite host wait, e.g. guest code running on a host thread such as
       // Audio Worker. Tripwire in 30s slices so a deadlock names its blocked
-      // handles in the log without altering wait semantics.
-      int waited_s = 0;
-      while ((result = xe::threading::WaitAny(wait_handles, count,
-                                              alertable ? true : false,
-                                              std::chrono::seconds(30)))
-                 .first == xe::threading::WaitResult::kTimeout) {
-        waited_s += 30;
-        XELOGW(
-            "XObject::WaitMultiple(WaitAny): host thread has waited {}s on {} "
-            "handle(s) [{}] (tid={:08X})",
-            waited_s, count, format_wait_multiple_handles(),
-            XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id()
-                                  : 0);
+      // handles in the log without altering wait semantics or firing false
+      // positives while guest time is held (XSAV / pause / cooldown).
+      HostWaitTripwireTracker tripwire(30);
+      for (;;) {
+        const auto slice = tripwire.BeginSlice(Clock::is_guest_time_held(),
+                                               Clock::GuestTimeHoldEpoch());
+        result = xe::threading::WaitAny(wait_handles, count,
+                                        alertable ? true : false,
+                                        std::chrono::seconds(30));
+        if (result.first != xe::threading::WaitResult::kTimeout) {
+          break;
+        }
+        if (tripwire.OnSliceTimeout(slice, Clock::is_guest_time_held(),
+                                    Clock::GuestTimeHoldEpoch())) {
+          XELOGW(
+              "XObject::WaitMultiple(WaitAny): host thread has waited {}s on "
+              "{} handle(s) [{}] (tid={:08X})",
+              tripwire.waited_seconds(), count, format_wait_multiple_handles(),
+              XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id()
+                                    : 0);
+        }
       }
     } else {
       result = xe::threading::WaitAny(wait_handles, count,
@@ -990,19 +1007,27 @@ X_STATUS XObject::WaitMultipleWithRemainingMs(
     xe::threading::WaitResult result;
     if (timeout_ms == std::chrono::milliseconds::max() && count > 0) {
       // Infinite host wait: tripwire in 30s slices so a deadlock names its
-      // blocked handles in the log without altering wait semantics.
-      int waited_s = 0;
-      while ((result = xe::threading::WaitAll(wait_handles, count,
-                                              alertable ? true : false,
-                                              std::chrono::seconds(30))) ==
-             xe::threading::WaitResult::kTimeout) {
-        waited_s += 30;
-        XELOGW(
-            "XObject::WaitMultiple(WaitAll): host thread has waited {}s on {} "
-            "handle(s) [{}] (tid={:08X})",
-            waited_s, count, format_wait_multiple_handles(),
-            XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id()
-                                  : 0);
+      // blocked handles in the log without altering wait semantics or firing
+      // false positives while guest time is held (XSAV / pause / cooldown).
+      HostWaitTripwireTracker tripwire(30);
+      for (;;) {
+        const auto slice = tripwire.BeginSlice(Clock::is_guest_time_held(),
+                                               Clock::GuestTimeHoldEpoch());
+        result = xe::threading::WaitAll(wait_handles, count,
+                                        alertable ? true : false,
+                                        std::chrono::seconds(30));
+        if (result != xe::threading::WaitResult::kTimeout) {
+          break;
+        }
+        if (tripwire.OnSliceTimeout(slice, Clock::is_guest_time_held(),
+                                    Clock::GuestTimeHoldEpoch())) {
+          XELOGW(
+              "XObject::WaitMultiple(WaitAll): host thread has waited {}s on "
+              "{} handle(s) [{}] (tid={:08X})",
+              tripwire.waited_seconds(), count, format_wait_multiple_handles(),
+              XThread::IsInThread() ? XThread::GetCurrentThread()->thread_id()
+                                    : 0);
+        }
       }
     } else {
       result = xe::threading::WaitAll(wait_handles, count,

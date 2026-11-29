@@ -126,6 +126,11 @@ class Backend {
   // thread that wrote the code is rarely the one that runs it.
   virtual void InvalidateDynamicCalls(uint32_t start, uint32_t end) {}
 
+  // Called after guest RAM has been overwritten by a snapshot restore so the
+  // backend can clear per-thread dynamic call / return-site caches and keep
+  // W^X code-cache patch state coherent.
+  virtual void OnPostMemoryRestore(bool dynamic_code_enabled) {}
+
   // Extra stackpoint records for a guest thread that runs on more than one
   // host stack, or null from a backend that keeps none. Swapping exchanges the
   // records in the context with the ones in the state, so swaps have to be

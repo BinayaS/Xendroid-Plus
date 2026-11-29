@@ -12,18 +12,30 @@
 //      - 1-frame live property polling under debug.xendroid.live_bench=1
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "third_party/lz4/lz4.h"
 #include "xenia/base/byte_stream.h"
+
+#define XENIA_APU_AUDIO_SYSTEM_PURE_PAUSE_STATE_ONLY 1
+#include "xenia/apu/audio_system.h"
+#define XENIA_BASE_CLOCK_PURE_LOGIC_ONLY 1
+#include "xenia/base/clock.h"
+#define XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY 1
+#include "xenia/memory.h"
 
 namespace {
 
@@ -231,6 +243,189 @@ void TestEdram10MiBLz4RoundTrip() {
   XSAV_CHECK(dst == src);
 }
 
+void TestMemoryReadWatchAndHostProtectSpan() {
+  // 1. PhysicalReadWatchBitmap must be completely disarmed by ClearAll()
+  //    (called on Memory::Restore) so resolve_readwatch re-arms cleanly instead
+  //    of staying blind after a restore.
+  xe::PhysicalReadWatchBitmap bitmap;
+  XSAV_CHECK(!bitmap.AreAllPagesArmed(0x00100000u, 0x10000u));
+  bitmap.MarkArmed(0x00100000u, 0x10000u);
+  bitmap.MarkArmed(0x12340000u, 0x4000u);
+  XSAV_CHECK(bitmap.AreAllPagesArmed(0x00100000u, 0x10000u));
+  XSAV_CHECK(bitmap.AreAllPagesArmed(0x12340000u, 0x4000u));
+  bitmap.ClearAll();
+  XSAV_CHECK(!bitmap.AreAllPagesArmed(0x00100000u, 0x10000u));
+  XSAV_CHECK(!bitmap.AreAllPagesArmed(0x12340000u, 0x4000u));
+
+  // 2. ComputeHostProtectSpan regression checks for vE0000000
+  //    (host_address_offset == 0x1000) on 4 KiB and 16 KiB host pages, and
+  //    1 GiB virtual heap upper edge (no 32-bit underflow or wrap).
+  uint64_t host_start = 0;
+  uint64_t host_end = 0;
+  // vE0000000, 4 KiB host page, guest pages [0, 4): host span must start at
+  // 0x1000 (NOT 0x0) and end at 0x5000.
+  XSAV_CHECK(xe::ComputeHostProtectSpan(0u, 4u, 0x1FFD0u, 12u, 0x1000u,
+                                        0x1000u, host_start, host_end));
+  XSAV_CHECK(host_start == 0x1000u);
+  XSAV_CHECK(host_end == 0x5000u);
+
+  // vE0000000, 16 KiB host page, guest page 0: (0 + 0x1000) & ~0x3FFF == 0;
+  // must NOT underflow host_start - host_address_offset.
+  XSAV_CHECK(xe::ComputeHostProtectSpan(0u, 1u, 0x1FFD0u, 12u, 0x1000u,
+                                        0x4000u, host_start, host_end));
+  XSAV_CHECK(host_start == 0x0u);
+  XSAV_CHECK(host_end == 0x4000u);
+
+  // v00000000 1 GiB heap tail: end_page = 262144 -> 0x40000000 without wrap.
+  XSAV_CHECK(xe::ComputeHostProtectSpan(262140u, 4u, 262144u, 12u, 0u, 0x1000u,
+                                        host_start, host_end));
+  XSAV_CHECK(host_start == 0x3FFFC000ull);
+  XSAV_CHECK(host_end == 0x40000000ull);
+
+  // Invalid/empty inputs rejected cleanly.
+  XSAV_CHECK(!xe::ComputeHostProtectSpan(0u, 0u, 1024u, 12u, 0u, 0x1000u,
+                                         host_start, host_end));
+  XSAV_CHECK(!xe::ComputeHostProtectSpan(1024u, 1u, 1024u, 12u, 0u, 0x1000u,
+                                         host_start, host_end));
+}
+
+void TestAudioPauseTimeoutCheckpointGuard() {
+  using namespace xe::apu;
+  AudioPauseStateMachine sm;
+  XSAV_CHECK(!sm.IsWorkerParked());
+  XSAV_CHECK(!sm.CanSerializeSafely(/*worker_active=*/true));
+  XSAV_CHECK(sm.CanSerializeSafely(/*worker_active=*/false));
+
+  // Normal pause -> kPausing -> worker parks -> safe to serialize.
+  XSAV_CHECK(sm.BeginPause());
+  XSAV_CHECK(!sm.CanSerializeSafely(true));
+  XSAV_CHECK(sm.WorkerTryEnterPause() ==
+             AudioWorkerPauseAction::kParkAndSignalFence);
+  XSAV_CHECK(sm.IsWorkerParked());
+  XSAV_CHECK(sm.CanSerializeSafely(true));
+  XSAV_CHECK(sm.BeginResume() == AudioResumeAction::kResumeAndWakeWorker);
+  XSAV_CHECK(!sm.CanSerializeSafely(true));
+
+  // Bounded 500 ms pause timeout (#153): kPausing -> kTimedOutPause.
+  // While worker is still active in a guest callback, serialization MUST be
+  // refused (CanSerializeSafely(true) == false).
+  XSAV_CHECK(sm.BeginPause());
+  XSAV_CHECK(sm.OnPauseWaitTimeout() == AudioPauseTimeoutOutcome::kTimedOut);
+  XSAV_CHECK(sm.state() == AudioPauseState::kTimedOutPause);
+  XSAV_CHECK(!sm.IsWorkerParked());
+  XSAV_CHECK(!sm.CanSerializeSafely(true));
+
+  // Multithreaded drain check (TSan-verified): worker finishes callback,
+  // transitions kTimedOutPause -> kPaused (kParkOnly), notifies park_cv,
+  // and checkpoint waiter wakes safely with zero data race on shared_state.
+  std::mutex park_mutex;
+  std::condition_variable park_cv;
+  std::atomic<bool> worker_active{true};
+  uint64_t shared_audio_state = 0;
+
+  std::thread worker([&]() {
+    shared_audio_state = 0x1122334455667788ull;
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    shared_audio_state ^= 0x00FF00FF00FF00FFull;
+    const auto act = sm.WorkerTryEnterPause();
+    XSAV_CHECK(act == AudioWorkerPauseAction::kParkOnly);
+    {
+      std::lock_guard<std::mutex> lk(park_mutex);
+    }
+    park_cv.notify_all();
+  });
+
+  bool parked = false;
+  {
+    std::unique_lock<std::mutex> lk(park_mutex);
+    parked = park_cv.wait_for(lk, std::chrono::milliseconds(500), [&]() {
+      return sm.CanSerializeSafely(
+          worker_active.load(std::memory_order_acquire));
+    });
+  }
+  XSAV_CHECK(parked);
+  XSAV_CHECK(sm.IsWorkerParked());
+  // Reading shared_audio_state here must be race-free under TSan.
+  XSAV_CHECK(shared_audio_state ==
+             (0x1122334455667788ull ^ 0x00FF00FF00FF00FFull));
+  worker.join();
+  XSAV_CHECK(sm.BeginResume() == AudioResumeAction::kResumeAndWakeWorker);
+
+  // If worker remains stuck in kTimedOutPause beyond budget, waiter fails
+  // cleanly without touching shared state.
+  XSAV_CHECK(sm.BeginPause());
+  XSAV_CHECK(sm.OnPauseWaitTimeout() == AudioPauseTimeoutOutcome::kTimedOut);
+  {
+    std::unique_lock<std::mutex> lk(park_mutex);
+    const bool ok = park_cv.wait_for(lk, std::chrono::milliseconds(20), [&]() {
+      return sm.CanSerializeSafely(true);
+    });
+    XSAV_CHECK(!ok);
+  }
+  XSAV_CHECK(sm.BeginResume() == AudioResumeAction::kResumeWithoutWakeWorker);
+}
+
+void TestClockMulDivAndTripwirePauseSuppression() {
+  // 1. Overflow-safe ClockMulDiv64 for CLOCK_MONOTONIC nanoseconds and ARM64
+  //    CNTVCT_EL0 (19.2 MHz) scaling.
+  const uint64_t ns_uptime = 10000000000000000ull;  // ~115 days in ns
+  // Naive (ns_uptime * 50000000) overflows uint64_t (5e23 > 1.84e19).
+  XSAV_CHECK(xe::ClockMulDiv64(ns_uptime, 50000000ull, 1000000000ull) ==
+             500000000000000ull);
+  // ARM64 19.2 MHz -> 50 MHz ratio (125 / 48) on huge tick count.
+  const uint64_t big_ticks = (1ull << 58);
+  const uint64_t expected_scaled = (big_ticks / 48ull) * 125ull +
+                                   ((big_ticks % 48ull) * 125ull) / 48ull;
+  XSAV_CHECK(xe::ClockMulDiv64(big_ticks, 125ull, 48ull) == expected_scaled);
+  // Identity, zero denominator, and saturation.
+  XSAV_CHECK(xe::ClockMulDiv64(0x123456789ABCDEF0ull, 777ull, 777ull) ==
+             0x123456789ABCDEF0ull);
+  XSAV_CHECK(xe::ClockMulDiv64(12345ull, 100ull, 0ull) == 0ull);
+  XSAV_CHECK(xe::ClockMulDiv64(UINT64_MAX, 2ull, 1ull) == UINT64_MAX);
+
+  // 2. GuestTimeHoldRefCounter hold_epoch + HostWaitTripwireTracker:
+  //    Verify zero false positives when paused before, during, or across a
+  //    wait slice, while still detecting genuine deadlocks when unheld.
+  xe::GuestTimeHoldRefCounter holds;
+  xe::HostWaitTripwireTracker tripwire(30);
+  XSAV_CHECK(!holds.is_held());
+  XSAV_CHECK(holds.hold_epoch() == 0u);
+
+  // Two unheld slices -> genuine deadlock fires at 30s, 60s.
+  auto s1 = tripwire.BeginSlice(holds.is_held(), holds.hold_epoch());
+  XSAV_CHECK(tripwire.OnSliceTimeout(s1, holds.is_held(), holds.hold_epoch()));
+  XSAV_CHECK(tripwire.waited_seconds() == 30);
+  auto s2 = tripwire.BeginSlice(holds.is_held(), holds.hold_epoch());
+  XSAV_CHECK(tripwire.OnSliceTimeout(s2, holds.is_held(), holds.hold_epoch()));
+  XSAV_CHECK(tripwire.waited_seconds() == 60);
+
+  // Mid-slice XSAV pause + resume (unheld at start AND end, epoch advanced) ->
+  // must suppress warning and reset waited_seconds to 0.
+  auto s3 = tripwire.BeginSlice(holds.is_held(), holds.hold_epoch());
+  XSAV_CHECK(holds.Acquire());
+  XSAV_CHECK(holds.hold_epoch() == 1u);
+  XSAV_CHECK(!holds.Acquire());  // Nested hold must not bump epoch.
+  XSAV_CHECK(holds.hold_epoch() == 1u);
+  XSAV_CHECK(!holds.Release());
+  XSAV_CHECK(holds.is_held());
+  XSAV_CHECK(holds.Release());
+  XSAV_CHECK(!holds.is_held());
+  XSAV_CHECK(!tripwire.OnSliceTimeout(s3, holds.is_held(), holds.hold_epoch()));
+  XSAV_CHECK(tripwire.waited_seconds() == 0);
+
+  // Slice while continuously held -> suppressed.
+  XSAV_CHECK(holds.Acquire());
+  auto s4 = tripwire.BeginSlice(holds.is_held(), holds.hold_epoch());
+  XSAV_CHECK(!tripwire.OnSliceTimeout(s4, holds.is_held(), holds.hold_epoch()));
+  XSAV_CHECK(tripwire.waited_seconds() == 0);
+  XSAV_CHECK(holds.Release());
+
+  // Fresh unheld slice after resume starts back at 30s.
+  auto s5 = tripwire.BeginSlice(holds.is_held(), holds.hold_epoch());
+  XSAV_CHECK(tripwire.OnSliceTimeout(s5, holds.is_held(), holds.hold_epoch()));
+  XSAV_CHECK(tripwire.waited_seconds() == 30);
+}
+
 void TestSourceContracts(const fs::path& cpp_root) {
   const fs::path xenia = cpp_root / "xenia" / "src" / "xenia";
 
@@ -246,6 +441,59 @@ void TestSourceContracts(const fs::path& cpp_root) {
   XSAV_CHECK(restore_fn.find("RebindHostThreadHandle") != std::string::npos);
   XSAV_CHECK(restore_fn.find("pad_checkpoint_reset_callback") != std::string::npos);
   XSAV_CHECK(restore_fn.find("Clock::RestoreState") != std::string::npos);
+  XSAV_CHECK(restore_fn.find("WaitForWorkerParkedForCheckpoint") != std::string::npos);
+  XSAV_CHECK(restore_fn.find("OnPostMemoryRestore") != std::string::npos);
+  // WaitForWorkerParkedForCheckpoint must execute BEFORE PrepareForRestore().
+  XSAV_CHECK(restore_fn.find("WaitForWorkerParkedForCheckpoint") <
+             restore_fn.find("PrepareForRestore()"));
+
+  // Memory restore contracts: read-watch bitmap cleared, OPAQUE_FD
+  // skip_host_protect_ preserved, host_address_offset bug fixed.
+  const std::string mem_src = ReadSourceText(xenia / "memory.cc");
+  const std::string mem_restore =
+      ExtractFunctionBody(mem_src, "bool Memory::Restore(ByteStream* stream)");
+  XSAV_CHECK(mem_restore.find("physical_read_watch_armed_.ClearAll()") !=
+             std::string::npos);
+  const std::string rw_reset =
+      ExtractFunctionBody(mem_src, "void PhysicalHeap::ResetWriteWatches()");
+  XSAV_CHECK(rw_reset.find("ClearPhysicalReadWatchArmed") != std::string::npos);
+  const std::string reapply_fn = ExtractFunctionBody(
+      mem_src, "void BaseHeap::ReapplyHostProtectForGuestRange(");
+  XSAV_CHECK(reapply_fn.find("ComputeHostProtectSpan") != std::string::npos);
+  XSAV_CHECK(reapply_fn.find("run_off - host_address_offset_") ==
+             std::string::npos);
+  const std::string heap_restore =
+      ExtractFunctionBody(mem_src, "bool BaseHeap::Restore(ByteStream* stream)");
+  XSAV_CHECK(heap_restore.find("skip_host_protect_") != std::string::npos);
+  XSAV_CHECK(heap_restore.find("prev_was_rw") != std::string::npos);
+  XSAV_CHECK(heap_restore.find("protect_on_release") != std::string::npos);
+
+  // AudioSystem Save/Restore must guard against kTimedOutPause races.
+  const std::string apu_src = ReadSourceText(xenia / "apu" / "audio_system.cc");
+  const std::string apu_save =
+      ExtractFunctionBody(apu_src, "bool AudioSystem::Save(ByteStream* stream)");
+  const std::string apu_restore = ExtractFunctionBody(
+      apu_src, "bool AudioSystem::Restore(ByteStream* stream)");
+  XSAV_CHECK(apu_save.find("WaitForWorkerParkedForCheckpoint") !=
+             std::string::npos);
+  XSAV_CHECK(apu_save.find("CanSerializeSafely") != std::string::npos);
+  XSAV_CHECK(apu_restore.find("WaitForWorkerParkedForCheckpoint") !=
+             std::string::npos);
+  XSAV_CHECK(apu_restore.find("CanSerializeSafely") != std::string::npos);
+
+  // Clock overflow-safe MulDiv64 + XObject wait tripwire pause suppression.
+  const std::string clk_src = ReadSourceText(xenia / "base" / "clock.cc");
+  const std::string clk_save =
+      ExtractFunctionBody(clk_src, "Clock::SavedState Clock::SaveState()");
+  XSAV_CHECK(clk_save.find("ClockMulDiv64") != std::string::npos);
+  const std::string xobj_src = ReadSourceText(xenia / "kernel" / "xobject.cc");
+  const std::string wait_multi = ExtractFunctionBody(
+      xobj_src, "X_STATUS XObject::WaitMultipleWithRemainingMs(");
+  XSAV_CHECK(wait_multi.find("HostWaitTripwireTracker") != std::string::npos);
+  XSAV_CHECK(wait_multi.find("Clock::is_guest_time_held()") !=
+             std::string::npos);
+  XSAV_CHECK(wait_multi.find("Clock::GuestTimeHoldEpoch()") !=
+             std::string::npos);
 
   const std::string emu_pause = ExtractFunctionBody(emu_src, "void Emulator::Pause()");
   XSAV_CHECK(emu_pause.find("PauseForCheckpoint()") != std::string::npos);
@@ -338,6 +586,24 @@ void TestSourceContracts(const fs::path& cpp_root) {
              std::string::npos);
   XSAV_CHECK(g2h_fn.find("ldr(x29, ptr(sp, static_cast<uint32_t>(lr_offset - 8)))") !=
              std::string::npos);
+  const std::string a64_restore =
+      ExtractFunctionBody(a64_src, "bool A64Backend::Restore(ByteStream* stream)");
+  XSAV_CHECK(a64_restore.find("ClearAllDynamicCallCaches()") !=
+             std::string::npos);
+  XSAV_CHECK(a64_restore.find("stream->remaining()") != std::string::npos);
+  const std::string a64_rctx = ExtractFunctionBody(
+      a64_src, "bool A64Backend::RestoreThreadContext(");
+  XSAV_CHECK(a64_rctx.find("pending_sync_depth > depth") != std::string::npos);
+  XSAV_CHECK(a64_rctx.find("stream->remaining()") != std::string::npos);
+  const std::string proc_restore =
+      ExtractFunctionBody(proc_src, "bool Processor::Restore(ByteStream* stream)");
+  XSAV_CHECK(proc_restore.find("dynamic_code_pieces_") != std::string::npos);
+  XSAV_CHECK(proc_restore.find("InvalidateDynamicCalls") != std::string::npos);
+  const std::string xt_restore = ExtractFunctionBody(
+      xt_src, "object_ref<XThread> XThread::Restore(");
+  XSAV_CHECK(xt_restore.find("kMaxCapturedJitStackBytes") != std::string::npos);
+  XSAV_CHECK(xt_restore.find("(raw_stack_size & 15u) != 0u") !=
+             std::string::npos);
 
   // 6. GPU + SharedMemory + 1-frame live bench polling (validated once
   //    Worker 2's GPU/Vulkan XSAV track is integrated into the tree).
@@ -377,6 +643,9 @@ int main(int argc, char** argv) {
   TestGrowableByteStreamAndLz4Chunks();
   TestByteStreamStringsAndBoundsSafety();
   TestEdram10MiBLz4RoundTrip();
+  TestMemoryReadWatchAndHostProtectSpan();
+  TestAudioPauseTimeoutCheckpointGuard();
+  TestClockMulDivAndTripwirePauseSuppression();
   TestSourceContracts(fs::path(argv[1]));
   std::printf("xsav_v2_logic_test: ok\n");
   return 0;

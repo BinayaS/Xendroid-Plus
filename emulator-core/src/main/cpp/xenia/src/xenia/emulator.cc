@@ -1828,6 +1828,22 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
     Pause();
   }
 
+  // Wait for Audio Worker to park BEFORE acquiring global_critical_region or
+  // mutating live emulator state. If Pause() hit the 500 ms kTimedOutPause cap
+  // while a guest audio callback was still running, aborting here avoids both
+  // a data race on AudioSystem and a half-torn restore.
+  if (!audio_system_->WaitForWorkerParkedForCheckpoint(
+          std::chrono::milliseconds(1000))) {
+    XELOGE(
+        "Emulator::RestoreFromStream: aborting because audio worker is still "
+        "active (pause_state={})",
+        static_cast<int>(audio_system_->pause_state()));
+    if (!was_paused) {
+      Resume();
+    }
+    return false;
+  }
+
   {
     std::unique_lock<std::mutex> lock(exit_wait_mutex_);
     restoring_.store(true, std::memory_order_release);
@@ -1907,6 +1923,10 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
   }
 
   Clock::RestoreState(clock_state);
+  if (processor_->backend()) {
+    processor_->backend()->OnPostMemoryRestore(
+        processor_->dynamic_code_enabled());
+  }
   if (graphics_system_->command_processor()) {
     graphics_system_->command_processor()->InvalidateGpuMemory();
   }

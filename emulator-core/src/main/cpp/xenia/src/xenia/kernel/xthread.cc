@@ -2152,14 +2152,51 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
       thread->restored_g2h_kind_ = stream->Read<uint32_t>();
       thread->restored_old_h2g_sp_ = stream->Read<uint64_t>();
       const uint32_t raw_stack_size = stream->Read<uint32_t>();
-      thread->restored_jit_stack_.resize(raw_stack_size);
+      constexpr uint32_t kMaxCapturedJitStackBytes = 8u * 1024u * 1024u;
+      if (stream->has_error() || raw_stack_size > kMaxCapturedJitStackBytes ||
+          (raw_stack_size & 15u) != 0u) {
+        XELOGE("XThread::Restore {:08X}: invalid JIT stack size {}",
+               thread->handle(), raw_stack_size);
+        stream->set_error();
+        return nullptr;
+      }
       if (raw_stack_size > 0) {
+        if (thread->restored_g2h_kind_ != 1u &&
+            thread->restored_g2h_kind_ != 2u) {
+          XELOGE("XThread::Restore {:08X}: invalid g2h_kind {}",
+                 thread->handle(), thread->restored_g2h_kind_);
+          stream->set_error();
+          return nullptr;
+        }
         const uint32_t comp_size = stream->Read<uint32_t>();
+        if (stream->has_error()) {
+          return nullptr;
+        }
         if (comp_size == 0) {
+          if (raw_stack_size > stream->remaining()) {
+            XELOGE("XThread::Restore {:08X}: truncated raw JIT stack {}",
+                   thread->handle(), raw_stack_size);
+            stream->set_error();
+            return nullptr;
+          }
+          thread->restored_jit_stack_.resize(raw_stack_size);
           stream->Read(thread->restored_jit_stack_.data(), raw_stack_size);
+          if (stream->has_error()) {
+            return nullptr;
+          }
         } else {
+          if (comp_size > stream->remaining() || comp_size >= raw_stack_size) {
+            XELOGE("XThread::Restore {:08X}: invalid JIT stack comp_size {}",
+                   thread->handle(), comp_size);
+            stream->set_error();
+            return nullptr;
+          }
           std::vector<char> comp(comp_size);
           stream->Read(comp.data(), comp_size);
+          if (stream->has_error()) {
+            return nullptr;
+          }
+          thread->restored_jit_stack_.resize(raw_stack_size);
           const int decoded = LZ4_decompress_safe(
               comp.data(),
               reinterpret_cast<char*>(thread->restored_jit_stack_.data()),
@@ -2167,9 +2204,12 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
           if (decoded != static_cast<int>(raw_stack_size)) {
             XELOGE("XThread::Restore {:08X}: JIT stack LZ4 decode failed",
                    thread->handle());
+            stream->set_error();
             return nullptr;
           }
         }
+      } else {
+        thread->restored_jit_stack_.clear();
       }
 
       auto& desc = thread->checkpoint_yield_;
@@ -2184,7 +2224,14 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
       desc.has_timeout = stream->Read<bool>();
       desc.remaining_timeout_ms = stream->Read<uint64_t>();
       desc.wait_type = stream->Read<uint32_t>();
-      desc.wait_count = std::min<uint32_t>(stream->Read<uint32_t>(), 64u);
+      const uint32_t wait_count = stream->Read<uint32_t>();
+      if (stream->has_error() || wait_count > 64u) {
+        XELOGE("XThread::Restore {:08X}: invalid wait_count {}",
+               thread->handle(), wait_count);
+        stream->set_error();
+        return nullptr;
+      }
+      desc.wait_count = wait_count;
       if (desc.wait_count > 0) {
         stream->Read(desc.wait_handles, desc.wait_count * sizeof(uint32_t));
       }
@@ -2193,6 +2240,11 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
       desc.aux_ptr_3 = stream->Read<uint32_t>();
       desc.aux_ptr_4 = stream->Read<uint32_t>();
       desc.aux_u32_1 = stream->Read<uint32_t>();
+      if (stream->has_error()) {
+        XELOGE("XThread::Restore {:08X}: truncated checkpoint yield metadata",
+               thread->handle());
+        return nullptr;
+      }
 
       xe::threading::Fiber::CreationParameters fiber_params;
       fiber_params.stack_size = 16_MiB;

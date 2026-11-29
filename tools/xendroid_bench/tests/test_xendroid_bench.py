@@ -1470,6 +1470,75 @@ class XendroidBenchTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_perfetto_smp_matches_android_truncated_thread_names(self) -> None:
+        # Android prctl(PR_SET_NAME) truncates "GPU Commands (01000010)" to 15 chars ("GPU Commands (0")
+        # and Xenia names guest CPU threads "Guest CPU 0..5" with spaces.
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE process (upid INTEGER, name TEXT)")
+            conn.execute("CREATE TABLE thread (utid INTEGER, upid INTEGER, tid INTEGER, name TEXT)")
+            conn.execute(
+                "CREATE TABLE actual_frame_timeline_slice "
+                "(upid INTEGER, layer_name TEXT, ts INTEGER, dur INTEGER, jank_type TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE sched_slice (utid INTEGER, cpu INTEGER, ts INTEGER, dur INTEGER, end_state TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE thread_state (utid INTEGER, ts INTEGER, dur INTEGER, state TEXT)"
+            )
+            conn.execute("INSERT INTO process VALUES (1, 'xendroid.compose.bench.xsav:emu')")
+            conn.execute("INSERT INTO thread VALUES (20, 1, 2020, 'GPU Commands (0')")
+            conn.execute("INSERT INTO thread VALUES (21, 1, 2021, 'GPU Submit')")
+            conn.execute("INSERT INTO thread VALUES (22, 1, 2022, 'Guest CPU 0')")
+            conn.execute("INSERT INTO thread VALUES (23, 1, 2023, 'Guest CPU 1')")
+            conn.execute("INSERT INTO sched_slice VALUES (20, 7, 1000, 10000000, 'R')")
+            conn.execute("INSERT INTO sched_slice VALUES (20, 6, 20000000, 90000000, 'S')")
+            conn.execute("INSERT INTO sched_slice VALUES (21, 7, 30000000, 5000000, 'S')")
+            conn.execute("INSERT INTO sched_slice VALUES (21, 5, 40000000, 45000000, 'S')")
+            conn.execute("INSERT INTO sched_slice VALUES (22, 7, 50000000, 120000000, 'R')")
+            conn.execute("INSERT INTO sched_slice VALUES (23, 4, 60000000, 80000000, 'S')")
+            conn.execute("INSERT INTO thread_state VALUES (20, 1000, 100000000, 'Running')")
+            conn.execute("INSERT INTO thread_state VALUES (20, 11000000, 5000000, 'R+')")
+            conn.execute("INSERT INTO thread_state VALUES (21, 30000000, 50000000, 'Running')")
+            conn.execute("INSERT INTO thread_state VALUES (22, 50000000, 120000000, 'Running')")
+            conn.commit()
+
+            class _SqlRow:
+                def __init__(self, d: dict[str, object]) -> None:
+                    self.__dict__.update(d)
+
+            class _FakeTP:
+                def __init__(self, trace: str, config: object = None) -> None:
+                    pass
+
+                def query(self, sql: str):
+                    cur = conn.execute(sql)
+                    cols = [c[0] for c in cur.description]
+                    return [_SqlRow(dict(zip(cols, r))) for r in cur.fetchall()]
+
+                def close(self) -> None:
+                    pass
+
+            fake_tp_mod = types.SimpleNamespace(TraceProcessor=_FakeTP, TraceProcessorConfig=lambda **kw: kw)
+            fake_pkg = types.SimpleNamespace(trace_processor=fake_tp_mod)
+            with tempfile.TemporaryDirectory() as tmp:
+                trace_p = pathlib.Path(tmp) / "android_names.pftrace"
+                trace_p.write_bytes(b"trace")
+                with mock.patch.dict(sys.modules, {"perfetto": fake_pkg, "perfetto.trace_processor": fake_tp_mod}):
+                    pf = perfetto_pipeline.analyze_pftrace(trace_p, package="xendroid.compose.bench.xsav")
+
+            smp = pf["smp_contention"]
+            self.assertTrue(smp["available"])
+            self.assertTrue(smp["cpu7_contention_detected"])
+            self.assertIn("GPU Commands (0", smp["threads"])
+            self.assertAlmostEqual(smp["threads"]["GPU Commands (0"]["cpu7_residency_pct"], 10.0, places=2)
+            self.assertAlmostEqual(smp["threads"]["GPU Submit"]["cpu7_residency_pct"], 10.0, places=2)
+            self.assertEqual(smp["guest_cpu_aggregate"]["thread_count"], 2)
+            self.assertAlmostEqual(smp["guest_cpu_aggregate"]["cpu7_residency_pct"], 60.0, places=2)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

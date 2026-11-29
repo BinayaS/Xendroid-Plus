@@ -79,8 +79,10 @@ def build_smp_residency_sql(package: str = DEFAULT_PACKAGE, prime_cpu: int = 7) 
         OR (
           (p.name LIKE '%{safe_pkg}%' OR p.name IS NULL)
           AND (
-            t.name IN ('GPU Commands', 'GPU Submit')
+            t.name LIKE 'GPU Commands%'
+            OR t.name LIKE 'GPU Submit%'
             OR t.name LIKE 'GuestCPU%'
+            OR t.name LIKE 'Guest CPU%'
           )
         )
       )
@@ -106,16 +108,34 @@ def build_smp_contention_sql(package: str = DEFAULT_PACKAGE) -> str:
     WHERE ts.dur > 0
       AND (p.name LIKE '%{safe_pkg}%' OR p.name IS NULL)
       AND (
-        t.name IN ('GPU Commands', 'GPU Submit')
+        t.name LIKE 'GPU Commands%'
+        OR t.name LIKE 'GPU Submit%'
         OR t.name LIKE 'GuestCPU%'
+        OR t.name LIKE 'Guest CPU%'
       )
     GROUP BY thread_name
     ORDER BY running_ms DESC;
     """
 
 
+def _is_guest_cpu_thread(name: str) -> bool:
+    return name.startswith("GuestCPU") or name.startswith("Guest CPU")
+
+
+def _is_gpu_commands_thread(name: str) -> bool:
+    return name.startswith("GPU Commands")
+
+
+def _is_gpu_submit_thread(name: str) -> bool:
+    return name.startswith("GPU Submit")
+
+
 def _is_tracked_smp_thread(name: str) -> bool:
-    return name in ("GPU Commands", "GPU Submit") or name.startswith("GuestCPU")
+    return (
+        _is_gpu_commands_thread(name)
+        or _is_gpu_submit_thread(name)
+        or _is_guest_cpu_thread(name)
+    )
 
 
 def summarize_smp_contention(
@@ -208,7 +228,7 @@ def summarize_smp_contention(
         rec["max_runnable_ms"] = round(rec["max_runnable_ms"], 3)
         denom = tot + rbl
         rec["contention_ratio_pct"] = round(100.0 * rbl / denom, 2) if denom > 0.0 else 0.0
-        if tname.startswith("GuestCPU"):
+        if _is_guest_cpu_thread(tname):
             guest_agg["thread_count"] += 1
             guest_agg["total_running_ms"] += tot
             guest_agg["cpu7_running_ms"] += c7
@@ -246,8 +266,8 @@ def summarize_smp_contention(
         reverse=True,
     )[:12]
 
-    gpu_cmd = threads.get("GPU Commands")
-    gpu_sub = threads.get("GPU Submit")
+    gpu_cmd = next((rec for name, rec in threads.items() if _is_gpu_commands_thread(name)), None)
+    gpu_sub = next((rec for name, rec in threads.items() if _is_gpu_submit_thread(name)), None)
     gpu_on_cpu7 = any(
         (rec["cpu7_running_ms"] > 0.0) for rec in (gpu_cmd, gpu_sub) if rec is not None
     )
@@ -631,6 +651,8 @@ def run_perf_capture(
     smp = pf_stats.get("smp_contention") if isinstance(pf_stats, dict) else None
     smp_threads = smp.get("threads", {}) if isinstance(smp, dict) else {}
     smp_guest = smp.get("guest_cpu_aggregate", {}) if isinstance(smp, dict) else {}
+    gpu_cmd_rec = next((rec for name, rec in smp_threads.items() if _is_gpu_commands_thread(name)), None)
+    gpu_sub_rec = next((rec for name, rec in smp_threads.items() if _is_gpu_submit_thread(name)), None)
     return {
         "verdict": verdict,
         "summary": (
@@ -649,8 +671,8 @@ def run_perf_capture(
             "energy_mj_total": energy_mj,
             "mean_power_mw": mean_power_mw,
             "mj_per_frame": mj_per_frame,
-            "cpu7_gpu_commands_pct": (smp_threads.get("GPU Commands") or {}).get("cpu7_residency_pct"),
-            "cpu7_gpu_submit_pct": (smp_threads.get("GPU Submit") or {}).get("cpu7_residency_pct"),
+            "cpu7_gpu_commands_pct": gpu_cmd_rec.get("cpu7_residency_pct") if gpu_cmd_rec else None,
+            "cpu7_gpu_submit_pct": gpu_sub_rec.get("cpu7_residency_pct") if gpu_sub_rec else None,
             "cpu7_guest_cpu_pct": smp_guest.get("cpu7_residency_pct") if smp_guest.get("thread_count") else None,
             "smp_contention_detected": smp.get("cpu7_contention_detected") if isinstance(smp, dict) else None,
         },

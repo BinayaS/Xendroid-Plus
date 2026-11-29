@@ -561,6 +561,7 @@ void CommandProcessor::Shutdown() {
   EndTracing();
 
   worker_running_ = false;
+  ClearMarkPauseYield();
   write_ptr_index_event_->Set();
   worker_thread_->Wait(0, 0, 0, nullptr);
   worker_thread_.reset();
@@ -1004,12 +1005,26 @@ void CommandProcessor::FrameStatsEndSwap(uint64_t begin_ns) {
 
 void CommandProcessor::ResetFrameStatsAfterResume() {
   frame_time_stats_ = FrameTimeStats();
+  ++frame_stats_reset_epoch_;
   frame_hint_wait_ns_ = 0;
   frame_hint_last_swap_ns_ = 0;
   cpu_hint_last_swap_ns_.store(0, std::memory_order_relaxed);
 }
 
 void CommandProcessor::OnResume() { ResetFrameStatsAfterResume(); }
+
+void CommandProcessor::RequestMarkPauseYield(uint64_t timeout_ns) {
+  mark_pause_yield_gate_.Request(FrameStatsNow(), timeout_ns);
+}
+
+void CommandProcessor::ClearMarkPauseYield() {
+  mark_pause_yield_gate_.Clear();
+}
+
+bool CommandProcessor::ShouldYieldForMarkPauseSlow() {
+  return mark_pause_yield_gate_.ShouldYield(
+      []() noexcept { return CommandProcessor::FrameStatsNow(); });
+}
 
 namespace {
 #if defined(__ANDROID__)
@@ -1864,6 +1879,11 @@ void CommandProcessor::WorkerThreadMain() {
       fn();
     }
 
+    if (XE_UNLIKELY(ShouldYieldForMarkPause())) {
+      xe::threading::NanoSleep(1'000'000);
+      continue;
+    }
+
     uint32_t write_ptr_index = write_ptr_index_.load();
     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
       SCOPE_profile_cpu_i("gpu", "xe::gpu::CommandProcessor::Stall");
@@ -1904,9 +1924,10 @@ void CommandProcessor::WorkerThreadMain() {
 
     // Execute. Note that we handle wraparound transparently.
     const uint64_t fs_exec_begin = FrameStatsBegin();
+    const uint64_t fs_exec_epoch = frame_stats_reset_epoch_;
     read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
     PerformCompletedHeldSignals();
-    if (fs_exec_begin) {
+    if (fs_exec_begin && frame_stats_reset_epoch_ == fs_exec_epoch) {
       frame_time_stats_.exec_ns += FrameStatsNow() - fs_exec_begin;
     }
 
@@ -1941,6 +1962,7 @@ void CommandProcessor::Pause() {
     // pause_resume_event_, eliminating concurrent vkQueueSubmit / replay races
     // during onPause, surface recreation, or savestate Save/Load.
     OnPause();
+    ClearMarkPauseYield();
     fence.Signal();
     // Event, not thread Suspend(): a Resume() landing before the worker
     // suspends would be lost forever; an early event Set() is remembered.

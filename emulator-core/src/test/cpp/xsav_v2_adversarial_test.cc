@@ -32,6 +32,7 @@
 #include "third_party/lz4/lz4.h"
 #define XXH_INLINE_ALL
 #include "third_party/xxhash/xxhash.h"
+#include "xe_live_bench_logic.h"
 #include "xenia/base/byte_stream.h"
 
 #define XENIA_APU_AUDIO_SYSTEM_PURE_PAUSE_STATE_ONLY 1
@@ -851,11 +852,82 @@ void TestRingsUmaAndSlotStore20xAndTsan() {
 }
 
 // ============================================================================
+// 6b. MarkPauseYieldGate TSan multithreaded stress & failsafe expiration
+// ============================================================================
+void TestMarkPauseYieldGateTsanStress() {
+  xendroid::MarkPauseYieldGate gate;
+  auto steady_now_ns = []() noexcept -> uint64_t {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  };
+
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> yields_observed{0};
+
+  // Thread A: simulates GPU Commands IssueSwap arming yield + polling hot path.
+  std::thread t_gpu([&]() {
+    for (int i = 0; i < 400; ++i) {
+      const uint64_t timeout_ns =
+          (i % 5 == 0) ? 100'000ULL : 50'000'000ULL;  // 100 us or 50 ms
+      gate.Request(steady_now_ns(), timeout_ns);
+      for (int k = 0; k < 32; ++k) {
+        if (gate.ShouldYield(steady_now_ns)) {
+          yields_observed.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      if ((i & 7) == 0) {
+        std::this_thread::yield();
+      }
+    }
+    stop.store(true, std::memory_order_release);
+  });
+
+  // Thread B: simulates Emulator::Pause() / StopXsavWorker() clearing yield.
+  std::thread t_clearer([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      if (gate.IsArmedFast()) {
+        gate.Clear();
+      }
+      std::this_thread::yield();
+    }
+  });
+
+  // Thread C: concurrent reader verifying CAS expiry races safely under TSan.
+  std::thread t_expiry_reader([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      (void)gate.ShouldYield(steady_now_ns);
+      (void)gate.deadline_ns();
+    }
+  });
+
+  t_gpu.join();
+  t_clearer.join();
+  t_expiry_reader.join();
+
+  // Verify real steady_clock failsafe expiration auto-clears cleanly.
+  gate.Clear();
+  ADV_CHECK(!gate.IsArmedFast());
+  gate.Request(steady_now_ns(), 5'000'000ULL);  // 5 ms failsafe
+  ADV_CHECK(gate.IsArmedFast());
+  const auto limit =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (gate.ShouldYield(steady_now_ns)) {
+    ADV_CHECK(std::chrono::steady_clock::now() < limit);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ADV_CHECK(!gate.IsArmedFast());
+  ADV_CHECK(gate.deadline_ns() == 0ULL);
+}
+
+// ============================================================================
 // 7. Cross-track integration source contracts (core <-> gpu-tools seams)
 // ============================================================================
 void TestCrossTrackIntegrationContracts(const fs::path& cpp_root) {
   const fs::path xe_root = cpp_root / "xenia" / "src" / "xenia";
 
+  const std::string emu_h = ReadFileTextNormalized(xe_root / "emulator.h");
   const std::string emu_src = ReadFileTextNormalized(xe_root / "emulator.cc");
   const std::string save_fn =
       ExtractFunctionBody(emu_src, "bool Emulator::SaveToStream(");
@@ -885,13 +957,102 @@ void TestCrossTrackIntegrationContracts(const fs::path& cpp_root) {
             post_pos != std::string::npos);
   ADV_CHECK(mem_pos < reloc_pos && reloc_pos < post_pos);
 
-  // CommandProcessor::Pause wakes into OnResume(), and VulkanCommandProcessor::
-  // OnResume resets both GpuFrame and VkFrameSync stats cleanly.
+  // CommandProcessor::Pause wakes into OnResume(), clears mark-pause yield
+  // before fence.Signal(), and resets epoch-guarded GpuFrame/VkFrameSync stats.
+  const std::string cp_h =
+      ReadFileTextNormalized(xe_root / "gpu" / "command_processor.h");
+  ADV_CHECK(cp_h.find("frame_stats_reset_epoch_") != std::string::npos);
+  ADV_CHECK(cp_h.find("frame_stats_reset_epoch() const") != std::string::npos);
+  ADV_CHECK(cp_h.find("RequestMarkPauseYield(") != std::string::npos);
+  ADV_CHECK(cp_h.find("ClearMarkPauseYield()") != std::string::npos);
+  ADV_CHECK(cp_h.find("ShouldYieldForMarkPause()") != std::string::npos);
+  ADV_CHECK(cp_h.find("MarkPauseYieldGate") != std::string::npos);
+
   const std::string cp_src =
       ReadFileTextNormalized(xe_root / "gpu" / "command_processor.cc");
+  const std::string cp_reset = ExtractFunctionBody(
+      cp_src, "void CommandProcessor::ResetFrameStatsAfterResume()");
+  ADV_CHECK(cp_reset.find("++frame_stats_reset_epoch_;") != std::string::npos);
+
+  const std::string cp_worker =
+      ExtractFunctionBody(cp_src, "void CommandProcessor::WorkerThreadMain()");
+  const size_t yield_pos = cp_worker.find("ShouldYieldForMarkPause()");
+  const size_t exec_pos = cp_worker.find("ExecutePrimaryBuffer(");
+  const size_t exec_epoch_pos = cp_worker.find("fs_exec_epoch");
+  ADV_CHECK(yield_pos != std::string::npos && exec_pos != std::string::npos &&
+            yield_pos < exec_pos);
+  ADV_CHECK(exec_epoch_pos != std::string::npos && exec_epoch_pos < exec_pos);
+  ADV_CHECK(cp_worker.find("frame_stats_reset_epoch_ == fs_exec_epoch") !=
+            std::string::npos);
+
   const std::string cp_pause =
       ExtractFunctionBody(cp_src, "void CommandProcessor::Pause()");
   ADV_CHECK(cp_pause.find("OnResume();") != std::string::npos);
+  const size_t clear_yield_pos = cp_pause.find("ClearMarkPauseYield();");
+  const size_t fence_sig_pos = cp_pause.find("fence.Signal();");
+  ADV_CHECK(clear_yield_pos != std::string::npos &&
+            fence_sig_pos != std::string::npos &&
+            clear_yield_pos < fence_sig_pos);
+
+  // PM4 ExecutePacketType3_XE_SWAP epoch guard & ExecutePrimaryBuffer
+  // result_read_index post-swap yield (never discards remaining ring packets).
+  const std::string pm4_src = ReadFileTextNormalized(
+      xe_root / "gpu" / "pm4_command_processor_implement.h");
+  const std::string pm4_swap = ExtractFunctionBody(
+      pm4_src, "bool COMMAND_PROCESSOR::ExecutePacketType3_XE_SWAP(");
+  const size_t swap_epoch_save =
+      pm4_swap.find("COMMAND_PROCESSOR::frame_stats_reset_epoch()");
+  const size_t issue_swap_call = pm4_swap.find("COMMAND_PROCESSOR::IssueSwap(");
+  const size_t swap_epoch_check =
+      pm4_swap.find("frame_stats_reset_epoch() == fs_swap_epoch");
+  ADV_CHECK(swap_epoch_save != std::string::npos &&
+            issue_swap_call != std::string::npos &&
+            swap_epoch_check != std::string::npos);
+  ADV_CHECK(swap_epoch_save < issue_swap_call &&
+            issue_swap_call < swap_epoch_check);
+
+  const std::string pm4_primary = ExtractFunctionBody(
+      pm4_src, "uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(");
+  ADV_CHECK(pm4_primary.find("uint32_t result_read_index = write_index;") !=
+            std::string::npos);
+  ADV_CHECK(pm4_primary.find("COMMAND_PROCESSOR::ShouldYieldForMarkPause()") !=
+            std::string::npos);
+  ADV_CHECK(pm4_primary.find(
+                "result_read_index = uint32_t(reader_.read_offset() / "
+                "sizeof(uint32_t));") != std::string::npos);
+  ADV_CHECK(pm4_primary.find("return result_read_index;") != std::string::npos);
+
+  // Cooperative mark-pause callback wiring in frame_stats.h, Emulator, and
+  // VulkanCommandProcessor::IssueSwap (with ScopedGuestTimeHold fallback).
+  const std::string fs_h =
+      ReadFileTextNormalized(xe_root / "base" / "frame_stats.h");
+  ADV_CHECK(fs_h.find("bench_mark_pause_callback()") != std::string::npos);
+
+  ADV_CHECK(emu_h.find("EnqueueMarkPause(") != std::string::npos);
+  ADV_CHECK(emu_h.find("pending_mark_pause_") != std::string::npos);
+
+  const std::string emu_setup =
+      ExtractFunctionBody(emu_src, "X_STATUS Emulator::Setup(");
+  const std::string emu_shutdown =
+      ExtractFunctionBody(emu_src, "void Emulator::Shutdown()");
+  const std::string emu_stop_xsav =
+      ExtractFunctionBody(emu_src, "void Emulator::StopXsavWorker()");
+  const std::string emu_enqueue_mp =
+      ExtractFunctionBody(emu_src, "void Emulator::EnqueueMarkPause(");
+  const std::string emu_xsav_loop =
+      ExtractFunctionBody(emu_src, "void Emulator::XsavWorkerLoop()");
+  ADV_CHECK(emu_setup.find("&MarkPauseLiveCallbackThunk") != std::string::npos);
+  ADV_CHECK(emu_shutdown.find("bench_mark_pause_callback()") !=
+            std::string::npos);
+  ADV_CHECK(emu_stop_xsav.find("ClearMarkPauseYield()") != std::string::npos);
+  ADV_CHECK(emu_enqueue_mp.find("pending_mark_pause_") != std::string::npos);
+  ADV_CHECK(emu_xsav_loop.find("pending_mark_pause_") != std::string::npos);
+  ADV_CHECK(emu_xsav_loop.find("Pause();") != std::string::npos);
+  ADV_CHECK(emu_xsav_loop.find("ShouldReleaseMarkPause(") != std::string::npos);
+  ADV_CHECK(emu_xsav_loop.find("Resume();") != std::string::npos);
+  ADV_CHECK(emu_xsav_loop.find("ClearMarkPauseYield()") != std::string::npos);
+  ADV_CHECK(emu_xsav_loop.find("XDROID-XSAV: mark_pause released") !=
+            std::string::npos);
 
   const std::string vk_src = ReadFileTextNormalized(
       xe_root / "gpu" / "vulkan" / "vulkan_command_processor.cc");
@@ -901,6 +1062,20 @@ void TestCrossTrackIntegrationContracts(const fs::path& cpp_root) {
             std::string::npos);
   ADV_CHECK(vk_resume.find("ResetVkFrameSyncStatsAfterResume();") !=
             std::string::npos);
+  const std::string vk_swap =
+      ExtractFunctionBody(vk_src, "void VulkanCommandProcessor::IssueSwap(");
+  const size_t mp_cb_pos = vk_swap.find("bench_mark_pause_callback()");
+  const size_t req_yield_pos = vk_swap.find("RequestMarkPauseYield();");
+  const size_t mp_invoke_pos = vk_swap.find("mp_cb(");
+  const size_t scoped_hold_pos =
+      vk_swap.find("Clock::ScopedGuestTimeHold guest_time_hold(true);");
+  ADV_CHECK(mp_cb_pos != std::string::npos &&
+            req_yield_pos != std::string::npos &&
+            mp_invoke_pos != std::string::npos &&
+            scoped_hold_pos != std::string::npos);
+  ADV_CHECK(mp_cb_pos < req_yield_pos && req_yield_pos < mp_invoke_pos);
+  ADV_CHECK(mp_invoke_pos < scoped_hold_pos);
+
   const std::string vk_can = ExtractFunctionBody(
       vk_src, "bool VulkanCommandProcessor::CanSaveOrRestoreState(");
   ADV_CHECK(vk_can.find("EvaluateXsavEdramScalePolicy") != std::string::npos);
@@ -925,6 +1100,7 @@ int main(int argc, char** argv) {
   TestAudioTimedOutPauseBlocksSaveRestore();
   TestHostWaitTripwire45sPause();
   TestRingsUmaAndSlotStore20xAndTsan();
+  TestMarkPauseYieldGateTsanStress();
   TestCrossTrackIntegrationContracts(fs::path(argv[1]));
   std::printf("xsav_v2_adversarial_test: ok\n");
   return 0;

@@ -664,6 +664,143 @@ void TestDeterministicCapturePauseOnMarkAndFramedPause() {
                                           true, 15000));
 }
 
+void TestFrameStatsResetEpochGuard() {
+  constexpr uint64_t kFrameNs = 33'333'333ull;  // 30 FPS
+  constexpr uint64_t kExecNs = 12'000'000ull;   // 12 ms exec
+  constexpr uint64_t kSwapNs = 2'000'000ull;    // 2 ms swap
+  constexpr uint64_t kPauseNs = 3'000'000'000ull;  // 3.0 s screencap pause
+
+  xendroid::GpuFrameWindowAccumulator acc;
+  assert(acc.reset_epoch == 0);
+  uint64_t t = 1'000'000'000ull;
+
+  // 1. Normal frame before pause: matching epoch records both swap & exec.
+  {
+    const uint64_t exec_begin = t;
+    const uint64_t exec_epoch = acc.reset_epoch;
+    const uint64_t swap_begin = t + (kExecNs - kSwapNs);
+    const uint64_t swap_epoch = acc.reset_epoch;
+    const uint64_t end_ns = t + kExecNs;
+    const auto s = acc.OnSwapGuarded(swap_begin, end_ns, swap_epoch);
+    assert(!s.emitted);
+    assert(acc.RecordExecDuration(exec_begin, end_ns, exec_epoch));
+    assert(acc.frames == 1);
+    assert(acc.swap_ns == kSwapNs);
+    assert(acc.exec_ns == kExecNs);
+  }
+  t += kFrameNs;
+
+  // 2. Pause + ResetAfterResume() inside IssueSwap(): begin_ns captured BEFORE
+  // reset MUST be discarded by frame_stats_reset_epoch so neither swap_ns nor
+  // exec_ns accumulates the 3.0 s parked wall-clock time.
+  {
+    const uint64_t exec_begin = t;
+    const uint64_t exec_epoch = acc.reset_epoch;
+    const uint64_t swap_begin = t + (kExecNs - kSwapNs);
+    const uint64_t swap_epoch = acc.reset_epoch;
+
+    t += kPauseNs;
+    acc.ResetAfterResume();
+    assert(acc.reset_epoch == 1);
+    assert(acc.frames == 0 && acc.swap_ns == 0 && acc.exec_ns == 0);
+
+    const uint64_t after_pause_ns = t + kExecNs;
+    const auto discarded_swap =
+        acc.OnSwapGuarded(swap_begin, after_pause_ns, swap_epoch);
+    assert(!discarded_swap.emitted);
+    assert(!acc.RecordExecDuration(exec_begin, after_pause_ns, exec_epoch));
+    assert(acc.frames == 0);
+    assert(acc.swap_ns == 0);
+    assert(acc.exec_ns == 0);
+    assert(acc.last_swap_ns == 0 && acc.last_report_ns == 0);
+  }
+  t += kFrameNs;
+
+  // 3. Post-resume normal frames with matching epoch=1 emit an unbiased first
+  // GpuFrame bucket (no 50-65 ms spike!).
+  int emitted_count = 0;
+  for (int i = 0; i < 35; ++i) {
+    const uint64_t exec_begin = t;
+    const uint64_t exec_epoch = acc.reset_epoch;
+    const uint64_t swap_begin = t + (kExecNs - kSwapNs);
+    const uint64_t swap_epoch = acc.reset_epoch;
+    const uint64_t end_ns = t + kExecNs;
+    assert(acc.RecordExecDuration(exec_begin, end_ns, exec_epoch));
+    const auto s = acc.OnSwapGuarded(swap_begin, end_ns, swap_epoch);
+    if (s.emitted) {
+      ++emitted_count;
+      assert(acc.reset_epoch == 1);
+      assert(std::fabs(s.interval_avg_ms - 33.333333) < 0.01);
+      assert(std::fabs(s.interval_max_ms - 33.333333) < 0.01);
+      assert(std::fabs(s.swap_avg_ms - 2.0) < 0.01);
+      assert(std::fabs(s.exec_avg_ms - 12.0) < 0.01);
+      assert(s.long_intervals[0] == 0 && s.long_intervals[1] == 0 &&
+             s.long_intervals[2] == 0);
+    }
+    t += kFrameNs;
+  }
+  assert(emitted_count == 1);
+}
+
+void TestMarkPauseYieldGate() {
+  xendroid::MarkPauseYieldGate gate;
+  static_assert(xendroid::MarkPauseYieldGate::kDefaultTimeoutNs ==
+                2'000'000'000ULL);
+
+  // 1. Unarmed fast path: 1 atomic load, zero clock callback invocations.
+  uint32_t clock_reads = 0;
+  auto counting_clock = [&](uint64_t fake_now) {
+    return [&clock_reads, fake_now]() noexcept {
+      ++clock_reads;
+      return fake_now;
+    };
+  };
+  assert(!gate.IsArmedFast());
+  assert(gate.deadline_ns() == 0ULL);
+  assert(!gate.ShouldYield(counting_clock(1'000'000'000ULL)));
+  assert(clock_reads == 0u);
+
+  // 2. Request arms gate; stays active before deadline.
+  gate.Request(1'000'000'000ULL, 2'000'000'000ULL);
+  assert(gate.IsArmedFast());
+  assert(gate.deadline_ns() == 3'000'000'000ULL);
+  assert(gate.ShouldYield(counting_clock(1'000'000'000ULL)));
+  assert(clock_reads == 1u);
+  assert(gate.ShouldYieldAt(2'999'999'999ULL));
+  assert(gate.IsArmedFast());
+
+  // 3. Explicit Clear() immediately disarms back to fast path.
+  gate.Clear();
+  assert(!gate.IsArmedFast());
+  assert(gate.deadline_ns() == 0ULL);
+  assert(!gate.ShouldYield(counting_clock(1'500'000'000ULL)));
+  assert(clock_reads == 1u);
+
+  // 4. Failsafe timeout expiration auto-clears the gate.
+  gate.Request(5'000'000'000ULL, 2'000'000'000ULL);
+  assert(gate.ShouldYieldAt(6'999'999'999ULL));
+  assert(!gate.ShouldYieldAt(7'000'000'000ULL));
+  assert(!gate.IsArmedFast());
+  assert(gate.deadline_ns() == 0ULL);
+  // Subsequent checks take the 0-clock-read fast path again.
+  assert(!gate.ShouldYield(counting_clock(7'500'000'000ULL)));
+  assert(clock_reads == 1u);
+
+  // 5. Boundary cases: zero timestamp + zero timeout, and UINT64_MAX saturation.
+  gate.Request(0ULL, 0ULL);
+  assert(gate.IsArmedFast());
+  assert(gate.ShouldYieldAt(0ULL));
+  assert(!gate.ShouldYieldAt(1ULL));
+  assert(!gate.IsArmedFast());
+
+  const uint64_t near_max = std::numeric_limits<uint64_t>::max() - 10ULL;
+  gate.Request(near_max, 2'000'000'000ULL);
+  assert(gate.deadline_ns() == std::numeric_limits<uint64_t>::max());
+  assert(gate.ShouldYieldAt(std::numeric_limits<uint64_t>::max() - 1ULL));
+  assert(!gate.ShouldYieldAt(std::numeric_limits<uint64_t>::max()));
+  assert(!gate.IsArmedFast());
+}
+
 }  // namespace
 
 int main() {
@@ -677,6 +814,8 @@ int main() {
   TestXsavEdramScalePolicy();
   TestFrameStatsResetAfterPauseAndRestore();
   TestDeterministicCapturePauseOnMarkAndFramedPause();
+  TestFrameStatsResetEpochGuard();
+  TestMarkPauseYieldGate();
   std::printf("bench_tools_logic_test: ok\n");
   return 0;
 }

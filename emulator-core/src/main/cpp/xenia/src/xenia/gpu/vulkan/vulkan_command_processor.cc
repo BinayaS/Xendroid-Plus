@@ -6088,30 +6088,41 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     }
     if (xe::internal::bench_mark_pause_generation().load(
             std::memory_order_acquire) != mark_pause_gen_before) {
-      // Deterministic on-swap freeze for pause_on_mark (Melhoria B2): holds
-      // the presented frame pixel-exact while host captures a screenshot over
-      // Wi-Fi, waking immediately if bench_mark changes, Pause()/Shutdown()
-      // queues pending work, or the 15s safety timeout expires.
-      const auto freeze_start = std::chrono::steady_clock::now();
-      while (true) {
-        char cur_mark[PROP_VALUE_MAX] = {};
-        const int cur_len =
-            __system_property_get("debug.xendroid.bench_mark", cur_mark);
-        const std::string_view cur_sv =
-            cur_len > 0 ? std::string_view(cur_mark) : std::string_view();
-        const uint64_t elapsed_ms = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - freeze_start)
-                .count());
-        if (xendroid::ShouldReleaseMarkPause(
-                mark_sv, cur_sv,
-                has_pending_fns_.load(std::memory_order_acquire),
-                worker_running_.load(std::memory_order_acquire), elapsed_ms)) {
-          break;
+      if (auto mp_cb = xe::internal::bench_mark_pause_callback().load(
+              std::memory_order_acquire)) {
+        // Cooperative pause_on_mark handoff: arm the post-swap yield gate
+        // BEFORE notifying Emulator::XsavWorkerLoop() so GPU Commands exits
+        // ExecutePrimaryBuffer() right after this swap (holding frame +1
+        // pixel-exact on SurfaceFlinger) while Emulator::Pause() parks Audio,
+        // GPU, GuestScheduler, and Clock::HoldGuestTime(true).
+        RequestMarkPauseYield();
+        mp_cb(bench_mark_len > 0 ? bench_mark_value : "");
+      } else {
+        // Fallback when no Emulator cooperative mark-pause callback is
+        // registered: hold guest time while waiting in IssueSwap() and reset
+        // stats on release (frame_stats_reset_epoch_ discards pre-wait spans).
+        Clock::ScopedGuestTimeHold guest_time_hold(true);
+        const auto freeze_start = std::chrono::steady_clock::now();
+        while (true) {
+          char cur_mark[PROP_VALUE_MAX] = {};
+          const int cur_len =
+              __system_property_get("debug.xendroid.bench_mark", cur_mark);
+          const std::string_view cur_sv =
+              cur_len > 0 ? std::string_view(cur_mark) : std::string_view();
+          const uint64_t elapsed_ms = static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - freeze_start)
+                  .count());
+          if (xendroid::ShouldReleaseMarkPause(
+                  mark_sv, cur_sv,
+                  has_pending_fns_.load(std::memory_order_acquire),
+                  worker_running_.load(std::memory_order_acquire), elapsed_ms)) {
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        OnResume();
       }
-      OnResume();
     }
     char xsav_cmd_value[PROP_VALUE_MAX] = {};
     const int xsav_cmd_len =

@@ -415,6 +415,10 @@ inline std::atomic<PadLiveCallback>& xsav_live_callback() {
   static std::atomic<PadLiveCallback> v{nullptr};
   return v;
 }
+inline std::atomic<PadLiveCallback>& bench_mark_pause_callback() {
+  static std::atomic<PadLiveCallback> v{nullptr};
+  return v;
+}
 using CheckpointResetCallback = void (*)();
 inline std::atomic<CheckpointResetCallback>& pad_checkpoint_reset_callback() {
   static std::atomic<CheckpointResetCallback> v{nullptr};

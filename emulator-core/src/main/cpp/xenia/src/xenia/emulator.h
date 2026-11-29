@@ -979,6 +979,7 @@ class Emulator {
                             XsavMetadata* out) const;
   uint64_t xsav_session_cookie() const { return xsav_session_cookie_; }
   void EnqueueXsavCommand(const char* raw_cmd);
+  void EnqueueMarkPause(const char* latched_mark);
 
   // Full in-process relaunch: terminates threads, Shutdown(), Setup(),
   // then launches with new params. Must be called from a non-guest thread.
@@ -1159,6 +1160,7 @@ class Emulator {
   std::mutex xsav_cmd_mutex_;
   std::condition_variable xsav_cmd_cv_;
   std::vector<std::string> xsav_cmd_queue_;
+  std::optional<std::string> pending_mark_pause_;
   std::string last_xsav_cmd_;
   bool xsav_cmd_stop_ = false;
   bool xsav_paused_ = false;

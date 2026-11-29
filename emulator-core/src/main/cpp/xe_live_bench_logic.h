@@ -4,11 +4,13 @@
 // swap-synchronized block/arm markers, XSAV command parsing, and
 // checkpoint-relative PadScript ticks).
 
+#include <atomic>
 #include <cstdint>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -350,6 +352,63 @@ inline bool ShouldReleaseMarkPause(std::string_view latched_mark,
          elapsed_ms >= timeout_ms;
 }
 
+// Pure-logic failsafe yield gate for cooperative pause_on_mark handoff.
+// Fast path when unarmed is a single atomic load (deadline_ns == 0 -> false)
+// with zero clock reads. Auto-clears via CAS if the failsafe deadline elapses
+// so GPU Commands can never park indefinitely.
+class MarkPauseYieldGate {
+ public:
+  static constexpr uint64_t kDefaultTimeoutNs = 2'000'000'000ULL;
+
+  void Request(uint64_t now_ns,
+               uint64_t timeout_ns = kDefaultTimeoutNs) noexcept {
+    const uint64_t effective_timeout = timeout_ns ? timeout_ns : 1ULL;
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    const uint64_t deadline = (max_u64 - now_ns) < effective_timeout
+                                  ? max_u64
+                                  : (now_ns + effective_timeout);
+    deadline_ns_.store(deadline ? deadline : 1ULL, std::memory_order_release);
+  }
+
+  void Clear() noexcept {
+    deadline_ns_.store(0ULL, std::memory_order_release);
+  }
+
+  bool IsArmedFast() const noexcept {
+    return deadline_ns_.load(std::memory_order_acquire) != 0ULL;
+  }
+
+  uint64_t deadline_ns() const noexcept {
+    return deadline_ns_.load(std::memory_order_acquire);
+  }
+
+  // Fast path: 1 atomic load when unarmed (returns false without invoking
+  // now_ns_fn). When armed, compares now_ns against deadline and auto-clears
+  // with CAS on expiration so a racing newer Request() is never clobbered.
+  template <typename NowNsFn>
+  bool ShouldYield(NowNsFn&& now_ns_fn) noexcept {
+    uint64_t deadline = deadline_ns_.load(std::memory_order_acquire);
+    if (deadline == 0ULL) {
+      return false;
+    }
+    const uint64_t now_ns = static_cast<uint64_t>(now_ns_fn());
+    if (now_ns < deadline) {
+      return true;
+    }
+    deadline_ns_.compare_exchange_strong(deadline, 0ULL,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire);
+    return false;
+  }
+
+  bool ShouldYieldAt(uint64_t now_ns) noexcept {
+    return ShouldYield([now_ns]() noexcept { return now_ns; });
+  }
+
+ private:
+  std::atomic<uint64_t> deadline_ns_{0ULL};
+};
+
 inline bool ResolveSafeXsavPath(const std::filesystem::path& storage_root,
                                 std::string_view rel_path,
                                 std::filesystem::path& out_path) {
@@ -425,19 +484,50 @@ struct FrameStatsWindowSample {
   uint64_t interval_samples = 0;
   double interval_avg_ms = 0.0;
   double interval_max_ms = 0.0;
+  double swap_avg_ms = 0.0;
+  double exec_avg_ms = 0.0;
   uint64_t long_intervals[3] = {};
 };
 
 struct GpuFrameWindowAccumulator {
   uint64_t frames = 0;
+  uint64_t swap_ns = 0;
+  uint64_t exec_ns = 0;
   uint64_t interval_ns = 0;
   uint64_t interval_samples = 0;
   uint64_t interval_max_ns = 0;
   uint64_t long_intervals[3] = {};
   uint64_t last_swap_ns = 0;
   uint64_t last_report_ns = 0;
+  uint64_t reset_epoch = 0;
 
-  void ResetAfterResume() { *this = GpuFrameWindowAccumulator{}; }
+  void ResetAfterResume() {
+    const uint64_t next_epoch = reset_epoch + 1;
+    *this = GpuFrameWindowAccumulator{};
+    reset_epoch = next_epoch;
+  }
+
+  bool RecordExecDuration(uint64_t begin_ns, uint64_t now_ns,
+                          uint64_t begin_epoch) noexcept {
+    if (!begin_ns || begin_epoch != reset_epoch) {
+      return false;
+    }
+    if (now_ns >= begin_ns) {
+      exec_ns += now_ns - begin_ns;
+    }
+    return true;
+  }
+
+  FrameStatsWindowSample OnSwapGuarded(uint64_t begin_ns, uint64_t now_ns,
+                                       uint64_t begin_epoch) {
+    if (!begin_ns || begin_epoch != reset_epoch) {
+      return FrameStatsWindowSample{};
+    }
+    if (now_ns >= begin_ns) {
+      swap_ns += now_ns - begin_ns;
+    }
+    return OnSwap(now_ns);
+  }
 
   FrameStatsWindowSample OnSwap(uint64_t now_ns) {
     FrameStatsWindowSample out{};
@@ -458,6 +548,7 @@ struct GpuFrameWindowAccumulator {
       last_report_ns = now_ns;
     } else if (now_ns >= last_report_ns &&
                now_ns - last_report_ns >= 1000000000ull && frames) {
+      const double f = static_cast<double>(frames);
       const double iv_denom =
           static_cast<double>(interval_samples ? interval_samples : frames);
       out.emitted = true;
@@ -465,13 +556,17 @@ struct GpuFrameWindowAccumulator {
       out.interval_samples = interval_samples;
       out.interval_avg_ms = interval_ns / iv_denom / 1e6;
       out.interval_max_ms = interval_max_ns / 1e6;
+      out.swap_avg_ms = swap_ns / f / 1e6;
+      out.exec_avg_ms = exec_ns / f / 1e6;
       out.long_intervals[0] = long_intervals[0];
       out.long_intervals[1] = long_intervals[1];
       out.long_intervals[2] = long_intervals[2];
       const uint64_t keep_swap = last_swap_ns;
+      const uint64_t keep_epoch = reset_epoch;
       *this = GpuFrameWindowAccumulator{};
       last_swap_ns = keep_swap;
       last_report_ns = now_ns;
+      reset_epoch = keep_epoch;
     }
     return out;
   }

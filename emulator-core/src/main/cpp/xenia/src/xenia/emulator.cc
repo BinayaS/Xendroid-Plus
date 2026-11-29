@@ -203,6 +203,11 @@ void XsavLiveCallbackThunk(const char* raw_cmd) {
     emu->EnqueueXsavCommand(raw_cmd);
   }
 }
+void MarkPauseLiveCallbackThunk(const char* latched_mark) {
+  if (Emulator* emu = g_active_xsav_emulator.load(std::memory_order_acquire)) {
+    emu->EnqueueMarkPause(latched_mark);
+  }
+}
 }  // namespace
 
 Emulator::Emulator(const std::filesystem::path& command_line,
@@ -286,6 +291,8 @@ void Emulator::Shutdown() {
           expected, nullptr, std::memory_order_acq_rel)) {
     xe::internal::xsav_live_callback().store(nullptr,
                                              std::memory_order_release);
+    xe::internal::bench_mark_pause_callback().store(nullptr,
+                                                    std::memory_order_release);
   }
   StopXsavWorker();
   xsav_slots_.Clear();
@@ -493,6 +500,8 @@ X_STATUS Emulator::Setup(
   g_active_xsav_emulator.store(this, std::memory_order_release);
   xe::internal::xsav_live_callback().store(&XsavLiveCallbackThunk,
                                            std::memory_order_release);
+  xe::internal::bench_mark_pause_callback().store(&MarkPauseLiveCallbackThunk,
+                                                  std::memory_order_release);
   StartXsavWorker();
 
 #if XE_PLATFORM_xendroid
@@ -2205,10 +2214,39 @@ void Emulator::StopXsavWorker() {
     std::lock_guard<std::mutex> lock(xsav_cmd_mutex_);
     xsav_cmd_stop_ = true;
     xsav_cmd_queue_.clear();
+    pending_mark_pause_.reset();
   }
   xsav_cmd_cv_.notify_all();
+  if (graphics_system_ && graphics_system_->command_processor()) {
+    graphics_system_->command_processor()->ClearMarkPauseYield();
+  }
   if (xsav_worker_thread_.joinable()) {
     xsav_worker_thread_.join();
+  }
+  if (graphics_system_ && graphics_system_->command_processor()) {
+    graphics_system_->command_processor()->ClearMarkPauseYield();
+  }
+}
+
+void Emulator::EnqueueMarkPause(const char* latched_mark) {
+  if (!latched_mark || latched_mark[0] == '\0') {
+    if (graphics_system_ && graphics_system_->command_processor()) {
+      graphics_system_->command_processor()->ClearMarkPauseYield();
+    }
+    return;
+  }
+  bool enqueued = false;
+  {
+    std::lock_guard<std::mutex> lock(xsav_cmd_mutex_);
+    if (!xsav_cmd_stop_) {
+      pending_mark_pause_ = std::string(latched_mark);
+      enqueued = true;
+    }
+  }
+  if (enqueued) {
+    xsav_cmd_cv_.notify_one();
+  } else if (graphics_system_ && graphics_system_->command_processor()) {
+    graphics_system_->command_processor()->ClearMarkPauseYield();
   }
 }
 
@@ -2235,17 +2273,36 @@ void Emulator::EnqueueXsavCommand(const char* raw_cmd) {
 
 void Emulator::XsavWorkerLoop() {
   xe::threading::set_name("XSAV Worker");
+  auto clear_mark_pause_yield = [this]() {
+    if (graphics_system_ && graphics_system_->command_processor()) {
+      graphics_system_->command_processor()->ClearMarkPauseYield();
+    }
+  };
+  auto read_bench_mark = []() -> std::string {
+#if defined(__ANDROID__)
+    char cur_mark[PROP_VALUE_MAX] = {};
+    const int cur_len =
+        __system_property_get("debug.xendroid.bench_mark", cur_mark);
+    return cur_len > 0 ? std::string(cur_mark) : std::string();
+#else
+    return std::string();
+#endif
+  };
   while (true) {
     std::string raw_cmd;
+    std::string mark_pause_latched;
     {
       std::unique_lock<std::mutex> lock(xsav_cmd_mutex_);
-      while (!xsav_cmd_stop_ && xsav_cmd_queue_.empty()) {
+      while (!xsav_cmd_stop_ && !pending_mark_pause_.has_value() &&
+             xsav_cmd_queue_.empty()) {
         if (xsav_paused_) {
           xsav_cmd_cv_.wait_for(lock, std::chrono::milliseconds(50), [this]() {
-            return xsav_cmd_stop_ || !xsav_cmd_queue_.empty();
+            return xsav_cmd_stop_ || pending_mark_pause_.has_value() ||
+                   !xsav_cmd_queue_.empty();
           });
 #if defined(__ANDROID__)
-          if (!xsav_cmd_stop_ && xsav_cmd_queue_.empty()) {
+          if (!xsav_cmd_stop_ && !pending_mark_pause_.has_value() &&
+              xsav_cmd_queue_.empty()) {
             char xsav_cmd_value[PROP_VALUE_MAX] = {};
             const int len = __system_property_get("debug.xendroid.xsav_cmd",
                                                   xsav_cmd_value);
@@ -2261,15 +2318,97 @@ void Emulator::XsavWorkerLoop() {
 #endif
         } else {
           xsav_cmd_cv_.wait(lock, [this]() {
-            return xsav_cmd_stop_ || !xsav_cmd_queue_.empty();
+            return xsav_cmd_stop_ || pending_mark_pause_.has_value() ||
+                   !xsav_cmd_queue_.empty();
           });
         }
       }
       if (xsav_cmd_stop_ && xsav_cmd_queue_.empty()) {
+        pending_mark_pause_.reset();
         break;
       }
-      raw_cmd = std::move(xsav_cmd_queue_.front());
-      xsav_cmd_queue_.erase(xsav_cmd_queue_.begin());
+      if (pending_mark_pause_.has_value()) {
+        mark_pause_latched = std::move(*pending_mark_pause_);
+        pending_mark_pause_.reset();
+      } else {
+        raw_cmd = std::move(xsav_cmd_queue_.front());
+        xsav_cmd_queue_.erase(xsav_cmd_queue_.begin());
+      }
+    }
+
+    if (!mark_pause_latched.empty()) {
+      if (read_bench_mark() != mark_pause_latched) {
+        clear_mark_pause_yield();
+        continue;
+      }
+      const auto freeze_start = std::chrono::steady_clock::now();
+      const bool was_already_paused = paused_.load(std::memory_order_acquire);
+      if (!was_already_paused) {
+        Pause();
+      }
+      clear_mark_pause_yield();
+
+      while (true) {
+        const std::string cur_mark = read_bench_mark();
+        const std::string_view cur_sv(cur_mark);
+        bool has_pending_xsav_cmd = false;
+        bool stop_requested = false;
+        {
+          std::lock_guard<std::mutex> lock(xsav_cmd_mutex_);
+#if defined(__ANDROID__)
+          if (!xsav_cmd_stop_ && xsav_cmd_queue_.empty() &&
+              cur_sv == mark_pause_latched) {
+            char xsav_cmd_value[PROP_VALUE_MAX] = {};
+            const int len = __system_property_get("debug.xendroid.xsav_cmd",
+                                                  xsav_cmd_value);
+            const std::string polled =
+                len > 0 ? std::string(xsav_cmd_value) : std::string();
+            if (polled.empty()) {
+              last_xsav_cmd_.clear();
+            } else if (polled != last_xsav_cmd_) {
+              const auto polled_spec = xendroid::ParseXsavCommandSpec(polled);
+              const bool is_framed_pause =
+                  polled_spec.valid &&
+                  polled_spec.kind == xendroid::XsavCommandKind::kPause &&
+                  polled_spec.has_frame_target;
+              if (!is_framed_pause) {
+                last_xsav_cmd_ = polled;
+                xsav_cmd_queue_.push_back(polled);
+              }
+            }
+          }
+#endif
+          has_pending_xsav_cmd = !xsav_cmd_queue_.empty();
+          stop_requested = xsav_cmd_stop_;
+        }
+        const uint64_t elapsed_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - freeze_start)
+                .count());
+        if (xendroid::ShouldReleaseMarkPause(
+                mark_pause_latched, cur_sv, has_pending_xsav_cmd,
+                !stop_requested, elapsed_ms)) {
+          break;
+        }
+        std::unique_lock<std::mutex> lock(xsav_cmd_mutex_);
+        xsav_cmd_cv_.wait_for(lock, std::chrono::milliseconds(4), [this]() {
+          return xsav_cmd_stop_ || !xsav_cmd_queue_.empty();
+        });
+      }
+
+      if (!was_already_paused) {
+        Resume();
+      }
+      clear_mark_pause_yield();
+
+      const double released_elapsed_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - freeze_start)
+              .count();
+      XELOGI("XDROID-XSAV: mark_pause released elapsed_ms={:.1f}",
+             released_elapsed_ms);
+      xe::FlushLog();
+      continue;
     }
 
     const xendroid::XsavCommandSpec spec =

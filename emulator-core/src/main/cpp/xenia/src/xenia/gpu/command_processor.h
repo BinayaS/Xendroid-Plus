@@ -25,6 +25,7 @@
 #include <array>
 #include <vector>
 
+#include "../../../../xe_live_bench_logic.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/guest_gpu_progress.h"
 #include "xenia/base/math.h"
@@ -369,6 +370,15 @@ class CommandProcessor {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+  void RequestMarkPauseYield(uint64_t timeout_ns = 2'000'000'000ULL);
+  void ClearMarkPauseYield();
+  bool ShouldYieldForMarkPause() {
+    if (XE_LIKELY(!mark_pause_yield_gate_.IsArmedFast())) {
+      return false;
+    }
+    return ShouldYieldForMarkPauseSlow();
+  }
+  uint64_t frame_stats_reset_epoch() const { return frame_stats_reset_epoch_; }
   void RebindHostThreadHandle();
   // Times Resume() ended a pause, for state to restore after one.
   uint32_t resume_count() const {
@@ -434,6 +444,7 @@ class CommandProcessor {
     uint64_t last_report_ns = 0;
   };
   FrameTimeStats frame_time_stats_;
+  uint64_t frame_stats_reset_epoch_ = 0;
   static uint64_t FrameStatsNow();
   // Returns 0 (and skips the clock read) when the breakdown is disabled.
   uint64_t FrameStatsBegin();
@@ -1049,6 +1060,8 @@ class CommandProcessor {
   std::atomic<bool> paused_{false};
   std::atomic<uint32_t> resume_count_{0};
   std::unique_ptr<xe::threading::Event> pause_resume_event_;
+  bool ShouldYieldForMarkPauseSlow();
+  xendroid::MarkPauseYieldGate mark_pause_yield_gate_;
 
   // By default (such as for tools), post-processing is disabled.
   // "Desired" is for the external thread managing the post-processing effect.

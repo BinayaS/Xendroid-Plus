@@ -87,7 +87,7 @@ static X_STATUS ValidateRequest(XFile* file, uint32_t apc_routine,
 // complete inline.
 static bool CompletesAsync(XFile* file, uint32_t length, uint64_t byte_offset,
                            bool is_write) {
-  if (file->is_synchronous()) {
+  if (file->is_synchronous() || !file->device() || !file->entry()) {
     return false;
   }
   if (file->device()->queues_all_requests()) {
@@ -236,6 +236,9 @@ dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
     if (!root_file) {
       return X_STATUS_INVALID_HANDLE;
     }
+    if (!root_file->entry()) {
+      return X_STATUS_FILE_CLOSED;
+    }
 
     root_entry = root_file->entry();
   }
@@ -363,7 +366,7 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
          apc_context_address](uint32_t* bytes_read) {
           X_STATUS status = file->Read(buffer_address, length, byte_offset,
                                        bytes_read, apc_context_address, false);
-          if (XSUCCEEDED(status)) {
+          if (XSUCCEEDED(status) && file->entry()) {
             if (auto patch = kernel_state()->xmp_volume_patch()) {
               auto host_buf = kernel_memory()->TranslateVirtual(buffer_address);
               patch->OnFileRead(file->entry()->name(), host_buf, length,
@@ -393,6 +396,8 @@ dword_result_t NtReadFileScatter_entry(
   uint64_t byte_offset = 0;
   if (!file) {
     result = X_STATUS_INVALID_HANDLE;
+  } else if (XSUCCEEDED(result) && !file->device()) {
+    result = X_STATUS_FILE_CLOSED;
   } else if (XSUCCEEDED(result) &&
              (file->is_buffered() || file->device()->name() == "STFS")) {
     // Scatter reads need an unbuffered handle. STFS takes none.
@@ -455,7 +460,7 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
           X_STATUS status =
               file->Write(buffer_address, length, byte_offset, bytes_written,
                           apc_context_address, false);
-          if (XSUCCEEDED(status)) {
+          if (XSUCCEEDED(status) && file->entry()) {
             if (auto patch = kernel_state()->xmp_volume_patch()) {
               auto host_buf = kernel_memory()->TranslateVirtual(buffer_address);
               patch->OnFileWrite(file->entry()->name(), host_buf, length,

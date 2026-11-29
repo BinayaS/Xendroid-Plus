@@ -671,6 +671,122 @@ void TestAtomicSaveToFile() {
   fs::remove_all(base_dir, ec);
 }
 
+void TestColdStartMetadataSessionGuardAndSlotStore() {
+  auto xxh3 = [](const void* p, size_t n) -> uint64_t {
+    return XXH3_64bits(p, n);
+  };
+  std::array<std::vector<uint8_t>, xe::kXsavExpectedSectionCount> payloads = {{
+      {1}, {2}, {3}, {4}, {5},
+  }};
+
+  // 1. Metadata round-trip + cold-start session-bound JIT stack compatibility.
+  constexpr uint64_t kSessionA = 0xA1B2C3D4E5F60718ull;
+  constexpr uint64_t kSessionB = 0x9988776655443322ull;
+  constexpr uint64_t kTimestamp = 1795900000ull;
+
+  const auto session_bound_blob = BuildTestXsavEnvelope(
+      0x545407E6u, payloads,
+      xe::kXsavFlagHasTitleId | xe::kXsavFlagHasSessionJitStacks, kTimestamp,
+      kSessionA, "xendroid-xsav-v3");
+  xe::XsavMetadata meta{};
+  XSAV_CHECK(xe::ReadXsavMetadataFromBuffer(session_bound_blob.data(),
+                                            session_bound_blob.size(), xxh3,
+                                            &meta) ==
+             xe::XsavValidationStatus::kOk);
+  XSAV_CHECK(meta.has_title_id);
+  XSAV_CHECK(meta.title_id == 0x545407E6u);
+  XSAV_CHECK(meta.format_version == xe::kXsavFormatVersion);
+  XSAV_CHECK(meta.saved_timestamp_unix == kTimestamp);
+  XSAV_CHECK(meta.session_code_cookie == kSessionA);
+  XSAV_CHECK(meta.has_session_jit_stacks);
+  XSAV_CHECK(meta.build_tag == "xendroid-xsav-v3");
+  XSAV_CHECK(meta.total_size == session_bound_blob.size());
+
+  xe::XsavParsedEnvelope parsed_bound{};
+  XSAV_CHECK(xe::PrevalidateXsavEnvelope(session_bound_blob.data(),
+                                         session_bound_blob.size(), xxh3,
+                                         &parsed_bound) ==
+             xe::XsavValidationStatus::kOk);
+  // Same session accepted; different session (cold-start ASLR) rejected cleanly!
+  XSAV_CHECK(
+      xe::ValidateXsavSessionCompatibility(parsed_bound.header, kSessionA));
+  XSAV_CHECK(
+      !xe::ValidateXsavSessionCompatibility(parsed_bound.header, kSessionB));
+  XSAV_CHECK(!xe::ValidateXsavSessionCompatibility(parsed_bound.header, 0u));
+
+  // Snapshot WITHOUT raw session-bound JIT stacks is accepted across sessions.
+  const auto portable_blob = BuildTestXsavEnvelope(
+      0x545407E6u, payloads, xe::kXsavFlagHasTitleId, kTimestamp, kSessionA,
+      "xendroid-xsav-v3");
+  xe::XsavParsedEnvelope parsed_portable{};
+  XSAV_CHECK(xe::PrevalidateXsavEnvelope(portable_blob.data(),
+                                         portable_blob.size(), xxh3,
+                                         &parsed_portable) ==
+             xe::XsavValidationStatus::kOk);
+  XSAV_CHECK(
+      xe::ValidateXsavSessionCompatibility(parsed_portable.header, kSessionB));
+
+  // 2. Cold-start recreateable path classification (content:/cache: vs disc/game).
+  XSAV_CHECK(xe::IsColdStartRecreateablePath("\\CACHE\\shader_cache.bin"));
+  XSAV_CHECK(xe::IsColdStartRecreateablePath("\\Device\\cache0\\tmp.dat"));
+  XSAV_CHECK(xe::IsColdStartRecreateablePath(
+      "\\Device\\Harddisk0\\Partition1\\Content\\00000000\\save.dat"));
+  XSAV_CHECK(xe::IsColdStartRecreateablePath("cache:\\autosave.tmp"));
+  XSAV_CHECK(xe::IsColdStartRecreateablePath("CONTENT:/save0.bin"));
+  XSAV_CHECK(!xe::IsColdStartRecreateablePath("game:\\default.xex"));
+  XSAV_CHECK(!xe::IsColdStartRecreateablePath("\\Device\\Cdrom0\\common.rpf"));
+  XSAV_CHECK(!xe::IsColdStartRecreateablePath(""));
+
+  // 3. Thread-safe XsavMemorySlotStore + PPSSPP-style "Undo Last Load" flow
+  //    (verified under TSan with concurrent readers & writers).
+  xe::XsavMemorySlotStore store;
+  XSAV_CHECK(!store.HasPrimary());
+  XSAV_CHECK(!store.HasUndo());
+  std::vector<uint8_t> out;
+  XSAV_CHECK(!store.CopyPrimary(out));
+  XSAV_CHECK(!store.CopyUndo(out));
+
+  std::vector<uint8_t> state_a = {1, 2, 3, 4};
+  std::vector<uint8_t> state_b = {9, 8, 7, 6, 5};
+  store.StorePrimary(std::vector<uint8_t>(state_a));
+  XSAV_CHECK(store.HasPrimary());
+  XSAV_CHECK(store.PrimarySize() == state_a.size());
+  // Simulate restoring primary while capturing live state_b into undo slot.
+  store.StoreUndo(std::vector<uint8_t>(state_b));
+  XSAV_CHECK(store.HasUndo());
+  XSAV_CHECK(store.CopyPrimary(out) && out == state_a);
+  XSAV_CHECK(store.CopyUndo(out) && out == state_b);
+
+  // Concurrent stress under TSan.
+  std::atomic<bool> stop{false};
+  std::thread writer([&]() {
+    for (uint32_t i = 0; i < 64; ++i) {
+      std::vector<uint8_t> buf(256, static_cast<uint8_t>(i));
+      store.StorePrimary(std::move(buf));
+      std::vector<uint8_t> ubuf(128, static_cast<uint8_t>(i ^ 0x5Au));
+      store.StoreUndo(std::move(ubuf));
+    }
+    stop.store(true, std::memory_order_release);
+  });
+  std::thread reader([&]() {
+    std::vector<uint8_t> tmp;
+    while (!stop.load(std::memory_order_acquire)) {
+      if (store.CopyPrimary(tmp)) {
+        XSAV_CHECK(!tmp.empty());
+      }
+      if (store.CopyUndo(tmp)) {
+        XSAV_CHECK(!tmp.empty());
+      }
+    }
+  });
+  writer.join();
+  reader.join();
+
+  store.Clear();
+  XSAV_CHECK(!store.HasPrimary());
+  XSAV_CHECK(!store.HasUndo());
+}
+
 void TestSourceContracts(const fs::path& cpp_root) {
   const fs::path xenia = cpp_root / "xenia" / "src" / "xenia";
 
@@ -781,6 +897,34 @@ void TestSourceContracts(const fs::path& cpp_root) {
   const std::string save_file_fn = ExtractFunctionBody(
       emu_src, "bool Emulator::SaveToFile(const std::filesystem::path& path)");
   XSAV_CHECK(save_file_fn.find("WriteFileAtomically") != std::string::npos);
+  XSAV_CHECK(restore_fn.find("ValidateXsavSessionCompatibility") !=
+             std::string::npos);
+  XSAV_CHECK(emu_src.find("bool Emulator::UndoLastRestore()") !=
+             std::string::npos);
+  XSAV_CHECK(emu_src.find("bool Emulator::ReadXsavFileMetadata(") !=
+             std::string::npos);
+
+  // Cold-start XFile::Restore & xboxkrnl_io null-safety contracts.
+  const std::string xfile_src = ReadSourceText(xenia / "kernel" / "xfile.cc");
+  const std::string xfile_restore =
+      ExtractFunctionBody(xfile_src, "object_ref<XFile> XFile::Restore(");
+  XSAV_CHECK(xfile_restore.find("IsColdStartRecreateablePath") !=
+             std::string::npos);
+  XSAV_CHECK(xfile_restore.find("vfs::FileDisposition::kOpenIf") !=
+             std::string::npos);
+  XSAV_CHECK(xfile_restore.find("position > current_size") !=
+             std::string::npos);
+  const std::string xfile_read =
+      ExtractFunctionBody(xfile_src, "X_STATUS XFile::ReadInternal(");
+  XSAV_CHECK(xfile_read.find("X_STATUS_FILE_CLOSED") != std::string::npos);
+  const std::string xfile_write =
+      ExtractFunctionBody(xfile_src, "X_STATUS XFile::WriteInternal(");
+  XSAV_CHECK(xfile_write.find("X_STATUS_FILE_CLOSED") != std::string::npos);
+  const std::string io_src =
+      ReadSourceText(xenia / "kernel" / "xboxkrnl" / "xboxkrnl_io.cc");
+  XSAV_CHECK(io_src.find("!file->device() || !file->entry()") !=
+             std::string::npos);
+  XSAV_CHECK(io_src.find("!root_file->entry()") != std::string::npos);
 
   const std::string ks_restore =
       ExtractFunctionBody(ks_src, "bool KernelState::Restore(ByteStream* stream)");
@@ -902,6 +1046,7 @@ int main(int argc, char** argv) {
   TestClockMulDivAndTripwirePauseSuppression();
   TestXsavEnvelopePrevalidationAndXxh3();
   TestAtomicSaveToFile();
+  TestColdStartMetadataSessionGuardAndSlotStore();
   TestSourceContracts(fs::path(argv[1]));
   std::printf("xsav_v2_logic_test: ok\n");
   return 0;

@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -423,6 +425,174 @@ inline bool WriteFileAtomically(const std::filesystem::path& path,
   return true;
 }
 
+// ============================================================================
+// Cold-start RestoreFromFile metadata, session-cookie safety & save-slot store
+// ============================================================================
+
+struct XsavMetadata {
+  bool has_title_id = false;
+  uint32_t title_id = 0;
+  uint32_t format_version = 0;
+  uint64_t saved_timestamp_unix = 0;
+  uint64_t session_code_cookie = 0;
+  uint64_t total_size = 0;
+  bool has_session_jit_stacks = false;
+  std::string build_tag;
+};
+
+inline XsavMetadata ExtractXsavMetadata(const XsavEnvelopeHeader& hdr) {
+  XsavMetadata meta{};
+  meta.has_title_id = (hdr.flags & kXsavFlagHasTitleId) != 0u;
+  meta.title_id = hdr.title_id;
+  meta.format_version = hdr.format_version;
+  meta.saved_timestamp_unix = hdr.saved_timestamp_unix;
+  meta.session_code_cookie = hdr.session_code_cookie;
+  meta.total_size = hdr.total_size;
+  meta.has_session_jit_stacks =
+      (hdr.flags & kXsavFlagHasSessionJitStacks) != 0u;
+  size_t tag_len = 0;
+  while (tag_len < sizeof(hdr.build_tag) && hdr.build_tag[tag_len] != '\0') {
+    ++tag_len;
+  }
+  meta.build_tag.assign(hdr.build_tag, tag_len);
+  return meta;
+}
+
+template <typename HashFn>
+inline XsavValidationStatus ReadXsavMetadataFromBuffer(
+    const uint8_t* data, size_t size, HashFn&& hash_fn,
+    XsavMetadata* out_meta) {
+  if (!out_meta) {
+    return XsavValidationStatus::kInvalidHeader;
+  }
+  *out_meta = XsavMetadata{};
+  if (!data || size < sizeof(XsavEnvelopeHeader)) {
+    return XsavValidationStatus::kTruncated;
+  }
+  XsavEnvelopeHeader hdr{};
+  std::memcpy(&hdr, data, sizeof(hdr));
+  if (hdr.magic != kXsavMagic) {
+    return XsavValidationStatus::kInvalidMagic;
+  }
+  if (hdr.format_version != kXsavFormatVersion) {
+    return XsavValidationStatus::kUnsupportedFormatVersion;
+  }
+  if (hdr.header_size != sizeof(XsavEnvelopeHeader)) {
+    return XsavValidationStatus::kInvalidHeader;
+  }
+  if (hash_fn(data, offsetof(XsavEnvelopeHeader, header_xxh3)) !=
+      hdr.header_xxh3) {
+    return XsavValidationStatus::kHeaderChecksumMismatch;
+  }
+  *out_meta = ExtractXsavMetadata(hdr);
+  return XsavValidationStatus::kOk;
+}
+
+// Snapshots containing captured native A64 fiber JIT stacks hold host code
+// addresses tied to the current process/code-cache layout (ASLR). Reject
+// cross-session restores of such snapshots during pre-validation before
+// mutating live emulator state.
+inline bool ValidateXsavSessionCompatibility(
+    const XsavEnvelopeHeader& hdr, uint64_t current_session_cookie) {
+  if ((hdr.flags & kXsavFlagHasSessionJitStacks) == 0u) {
+    return true;
+  }
+  return current_session_cookie != 0u &&
+         hdr.session_code_cookie == current_session_cookie;
+}
+
+// Identifies mutable content:/cache: paths that may be purged or absent across
+// cold-start sessions/APKs and are safe to recreate via kOpenIf when opened for
+// writing during XFile::Restore.
+inline bool IsColdStartRecreateablePath(std::string_view abs_path) {
+  if (abs_path.empty()) {
+    return false;
+  }
+  std::string lower;
+  lower.reserve(abs_path.size());
+  for (char c : abs_path) {
+    if (c >= 'A' && c <= 'Z') {
+      lower.push_back(static_cast<char>(c - 'A' + 'a'));
+    } else if (c == '/') {
+      lower.push_back('\\');
+    } else {
+      lower.push_back(c);
+    }
+  }
+  return lower.starts_with("\\cache\\") ||
+         lower.starts_with("\\device\\cache") ||
+         lower.starts_with("\\device\\harddisk0\\partition1\\content\\") ||
+         lower.starts_with("cache:") || lower.starts_with("content:");
+}
+
+// Thread-safe in-memory XSAV slot store with a dedicated "Undo Last Load"
+// backup slot (PPSSPP-style foundation ready for future JNI binding).
+// Copies data out under mutex so callers never hold the store lock while
+// running Pause()/SaveToStream()/RestoreFromStream().
+class XsavMemorySlotStore {
+ public:
+  void StorePrimary(std::vector<uint8_t>&& data) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    primary_slot_ = std::move(data);
+  }
+
+  bool CopyPrimary(std::vector<uint8_t>& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (primary_slot_.empty()) {
+      out.clear();
+      return false;
+    }
+    out = primary_slot_;
+    return true;
+  }
+
+  bool HasPrimary() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !primary_slot_.empty();
+  }
+
+  size_t PrimarySize() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return primary_slot_.size();
+  }
+
+  void StoreUndo(std::vector<uint8_t>&& data) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    undo_slot_ = std::move(data);
+  }
+
+  bool CopyUndo(std::vector<uint8_t>& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (undo_slot_.empty()) {
+      out.clear();
+      return false;
+    }
+    out = undo_slot_;
+    return true;
+  }
+
+  bool HasUndo() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !undo_slot_.empty();
+  }
+
+  size_t UndoSize() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return undo_slot_.size();
+  }
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    primary_slot_.clear();
+    undo_slot_.clear();
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<uint8_t> primary_slot_;
+  std::vector<uint8_t> undo_slot_;
+};
+
 }  // namespace xe
 
 #ifndef XENIA_EMULATOR_PURE_LOGIC_ONLY
@@ -775,10 +945,17 @@ class Emulator {
   bool SaveToStream(ByteStream* stream);
   bool RestoreFromStream(ByteStream* stream);
   bool SaveToMemory();
-  bool RestoreFromMemory();
-  bool has_in_memory_save() const { return !in_memory_xsav_.empty(); }
+  bool RestoreFromMemory(bool capture_undo = false);
+  bool SaveUndoSnapshot();
+  bool UndoLastRestore();
+  void ClearInMemorySaves();
+  bool has_in_memory_save() const { return xsav_slots_.HasPrimary(); }
+  bool has_undo_save() const { return xsav_slots_.HasUndo(); }
   bool SaveToFile(const std::filesystem::path& path);
   bool RestoreFromFile(const std::filesystem::path& path);
+  bool ReadXsavFileMetadata(const std::filesystem::path& path,
+                            XsavMetadata* out) const;
+  uint64_t xsav_session_cookie() const { return xsav_session_cookie_; }
   void EnqueueXsavCommand(const char* raw_cmd);
 
   // Full in-process relaunch: terminates threads, Shutdown(), Setup(),
@@ -955,8 +1132,8 @@ class Emulator {
   void StopXsavWorker();
   void XsavWorkerLoop();
 
-  std::mutex xsav_memory_mutex_;
-  std::vector<uint8_t> in_memory_xsav_;
+  uint64_t xsav_session_cookie_ = 0;
+  XsavMemorySlotStore xsav_slots_;
   std::mutex xsav_cmd_mutex_;
   std::condition_variable xsav_cmd_cv_;
   std::vector<std::string> xsav_cmd_queue_;

@@ -234,6 +234,17 @@ Emulator::Emulator(const std::filesystem::path& command_line,
       restoring_(false),
       restore_fence_(),
       restore_wake_event_(xe::threading::Event::CreateAutoResetEvent(false)) {
+  {
+    const uint64_t cookie_seed[3] = {
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)),
+        static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()),
+        static_cast<uint64_t>(
+            reinterpret_cast<uintptr_t>(&XsavLiveCallbackThunk)),
+    };
+    const uint64_t h = XXH3_64bits(cookie_seed, sizeof(cookie_seed));
+    xsav_session_cookie_ = h ? h : 1u;
+  }
   if (cvars::priority_class != 0) {
     if (SetProcessPriorityClass(cvars::priority_class)) {
       XELOGI("Higher priority class request: Successful. New priority: {}",
@@ -1747,17 +1758,42 @@ bool Emulator::SaveToStream(ByteStream* stream) {
   const size_t start_offset = stream->offset();
   const Clock::SavedState clock_state = Clock::SaveState();
 
+  bool has_session_jit_stacks = false;
+  if (auto* backend = processor_->backend()) {
+    auto threads =
+        kernel_state_->object_table()->GetObjectsByType<kernel::XThread>();
+    for (const auto& thread : threads) {
+      if (thread && thread->fiber() && thread->is_running() &&
+          thread->thread_state() &&
+          backend->HostToGuestNestDepth(thread->thread_state()->context()) >
+              0u) {
+        has_session_jit_stacks = true;
+        break;
+      }
+    }
+  }
+
   XsavEnvelopeHeader hdr{};
   hdr.magic = kXsavMagic;
   hdr.format_version = kXsavFormatVersion;
   hdr.header_size = sizeof(XsavEnvelopeHeader);
-  hdr.flags = title_id_.has_value() ? kXsavFlagHasTitleId : kXsavFlagNone;
+  hdr.flags = (title_id_.has_value() ? kXsavFlagHasTitleId : kXsavFlagNone) |
+              (has_session_jit_stacks ? kXsavFlagHasSessionJitStacks
+                                      : kXsavFlagNone);
   hdr.title_id = title_id_.value_or(0u);
   hdr.section_count = kXsavExpectedSectionCount;
+  const auto unix_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+  hdr.saved_timestamp_unix = unix_sec > 0 ? static_cast<uint64_t>(unix_sec) : 0u;
+  hdr.session_code_cookie = xsav_session_cookie_;
   hdr.clock_time_scalar = clock_state.time_scalar;
   hdr.clock_tick_frequency = clock_state.tick_frequency;
   hdr.clock_system_time_base = clock_state.system_time_base;
   hdr.clock_guest_tick_count = clock_state.guest_tick_count;
+  static constexpr char kBuildTag[] = "xendroid-xsav-v3";
+  std::memcpy(hdr.build_tag, kBuildTag,
+              std::min(sizeof(hdr.build_tag) - 1, sizeof(kBuildTag)));
   stream->Write(&hdr, sizeof(hdr));
 
   // It's important we don't hold the global lock here! XThreads need to step
@@ -1875,6 +1911,13 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
   if (title_id_ != title_id) {
     // Swapping between titles is unsupported at the moment.
     XELOGE("Emulator::RestoreFromStream: title_id mismatch");
+    return false;
+  }
+  if (!ValidateXsavSessionCompatibility(parsed.header, xsav_session_cookie_)) {
+    XELOGE(
+        "Emulator::RestoreFromStream: rejecting cross-session snapshot with "
+        "session-bound JIT stacks (saved_cookie={:016X}, current={:016X})",
+        parsed.header.session_code_cookie, xsav_session_cookie_);
     return false;
   }
   Clock::SavedState clock_state{};
@@ -2015,25 +2058,55 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
 }
 
 bool Emulator::SaveToMemory() {
-  std::lock_guard<std::mutex> lock(xsav_memory_mutex_);
-  in_memory_xsav_.clear();
-  ByteStream stream(&in_memory_xsav_);
+  std::vector<uint8_t> buf;
+  ByteStream stream(&buf);
   if (!SaveToStream(&stream)) {
-    in_memory_xsav_.clear();
     return false;
   }
-  in_memory_xsav_.resize(stream.offset());
-  return !in_memory_xsav_.empty();
+  buf.resize(stream.offset());
+  if (buf.empty()) {
+    return false;
+  }
+  xsav_slots_.StorePrimary(std::move(buf));
+  return true;
 }
 
-bool Emulator::RestoreFromMemory() {
-  std::lock_guard<std::mutex> lock(xsav_memory_mutex_);
-  if (in_memory_xsav_.empty()) {
+bool Emulator::SaveUndoSnapshot() {
+  std::vector<uint8_t> buf;
+  ByteStream stream(&buf);
+  if (!SaveToStream(&stream)) {
     return false;
   }
-  ByteStream stream(in_memory_xsav_.data(), in_memory_xsav_.size());
+  buf.resize(stream.offset());
+  if (buf.empty()) {
+    return false;
+  }
+  xsav_slots_.StoreUndo(std::move(buf));
+  return true;
+}
+
+bool Emulator::RestoreFromMemory(bool capture_undo) {
+  std::vector<uint8_t> buf;
+  if (!xsav_slots_.CopyPrimary(buf)) {
+    return false;
+  }
+  if (capture_undo) {
+    SaveUndoSnapshot();
+  }
+  ByteStream stream(buf.data(), buf.size());
   return RestoreFromStream(&stream);
 }
+
+bool Emulator::UndoLastRestore() {
+  std::vector<uint8_t> buf;
+  if (!xsav_slots_.CopyUndo(buf)) {
+    return false;
+  }
+  ByteStream stream(buf.data(), buf.size());
+  return RestoreFromStream(&stream);
+}
+
+void Emulator::ClearInMemorySaves() { xsav_slots_.Clear(); }
 
 bool Emulator::SaveToFile(const std::filesystem::path& path) {
   std::vector<uint8_t> buf;
@@ -2057,6 +2130,22 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path) {
   }
   ByteStream stream(const_cast<uint8_t*>(map->data()), map->size());
   return RestoreFromStream(&stream);
+}
+
+bool Emulator::ReadXsavFileMetadata(const std::filesystem::path& path,
+                                    XsavMetadata* out) const {
+  if (!out) {
+    return false;
+  }
+  auto map = MappedMemory::Open(path, MappedMemory::Mode::kRead);
+  if (!map) {
+    return false;
+  }
+  auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
+    return XXH3_64bits(data, len);
+  };
+  return ReadXsavMetadataFromBuffer(map->data(), map->size(), xxh3_hash, out) ==
+         XsavValidationStatus::kOk;
 }
 
 void Emulator::StartXsavWorker() {
@@ -2090,9 +2179,10 @@ void Emulator::EnqueueXsavCommand(const char* raw_cmd) {
   if (cmd == last_xsav_cmd_) {
     return;
   }
-  if (cmd.starts_with("save_mem@")) {
+  if (cmd.starts_with("save_mem@") || cmd.starts_with("pause@")) {
     const auto spec = xendroid::ParseXsavCommandSpec(cmd);
-    if (spec.valid && xe::logging::GetFrameNumber() < spec.entry_frame) {
+    if (spec.valid && spec.entry_frame > 0 &&
+        xe::logging::GetFrameNumber() < spec.entry_frame) {
       return;
     }
   }
@@ -2213,11 +2303,7 @@ void Emulator::XsavWorkerLoop() {
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0)
             .count();
-    size_t mem_bytes = 0;
-    {
-      std::lock_guard<std::mutex> lock(xsav_memory_mutex_);
-      mem_bytes = in_memory_xsav_.size();
-    }
+    const size_t mem_bytes = xsav_slots_.PrimarySize();
     XELOGI("XDROID-XSAV: {} op={} bytes={} elapsed_ms={:.2f} frame={} nonce={}",
            status_word, op_name, mem_bytes, elapsed_ms,
            xe::logging::GetFrameNumber(), spec.nonce);

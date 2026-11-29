@@ -15,6 +15,7 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/threading.h"
+#include "xenia/emulator.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/xthread.h"
@@ -49,7 +50,8 @@ XFile::~XFile() {
 }
 
 GuestScheduler::BlockingCallClass XFile::io_call_class() const {
-  return device()->supports_concurrent_io()
+  auto* dev = device();
+  return (dev && dev->supports_concurrent_io())
              ? GuestScheduler::BlockingCallClass::kConcurrent
              : GuestScheduler::BlockingCallClass::kSerial;
 }
@@ -79,6 +81,9 @@ X_STATUS XFile::QueryDirectoryInternal(X_FILE_DIRECTORY_INFORMATION* out_info,
                                        bool restart) {
   std::lock_guard<std::mutex> lock(file_lock_);
   assert_not_null(out_info);
+  if (!file_ || !file_->entry()) {
+    return X_STATUS_FILE_CLOSED;
+  }
 
   vfs::Entry* entry = nullptr;
 
@@ -156,9 +161,9 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address,
 
   size_t bytes_read = 0;
   X_STATUS result = X_STATUS_SUCCESS;
-  // Zero length means success for a valid file object according to Windows
-  // tests.
-  if (buffer_length) {
+  if (!file_) {
+    result = X_STATUS_FILE_CLOSED;
+  } else if (buffer_length) {
     if (UINT32_MAX - buffer_guest_address < buffer_length) {
       result = X_STATUS_ACCESS_VIOLATION;
     } else {
@@ -301,7 +306,7 @@ uint64_t XFile::ReserveDriveTime(uint64_t byte_offset, uint32_t length) {
     return 0;
   }
   // Neither of these reaches the medium, and both are common size probes.
-  if (!length) {
+  if (!length || !file_ || !file_->entry() || !device()) {
     return 0;
   }
   const uint64_t offset =
@@ -447,6 +452,15 @@ X_STATUS XFile::WriteInternal(uint32_t buffer_guest_address,
   }
 
   std::lock_guard<std::mutex> lock(file_lock_);
+  if (!file_ || !file_->entry()) {
+    if (out_bytes_written) {
+      *out_bytes_written = 0;
+    }
+    if (notify_completion) {
+      NotifyCompletion(X_STATUS_FILE_CLOSED, 0, apc_context);
+    }
+    return X_STATUS_FILE_CLOSED;
+  }
   if (byte_offset == uint64_t(-1)) {
     // Write from current position.
     byte_offset = position_.load();
@@ -478,6 +492,10 @@ X_STATUS XFile::SetLength(size_t length) {
   X_STATUS result = X_STATUS_SUCCESS;
   RunSynchronousIo([&]() {
     std::lock_guard<std::mutex> lock(file_lock_);
+    if (!file_) {
+      result = X_STATUS_FILE_CLOSED;
+      return;
+    }
     result = file_->SetLength(length);
   });
   return result;
@@ -486,6 +504,10 @@ X_STATUS XFile::Rename(const std::filesystem::path file_path,
                        bool replace_existing) {
   X_STATUS result = X_STATUS_SUCCESS;
   RunSynchronousIo([&]() {
+    if (!entry()) {
+      result = X_STATUS_FILE_CLOSED;
+      return;
+    }
     result = kernel_state()->file_system()->RenameEntry(
         entry(), xe::path_to_utf8(file_path), replace_existing);
   });
@@ -495,8 +517,13 @@ X_STATUS XFile::Rename(const std::filesystem::path file_path,
 X_STATUS XFile::Rename(vfs::Entry* new_parent, std::string_view name,
                        bool replace_existing) {
   X_STATUS result = X_STATUS_SUCCESS;
-  RunSynchronousIo(
-      [&]() { result = entry()->Rename(new_parent, name, replace_existing); });
+  RunSynchronousIo([&]() {
+    if (!entry()) {
+      result = X_STATUS_FILE_CLOSED;
+      return;
+    }
+    result = entry()->Rename(new_parent, name, replace_existing);
+  });
   return result;
 }
 
@@ -532,13 +559,19 @@ bool XFile::Save(ByteStream* stream) {
     return false;
   }
 
-  stream->Write(file_ ? file_->entry()->absolute_path() : std::string());
+  const std::string abs_path =
+      (file_ && file_->entry()) ? file_->entry()->absolute_path()
+                                : saved_abs_path_;
+  const uint32_t access = file_ ? file_access() : saved_access_;
+  const bool is_dir =
+      (file_ && file_->entry())
+          ? ((file_->entry()->attributes() & vfs::kFileAttributeDirectory) != 0)
+          : saved_is_directory_;
+
+  stream->Write(abs_path);
   stream->Write<uint64_t>(position_);
-  stream->Write<uint32_t>(file_ ? file_access() : 0u);
-  stream->Write<bool>(
-      file_ ? ((file_->entry()->attributes() & vfs::kFileAttributeDirectory) !=
-               0)
-            : false);
+  stream->Write<uint32_t>(access);
+  stream->Write<bool>(is_dir);
   stream->Write<bool>(is_synchronous_);
   stream->Write<bool>(is_alertable_);
   stream->Write<bool>(is_buffered_);
@@ -557,7 +590,7 @@ bool XFile::Save(ByteStream* stream) {
     }
   }
 
-  return true;
+  return stream->ok();
 }
 
 object_ref<XFile> XFile::Restore(KernelState* kernel_state,
@@ -579,17 +612,31 @@ object_ref<XFile> XFile::Restore(KernelState* kernel_state,
   auto async_signaled = stream->Read<bool>();
 
   const uint32_t port_count = stream->Read<uint32_t>();
+  if (stream->has_error() || port_count > 64u) {
+    XELOGE("XFile::Restore {:08X}: invalid stream or port_count={}",
+           file->handle(), port_count);
+    stream->set_error();
+    delete file;
+    return nullptr;
+  }
   file->pending_completion_port_handles_.reserve(port_count);
   for (uint32_t i = 0; i < port_count; ++i) {
     const uint32_t key = stream->Read<uint32_t>();
     const uint32_t port_handle = stream->Read<uint32_t>();
     file->pending_completion_port_handles_.emplace_back(key, port_handle);
   }
+  if (stream->has_error()) {
+    delete file;
+    return nullptr;
+  }
 
   file->position_ = position;
   file->is_synchronous_ = is_synchronous;
   file->is_alertable_ = is_alertable;
   file->is_buffered_ = is_buffered;
+  file->saved_abs_path_ = abs_path;
+  file->saved_access_ = access;
+  file->saved_is_directory_ = is_directory;
   if (async_signaled && file->async_event_) {
     file->async_event_->Set();
   }
@@ -600,11 +647,56 @@ object_ref<XFile> XFile::Restore(KernelState* kernel_state,
     auto res = kernel_state->file_system()->OpenFile(
         nullptr, abs_path, vfs::FileDisposition::kOpen, access, is_directory,
         false, &vfs_file, &action);
-    if (XSUCCEEDED(res)) {
+    // Cold-start resilience across sessions/APKs: if a writable cache:/content:
+    // file was purged between runs, gracefully recreate it via kOpenIf; if a
+    // read+write handle fails write open, fall back to read-only open rather
+    // than crashing or aborting the entire restore.
+    const bool wants_write =
+        (access & (vfs::FileAccess::kGenericWrite |
+                   vfs::FileAccess::kFileWriteData |
+                   vfs::FileAccess::kFileAppendData)) != 0;
+    const bool wants_read =
+        (access & (vfs::FileAccess::kGenericRead |
+                   vfs::FileAccess::kFileReadData)) != 0;
+    if (XFAILED(res) && !is_directory && wants_write &&
+        IsColdStartRecreateablePath(abs_path)) {
+      res = kernel_state->file_system()->OpenFile(
+          nullptr, abs_path, vfs::FileDisposition::kOpenIf, access, false,
+          false, &vfs_file, &action);
+      if (XSUCCEEDED(res)) {
+        XELOGI("XFile::Restore {:08X}: recreated missing cold-start file '{}'",
+               file->handle(), abs_path);
+      }
+    }
+    if (XFAILED(res) && !is_directory && wants_read && wants_write) {
+      res = kernel_state->file_system()->OpenFile(
+          nullptr, abs_path, vfs::FileDisposition::kOpen,
+          vfs::FileAccess::kGenericRead, false, false, &vfs_file, &action);
+      if (XSUCCEEDED(res)) {
+        XELOGW(
+            "XFile::Restore {:08X}: reopened '{}' read-only after write-open "
+            "failure",
+            file->handle(), abs_path);
+      }
+    }
+    if (XSUCCEEDED(res) && vfs_file) {
       file->file_ = vfs_file;
+      if (!is_directory && vfs_file->entry()) {
+        vfs_file->entry()->update();
+        const uint64_t current_size = vfs_file->entry()->size();
+        if (position > current_size) {
+          XELOGW(
+              "XFile::Restore {:08X}: clamping '{}' position {} -> {} "
+              "(host file modified/shrunk on cold-start)",
+              file->handle(), abs_path, position, current_size);
+          file->position_.store(current_size);
+        }
+      }
     } else {
-      XELOGW("XFile::Restore {:08X}: failed to reopen '{}' ({:08X})",
-             file->handle(), abs_path, res);
+      XELOGW(
+          "XFile::Restore {:08X}: leaving '{}' cleanly detached after "
+          "cold-start open failure ({:08X})",
+          file->handle(), abs_path, res);
     }
   }
 

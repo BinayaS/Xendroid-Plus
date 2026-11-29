@@ -483,6 +483,28 @@ void TestWave7Onda3Xsav20xRestoreInvariants() {
   }
 }
 
+void TestXsavEdramScalePolicy() {
+  const auto native = xendroid::EvaluateXsavEdramScalePolicy(1, 1);
+  assert(native.supported);
+  assert(native.reject_reason == nullptr);
+
+  const auto scaled_2x = xendroid::EvaluateXsavEdramScalePolicy(2, 2);
+  assert(!scaled_2x.supported);
+  assert(scaled_2x.reject_reason != nullptr);
+
+  const auto scaled_asym = xendroid::EvaluateXsavEdramScalePolicy(2, 1);
+  assert(!scaled_asym.supported);
+  assert(scaled_asym.reject_reason != nullptr);
+
+  const auto scaled_y = xendroid::EvaluateXsavEdramScalePolicy(1, 3);
+  assert(!scaled_y.supported);
+  assert(scaled_y.reject_reason != nullptr);
+
+  const auto invalid_zero = xendroid::EvaluateXsavEdramScalePolicy(0, 1);
+  assert(!invalid_zero.supported);
+  assert(invalid_zero.reject_reason != nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -493,6 +515,7 @@ int main() {
   TestGpuBenchLogic();
   TestLiveBenchAndXsavLogic();
   TestWave7Onda3Xsav20xRestoreInvariants();
+  TestXsavEdramScalePolicy();
   std::printf("bench_tools_logic_test: ok\n");
   return 0;
 }

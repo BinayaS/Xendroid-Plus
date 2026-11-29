@@ -267,4 +267,38 @@ inline bool ResolveSafeXsavPath(const std::filesystem::path& storage_root,
   return true;
 }
 
+// XSAV v2 EDRAM snapshot scale policy.
+//
+// Technical rationale for rejecting draw_resolution_scale > 1x cleanly before
+// mutating stream or emulator GPU state:
+// 1. RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration
+//    allocates a scaled (scale_native=0) k_32_FLOAT target while
+//    ownership_ranges_ is private to RenderTargetCache.
+// 2. Scaled edram_buffer_ (kEdramSizeBytes * sx * sy) interleaves 32bpp
+//    (80*sx uint32/row) and 64bpp (40*sx uint64/row) tile strides; replicating
+//    or downsampling raw untyped EDRAM bytes corrupts 64bpp tiles and depth
+//    sub-tile precision across ownership transfers.
+// 3. Resolved scaled targets live in VulkanTextureCache::scaled_resolve_buffer_
+//    (512 MiB * sx * sy) outside guest physical RAM, so guest RAM snapshots
+//    cannot faithfully reconstruct scaled resolve targets after restore.
+struct XsavEdramScalePolicy {
+  bool supported = false;
+  const char* reject_reason = nullptr;
+};
+
+constexpr XsavEdramScalePolicy EvaluateXsavEdramScalePolicy(
+    uint32_t draw_resolution_scale_x,
+    uint32_t draw_resolution_scale_y) noexcept {
+  if (draw_resolution_scale_x == 0u || draw_resolution_scale_y == 0u) {
+    return {false, "invalid zero draw_resolution_scale"};
+  }
+  if (draw_resolution_scale_x != 1u || draw_resolution_scale_y != 1u) {
+    return {false,
+            "draw_resolution_scale > 1x is unsupported for XSAV v2 raw EDRAM "
+            "snapshots (mixed 32bpp/64bpp scaled tile strides and out-of-RAM "
+            "scaled_resolve_buffer_); use draw_resolution_scale=1x"};
+  }
+  return {true, nullptr};
+}
+
 }  // namespace xendroid

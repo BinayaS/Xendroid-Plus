@@ -1200,8 +1200,22 @@ void VulkanCommandProcessor::WaitUntilGpuIdleForBench() {
 }
 
 bool VulkanCommandProcessor::Save(ByteStream* stream) {
-  if (!stream || !render_target_cache_ || !AwaitAllQueueOperationsCompletion() ||
-      device_lost_) {
+  if (!stream || !render_target_cache_) {
+    return false;
+  }
+  // Fail cleanly BEFORE serializing CommandProcessor state, draining/flushing
+  // UMA buffers, or opening any submission when draw_resolution_scale > 1x so
+  // neither the stream nor emulator GPU state is partially mutated.
+  const uint32_t scale_x = render_target_cache_->draw_resolution_scale_x();
+  const uint32_t scale_y = render_target_cache_->draw_resolution_scale_y();
+  const auto scale_policy =
+      xendroid::EvaluateXsavEdramScalePolicy(scale_x, scale_y);
+  if (!scale_policy.supported) {
+    XELOGE("XSAV Save rejected (draw_resolution_scale={}x{}): {}", scale_x,
+           scale_y, scale_policy.reject_reason);
+    return false;
+  }
+  if (!AwaitAllQueueOperationsCompletion() || device_lost_) {
     return false;
   }
   DrainSubmitWorker();
@@ -1325,6 +1339,21 @@ bool VulkanCommandProcessor::Save(ByteStream* stream) {
 }
 
 bool VulkanCommandProcessor::Restore(ByteStream* stream) {
+  if (!stream || !render_target_cache_) {
+    return false;
+  }
+  // Fail cleanly BEFORE CommandProcessor::Restore() or FlushClearCachesNow()
+  // so registers, gamma LUTs, caches, and resident textures are never corrupted
+  // when draw_resolution_scale > 1x.
+  const uint32_t scale_x = render_target_cache_->draw_resolution_scale_x();
+  const uint32_t scale_y = render_target_cache_->draw_resolution_scale_y();
+  const auto scale_policy =
+      xendroid::EvaluateXsavEdramScalePolicy(scale_x, scale_y);
+  if (!scale_policy.supported) {
+    XELOGE("XSAV Restore rejected (draw_resolution_scale={}x{}): {}", scale_x,
+           scale_y, scale_policy.reject_reason);
+    return false;
+  }
   if (!CommandProcessor::Restore(stream)) {
     return false;
   }

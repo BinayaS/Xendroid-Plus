@@ -617,6 +617,60 @@ void TestXsavEnvelopePrevalidationAndXxh3() {
   XSAV_CHECK(live_state_mutations == 0u);
 }
 
+void TestAtomicSaveToFile() {
+  std::error_code ec;
+  const fs::path base_dir =
+      fs::temp_directory_path(ec) /
+      ("xsav_atomic_test_" +
+       std::to_string(static_cast<uint64_t>(
+           std::chrono::steady_clock::now().time_since_epoch().count())));
+  XSAV_CHECK(!ec);
+  const fs::path target = base_dir / "nested" / "slot0.xsav";
+  fs::path tmp_path = target;
+  tmp_path += ".tmp";
+
+  auto read_bytes = [](const fs::path& p) -> std::vector<uint8_t> {
+    std::ifstream in(p, std::ios::binary);
+    XSAV_CHECK(in.good());
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+  };
+
+  // 1. Fresh atomic create (creates parent dirs, flushes/fsyncs, renames,
+  //    leaves zero .tmp file).
+  const std::vector<uint8_t> v1 = {0x58, 0x53, 0x41, 0x56, 0x01, 0x02, 0x03};
+  XSAV_CHECK(xe::WriteFileAtomically(target, v1.data(), v1.size()));
+  XSAV_CHECK(fs::exists(target));
+  XSAV_CHECK(!fs::exists(tmp_path));
+  XSAV_CHECK(read_bytes(target) == v1);
+
+  // 2. Simulated failure before rename: existing file MUST stay intact and
+  //    .tmp MUST be cleaned up.
+  const std::vector<uint8_t> bad = {0xDE, 0xAD, 0xBE, 0xEF};
+  XSAV_CHECK(!xe::WriteFileAtomically(target, bad.data(), bad.size(),
+                                      /*fail_before_rename_for_test=*/true));
+  XSAV_CHECK(fs::exists(target));
+  XSAV_CHECK(!fs::exists(tmp_path));
+  XSAV_CHECK(read_bytes(target) == v1);
+
+  // 3. Atomic overwrite replacing existing file cleanly.
+  const std::vector<uint8_t> v2 = {0x58, 0x53, 0x41, 0x56, 0x99, 0x88, 0x77, 0x66};
+  XSAV_CHECK(xe::WriteFileAtomically(target, v2.data(), v2.size()));
+  XSAV_CHECK(fs::exists(target));
+  XSAV_CHECK(!fs::exists(tmp_path));
+  XSAV_CHECK(read_bytes(target) == v2);
+
+  // 4. Target is an existing directory -> rename fails, .tmp cleaned up.
+  const fs::path dir_target = base_dir / "a_directory";
+  fs::create_directories(dir_target, ec);
+  fs::path dir_tmp = dir_target;
+  dir_tmp += ".tmp";
+  XSAV_CHECK(!xe::WriteFileAtomically(dir_target, v2.data(), v2.size()));
+  XSAV_CHECK(!fs::exists(dir_tmp));
+
+  fs::remove_all(base_dir, ec);
+}
+
 void TestSourceContracts(const fs::path& cpp_root) {
   const fs::path xenia = cpp_root / "xenia" / "src" / "xenia";
 
@@ -724,6 +778,9 @@ void TestSourceContracts(const fs::path& cpp_root) {
   XSAV_CHECK(save_fn.find("kXsavSecProc") != std::string::npos);
   XSAV_CHECK(save_fn.find("kXsavFooterMagic") != std::string::npos);
   XSAV_CHECK(save_fn.find("XXH3_64bits") != std::string::npos);
+  const std::string save_file_fn = ExtractFunctionBody(
+      emu_src, "bool Emulator::SaveToFile(const std::filesystem::path& path)");
+  XSAV_CHECK(save_file_fn.find("WriteFileAtomically") != std::string::npos);
 
   const std::string ks_restore =
       ExtractFunctionBody(ks_src, "bool KernelState::Restore(ByteStream* stream)");
@@ -844,6 +901,7 @@ int main(int argc, char** argv) {
   TestAudioPauseTimeoutCheckpointGuard();
   TestClockMulDivAndTripwirePauseSuppression();
   TestXsavEnvelopePrevalidationAndXxh3();
+  TestAtomicSaveToFile();
   TestSourceContracts(fs::path(argv[1]));
   std::printf("xsav_v2_logic_test: ok\n");
   return 0;

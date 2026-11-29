@@ -2042,18 +2042,12 @@ bool Emulator::SaveToFile(const std::filesystem::path& path) {
     return false;
   }
   buf.resize(stream.offset());
-  std::error_code ec;
-  if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path(), ec);
-  }
-  FILE* file = xe::filesystem::OpenFile(path, "wb");
-  if (!file) {
-    XELOGE("Emulator::SaveToFile: failed to open {}", xe::path_to_utf8(path));
+  if (!WriteFileAtomically(path, buf.data(), buf.size())) {
+    XELOGE("Emulator::SaveToFile: atomic write failed for {}",
+           xe::path_to_utf8(path));
     return false;
   }
-  const size_t written = std::fwrite(buf.data(), 1, buf.size(), file);
-  std::fclose(file);
-  return written == buf.size();
+  return true;
 }
 
 bool Emulator::RestoreFromFile(const std::filesystem::path& path) {

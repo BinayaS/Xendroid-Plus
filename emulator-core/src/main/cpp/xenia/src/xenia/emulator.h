@@ -14,11 +14,18 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
 #include <type_traits>
 #include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace xe {
 
@@ -343,6 +350,77 @@ inline XsavValidationStatus PrevalidateXsavEnvelope(
     return XsavValidationStatus::kInvalidFooter;
   }
   return XsavValidationStatus::kOk;
+}
+
+// Atomically writes [data, data + size) to |path| via sibling "<path>.tmp":
+// write -> fflush -> fsync/_commit -> fclose -> atomic rename.
+// On any error (including simulated mid-save failure), deletes "<path>.tmp"
+// and leaves any existing file at |path| completely untouched.
+inline bool WriteFileAtomically(const std::filesystem::path& path,
+                                const void* data, size_t size,
+                                bool fail_before_rename_for_test = false) {
+  if (path.empty() || (size > 0 && !data)) {
+    return false;
+  }
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+      return false;
+    }
+  }
+  std::filesystem::path tmp_path = path;
+  tmp_path += ".tmp";
+
+  auto cleanup_tmp = [&]() {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+  };
+
+#if defined(_WIN32)
+  FILE* file = _wfopen(tmp_path.c_str(), L"wb");
+#else
+  FILE* file = std::fopen(tmp_path.c_str(), "wb");
+#endif
+  if (!file) {
+    return false;
+  }
+
+  bool ok = true;
+  if (size > 0) {
+    ok = (std::fwrite(data, 1, size, file) == size);
+  }
+  if (ok) {
+    ok = (std::fflush(file) == 0);
+  }
+  if (ok) {
+#if defined(_WIN32)
+    ok = (_commit(_fileno(file)) == 0);
+#else
+    ok = (::fsync(fileno(file)) == 0);
+#endif
+  }
+  if (std::fclose(file) != 0) {
+    ok = false;
+  }
+  if (!ok || fail_before_rename_for_test) {
+    cleanup_tmp();
+    return false;
+  }
+
+#if defined(_WIN32)
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    cleanup_tmp();
+    return false;
+  }
+#else
+  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
+    cleanup_tmp();
+    return false;
+  }
+#endif
+  return true;
 }
 
 }  // namespace xe

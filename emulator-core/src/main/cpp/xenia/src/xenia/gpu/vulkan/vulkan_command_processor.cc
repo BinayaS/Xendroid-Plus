@@ -1428,7 +1428,8 @@ bool VulkanCommandProcessor::Restore(ByteStream* stream) {
   if (!BeginSubmission(true)) {
     return false;
   }
-  const bool uploaded = render_target_cache_->RestoreEdramSnapshot(snapshot);
+  bool uploaded = false;
+  render_target_cache_->RestoreEdramSnapshot(snapshot, &uploaded);
   const bool ok = EndSubmission(true) && AwaitAllQueueOperationsCompletion() &&
                   !device_lost_ && uploaded;
   ResetVkFrameSyncStatsAfterResume();

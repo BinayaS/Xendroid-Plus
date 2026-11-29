@@ -12504,11 +12504,14 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
   return pipeline;
 }
 
-bool VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
+void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot, bool* ok_out) {
   DiscardAllDeferredResolveClears();
+  if (ok_out) {
+    *ok_out = false;
+  }
   if (IsDrawResolutionScaled()) {
     // Scaled EDRAM has no 1:1 mapping to a guest snapshot.
-    return false;
+    return;
   }
 
   const ui::vulkan::VulkanDevice* const vulkan_device =
@@ -12527,7 +12530,7 @@ bool VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
       XELOGE(
           "VulkanRenderTargetCache: Failed to create the EDRAM snapshot "
           "restore buffer");
-      return false;
+      return;
     }
   }
 
@@ -12537,7 +12540,7 @@ bool VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
     XELOGE(
         "VulkanRenderTargetCache: Failed to map the EDRAM snapshot restore "
         "buffer");
-    return false;
+    return;
   }
 
   switch (GetPath()) {
@@ -12549,7 +12552,7 @@ bool VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
                   xenos::ColorRenderTargetFormat::k_32_FLOAT));
       if (!full_edram_render_target) {
         dfn.vkUnmapMemory(device, edram_snapshot_restore_buffer_memory_);
-        return false;
+        return;
       }
       assert_false(full_edram_render_target->key().Is64bpp());
       uint32_t pitch_tiles =
@@ -12637,19 +12640,24 @@ bool VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
     default:
       dfn.vkUnmapMemory(device, edram_snapshot_restore_buffer_memory_);
       assert_unhandled_case(GetPath());
-      return false;
+      return;
   }
-  return true;
+  if (ok_out) {
+    *ok_out = true;
+  }
 }
 
 bool VulkanRenderTargetCache::BeginCheckpointEdramReadback() {
   if (IsDrawResolutionScaled()) {
     return false;
   }
-  if (GetPath() == Path::kHostRenderTargets &&
-      !DumpRenderTargets(0, xenos::kEdramTileCount, 1, xenos::kEdramTileCount,
-                         false)) {
-    return false;
+  if (GetPath() == Path::kHostRenderTargets) {
+    bool dump_complete = true;
+    DumpRenderTargets(0, xenos::kEdramTileCount, 1, xenos::kEdramTileCount,
+                      false, &dump_complete);
+    if (!dump_complete) {
+      return false;
+    }
   }
   return BeginEdramSnapshotReadback();
 }
@@ -12736,19 +12744,23 @@ void VulkanRenderTargetCache::EndEdramSnapshotReadback() {
   edram_snapshot_download_buffer_memory_type_ = UINT32_MAX;
 }
 
-bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
+void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
                                                 uint32_t dump_row_length_used,
                                                 uint32_t dump_rows,
                                                 uint32_t dump_pitch,
-                                                bool native_layout) {
+                                                bool native_layout,
+                                                bool* complete_out) {
   assert_true(GetPath() == Path::kHostRenderTargets);
+  if (complete_out) {
+    *complete_out = true;
+  }
 
   FlushAllDeferredResolveClears();
 
   GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows,
                                  dump_pitch, dump_rectangles_);
   if (dump_rectangles_.empty()) {
-    return true;
+    return;
   }
 
   command_processor_.PushDebugMarker(
@@ -12808,7 +12820,10 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
       dump_rectangles_.end());
   if (dump_rectangles_.empty()) {
     command_processor_.PopDebugMarker();
-    return complete;
+    if (complete_out) {
+      *complete_out = complete;
+    }
+    return;
   }
 
   // Clear previously set temporary indices.
@@ -12959,7 +12974,9 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
   }
 
   command_processor_.PopDebugMarker();
-  return complete;
+  if (complete_out) {
+    *complete_out = complete;
+  }
 }
 
 }  // namespace vulkan

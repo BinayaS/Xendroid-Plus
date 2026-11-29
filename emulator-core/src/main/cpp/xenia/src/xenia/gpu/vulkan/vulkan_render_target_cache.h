@@ -1930,10 +1930,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   // Writes contents of host render targets within rectangles from
   // ResolveInfo::GetCopyEdramTileSpan to edram_buffer_ - with the plain 1x1
-  // tile layout if native_layout is set.
-  bool DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
+  // tile layout if native_layout is set. If complete_out is non-null, writes
+  // whether every rectangle had a valid pipeline and sufficient RT height.
+  void DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
                          uint32_t dump_rows, uint32_t dump_pitch,
-                         bool native_layout);
+                         bool native_layout, bool* complete_out = nullptr);
 
   void DumpAllRenderTargetsToEdram() override;
   bool BeginEdramSnapshotReadback() override;
@@ -1942,7 +1943,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   bool BeginCheckpointEdramReadback();
   const void* MapEdramSnapshotReadback() override;
   void EndEdramSnapshotReadback() override;
-  bool RestoreEdramSnapshot(const void* snapshot);
+  void RestoreEdramSnapshot(const void* snapshot, bool* ok_out = nullptr);
 
  private:
   bool gamma_render_target_as_unorm16_ = false;

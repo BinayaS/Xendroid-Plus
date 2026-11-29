@@ -23,6 +23,7 @@
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "zerofg/integration/xenia/zerofg_xenia_adapter.h"
+#include "xenia/base/android_thermal.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/frame_stats.h"
@@ -40,6 +41,7 @@
 #include "xenia/base/math.h"
 #include "xenia/base/platform.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/ui/vulkan/vulkan_present_divisor.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 #include "xenia/ui/vulkan/zerofg_build_guard.h"
 #include "xenia/ui/vulkan/zerofg_completion_owner.h"
@@ -77,6 +79,7 @@ DECLARE_double(time_scalar);
 DECLARE_string(turnip_debug);
 DECLARE_bool(use_50Hz_mode);
 DECLARE_int32(vulkan_mid_frame_submission_draws);
+DECLARE_bool(vulkan_present_timing_ext);
 
 // Note: If the priorities in the description are changed, update the actual
 // present mode selection logic.
@@ -128,6 +131,17 @@ DEFINE_bool(
     "rate.",
     "Vulkan");
 DEFINE_bool(
+    vulkan_late_swap_present, true,
+    "Native presentation only (explicitly bypassed while ZeroFG is active): "
+    "release overdue frames immediately without pushing them to the next "
+    "refresh and cap framerate_limit carry-over to half a frame.",
+    "Vulkan");
+DEFINE_bool(
+    vulkan_auto_vrs_headroom, true,
+    "Android 16 (API 36+): couple SystemHealthManager CPU/GPU headroom into "
+    "ThermalVrsController with thermal-baseline gating and hysteresis.",
+    "Vulkan");
+DEFINE_bool(
     vulkan_swapchain_pretransform, false,
     "Match VkSwapchainCreateInfoKHR::preTransform to the surface's "
     "currentTransform on Android/WSI so SurfaceFlinger can scan out directly "
@@ -137,6 +151,12 @@ DEFINE_bool(
     vulkan_swapchain_hdr_scrgb, false,
     "Prefer R16G16B16A16_SFLOAT with VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT "
     "(scRGB HDR / wide gamut) when supported by the Vulkan surface.",
+    "Vulkan");
+DEFINE_int32(
+    vulkan_android_present_divisor, 0,
+    "Android swapchain integer divisor: 0 - auto (largest integer divisor "
+    "keeping the swapchain at or above the game's render resolution on "
+    "QHD+/tablet panels), 1 - native display resolution, 2..4 - fixed divisor.",
     "Vulkan");
 DEFINE_bool(zerofg_frame_generation, false,
             "Enable the independent ZeroFG presenter.", "Vulkan");
@@ -236,6 +256,50 @@ uint64_t GetZeroFGMonotonicTimeNs() {
                       .count());
 }
 
+bool IsPresentTimingExtEnabledForPresenter() {
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  static std::once_flag prop_once;
+  static bool has_prop_override = false;
+  static bool prop_override_value = false;
+  std::call_once(prop_once, []() {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.present_timing_ext", prop) > 0) {
+      bool parsed = false;
+      if (ParseStrictBoolProperty(prop, parsed)) {
+        has_prop_override = true;
+        prop_override_value = parsed;
+      }
+    }
+  });
+  if (has_prop_override) {
+    return prop_override_value;
+  }
+#endif
+  return cvars::vulkan_present_timing_ext;
+}
+
+bool IsLateSwapPresentEnabledForPresenter() {
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  static std::once_flag prop_once;
+  static bool has_prop_override = false;
+  static bool prop_override_value = false;
+  std::call_once(prop_once, []() {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.late_swap", prop) > 0) {
+      bool parsed = false;
+      if (ParseStrictBoolProperty(prop, parsed)) {
+        has_prop_override = true;
+        prop_override_value = parsed;
+      }
+    }
+  });
+  if (has_prop_override) {
+    return prop_override_value;
+  }
+#endif
+  return cvars::vulkan_late_swap_present;
+}
+
 constexpr uint64_t kNativePresentTelemetryIntervalNs = 2500000000ull;
 // Bounded scheduler seed for the Synthetic GPU cost until it is measured.
 constexpr uint64_t kZeroFGSyntheticCostSeedNs = 8000000ull;
@@ -260,6 +324,30 @@ std::string ZeroFGBuildIdentity(const VulkanDevice& device) {
       uint32_t(properties.driverID), properties.driverVersion,
       properties.deviceName, engine, XE_BUILD_COMMIT_SHORT);
 }
+
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+int32_t ReadIntCvarOrDefault(const char* name, int32_t default_value) {
+  if (!cvar::ConfigVars) {
+    return default_value;
+  }
+  auto it = cvar::ConfigVars->find(name);
+  if (it == cvar::ConfigVars->end() || !it->second) {
+    return default_value;
+  }
+  std::string val = it->second->effective_value();
+  if (val.empty()) {
+    return default_value;
+  }
+  char* end = nullptr;
+  long parsed = std::strtol(val.c_str(), &end, 10);
+  if (end == val.c_str() || *end != '\0') {
+    return default_value;
+  }
+  parsed = std::clamp<long>(parsed, std::numeric_limits<int32_t>::min(),
+                            std::numeric_limits<int32_t>::max());
+  return static_cast<int32_t>(parsed);
+}
+#endif
 
 }  // namespace
 
@@ -952,7 +1040,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         new_swapchain_format, paint_context_.swapchain_extent,
         paint_context_.swapchain_is_fifo,
         paint_context_.swapchain_requested_image_count,
-        paint_context_.swapchain_present_mode, surface_unusable);
+        paint_context_.swapchain_present_mode,
+        paint_context_.swapchain_timing, surface_unusable);
     // Destroy the old swapchain that may be retired now.
     if (old_swapchain != VK_NULL_HANDLE) {
       dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
@@ -1086,7 +1175,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         new_swapchain_format, paint_context_.swapchain_extent,
         paint_context_.swapchain_is_fifo,
         paint_context_.swapchain_requested_image_count,
-        paint_context_.swapchain_present_mode, surface_unusable);
+        paint_context_.swapchain_present_mode,
+        paint_context_.swapchain_timing, surface_unusable);
     if (paint_context_.swapchain == VK_NULL_HANDLE) {
       // Failed to create the swapchain for the new Vulkan surface - destroy the
       // Vulkan surface.
@@ -1458,7 +1548,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     uint32_t& present_queue_family_out, VkFormat& image_format_out,
     VkExtent2D& image_extent_out, bool& is_fifo_out,
     uint32_t& requested_image_count_out, VkPresentModeKHR& present_mode_out,
-    bool& ui_surface_unusable_out) {
+    SwapchainTimingState& timing_state_out, bool& ui_surface_unusable_out) {
+  timing_state_out = {};
   ui_surface_unusable_out = false;
 
   const VulkanInstance::Functions& ifn =
@@ -1589,6 +1680,32 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
                  std::min(max_framebuffer_extent.height,
                           surface_capabilities.maxImageExtent.height));
   }
+
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  if (!IsZeroFGRequested() && !xe::IsZeroFGMainSurfaceActive()) {
+    const VkExtent2D original_extent = image_extent;
+    const uint32_t max_w = std::min(max_framebuffer_extent.width,
+                                    surface_capabilities.maxImageExtent.width);
+    const uint32_t max_h = std::min(max_framebuffer_extent.height,
+                                    surface_capabilities.maxImageExtent.height);
+    const int32_t scale_x = ReadIntCvarOrDefault("draw_resolution_scale_x", 1);
+    const int32_t scale_y = ReadIntCvarOrDefault("draw_resolution_scale_y", 1);
+    uint32_t chosen_divisor = 1;
+    const PresentExtent divided_extent = ComputeAndroidPresentExtent(
+        image_extent.width, image_extent.height,
+        surface_capabilities.minImageExtent.width,
+        surface_capabilities.minImageExtent.height, max_w, max_h, scale_x,
+        scale_y, cvars::vulkan_android_present_divisor, &chosen_divisor);
+    if (divided_extent.width != original_extent.width ||
+        divided_extent.height != original_extent.height) {
+      image_extent.width = divided_extent.width;
+      image_extent.height = divided_extent.height;
+      XELOGI("VulkanPresenter: Android swapchain divisor {} ({}x{} -> {}x{})",
+             chosen_divisor, original_extent.width, original_extent.height,
+             image_extent.width, image_extent.height);
+    }
+  }
+#endif
 
   // Get the surface format.
   std::vector<VkSurfaceFormatKHR> surface_formats;
@@ -1753,7 +1870,88 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     swapchain_create_info.pNext = &full_screen_exclusive_info;
   }
 #endif
+  const bool google_timing_supported =
+      vulkan_device->vkGetPastPresentationTimingGOOGLE() != nullptr;
+  bool ext_surface_supported = false;
+#ifdef VK_EXT_present_timing
+  bool ext_surface_present_at_absolute = false;
+  uint32_t ext_surface_stage_queries = 0;
+  bool surface_present_id2_supported = false;
+  if (vulkan_device->extensions().ext_EXT_present_timing &&
+      vulkan_device->properties().presentTiming &&
+      vulkan_device->HasPresentTimingExtPfns() &&
+      vulkan_device->vkGetPhysicalDeviceSurfaceCapabilities2KHR()) {
+    VkPhysicalDeviceSurfaceInfo2KHR surface_info = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};
+    surface_info.surface = surface;
+    VkSurfaceCapabilities2KHR surface_caps2 = {
+        VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR};
+    VkPresentTimingSurfaceCapabilitiesEXT timing_surface_caps = {
+        VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
+    surface_caps2.pNext = &timing_surface_caps;
+#ifdef VK_KHR_present_id2
+    VkSurfaceCapabilitiesPresentId2KHR id2_surface_caps = {
+        VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR};
+    if (vulkan_device->properties().presentId2) {
+      timing_surface_caps.pNext = &id2_surface_caps;
+    }
+#endif
+    if (vulkan_device->vkGetPhysicalDeviceSurfaceCapabilities2KHR()(
+            physical_device, &surface_info, &surface_caps2) == VK_SUCCESS) {
+      ext_surface_supported =
+          timing_surface_caps.presentTimingSupported != VK_FALSE;
+      ext_surface_present_at_absolute =
+          timing_surface_caps.presentAtAbsoluteTimeSupported != VK_FALSE;
+      ext_surface_stage_queries =
+          static_cast<uint32_t>(timing_surface_caps.presentStageQueries);
+#ifdef VK_KHR_present_id2
+      if (vulkan_device->properties().presentId2) {
+        surface_present_id2_supported =
+            id2_surface_caps.presentId2Supported != VK_FALSE;
+      }
+#endif
+    }
+  }
+#endif
+  const bool ext_stage_ready =
+#ifdef VK_EXT_present_timing
+      SelectPreferredPresentStageQueryMask(ext_surface_stage_queries) != 0u;
+#else
+      false;
+#endif
+  const bool ext_present_id2_ready =
+#ifdef VK_EXT_present_timing
+      vulkan_device->properties().presentId2 && surface_present_id2_supported;
+#else
+      false;
+#endif
+  const bool ext_presenter_ready = CanUseExtPresentTimingForPresenter(
+      IsPresentTimingExtEnabledForPresenter(),
+      vulkan_device->properties().presentTiming, ext_surface_supported,
+      vulkan_device->HasPresentTimingExtPfns(), ext_present_id2_ready,
+#ifdef VK_EXT_present_timing
+      SelectPreferredPresentStageQueryMask(ext_surface_stage_queries)
+#else
+      0u
+#endif
+  );
+  PresentTimingBackend selected_timing_backend = SelectPresentTimingBackend(
+      ext_presenter_ready, vulkan_device->properties().presentTiming,
+      ext_surface_supported && ext_stage_ready && ext_present_id2_ready,
+      vulkan_device->HasPresentTimingExtPfns(), google_timing_supported);
+
   swapchain_create_info.flags = 0;
+#ifdef VK_EXT_present_timing
+  if (selected_timing_backend == PresentTimingBackend::kExtPresentTiming) {
+    swapchain_create_info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+#ifdef VK_KHR_present_id2
+    if (vulkan_device->properties().presentId2 &&
+        surface_present_id2_supported) {
+      swapchain_create_info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+    }
+#endif
+  }
+#endif
   swapchain_create_info.surface = surface;
   swapchain_create_info.minImageCount =
       std::max(kSubmissionCount, surface_capabilities.minImageCount);
@@ -1829,7 +2027,9 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
                        VK_PRESENT_MODE_MAILBOX_KHR) != present_modes.cend()) {
     // Allowing dropping frames to reduce latency, but no tearing.
     swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-  } else if (cvars::vulkan_allow_present_mode_fifo_relaxed &&
+  } else if ((cvars::vulkan_allow_present_mode_fifo_relaxed ||
+              (IsLateSwapPresentEnabledForPresenter() && !IsZeroFGRequested() &&
+               !xe::IsZeroFGMainSurfaceActive())) &&
              std::find(present_modes.cbegin(), present_modes.cend(),
                        VK_PRESENT_MODE_FIFO_RELAXED_KHR) !=
                  present_modes.cend()) {
@@ -1845,6 +2045,25 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   VkSwapchainKHR swapchain;
   VkResult swapchain_create_result = dfn.vkCreateSwapchainKHR(
       device, &swapchain_create_info, nullptr, &swapchain);
+#ifdef VK_EXT_present_timing
+  if (swapchain_create_result != VK_SUCCESS &&
+      selected_timing_backend == PresentTimingBackend::kExtPresentTiming) {
+    XELOGW(
+        "VulkanPresenter: vkCreateSwapchainKHR failed with "
+        "VK_EXT_present_timing ({}), falling back cleanly",
+        int32_t(swapchain_create_result));
+    swapchain_create_info.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+#ifdef VK_KHR_present_id2
+    swapchain_create_info.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+#endif
+    // Per Vulkan spec, oldSwapchain is already retired after a failed call.
+    swapchain_create_info.oldSwapchain = VK_NULL_HANDLE;
+    selected_timing_backend = SelectPresentTimingBackend(
+        false, false, false, false, google_timing_supported);
+    swapchain_create_result = dfn.vkCreateSwapchainKHR(
+        device, &swapchain_create_info, nullptr, &swapchain);
+  }
+#endif
   if (swapchain_create_result != VK_SUCCESS) {
     XELOGE(
         "VulkanPresenter: Failed to create a swapchain (VkResult {}, "
@@ -1859,16 +2078,80 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
         swapchain_create_info.minImageCount);
     return VK_NULL_HANDLE;
   }
+  timing_state_out.backend = selected_timing_backend;
+#ifdef VK_EXT_present_timing
+  if (selected_timing_backend == PresentTimingBackend::kExtPresentTiming) {
+    timing_state_out.stage_query_mask =
+        SelectPreferredPresentStageQueryMask(ext_surface_stage_queries);
+    timing_state_out.target_stage =
+        SelectTargetTimePresentStage(ext_surface_stage_queries);
+    timing_state_out.present_at_absolute_time =
+        vulkan_device->properties().presentAtAbsoluteTime &&
+        ext_surface_present_at_absolute;
+    timing_state_out.use_present_id2 =
+        vulkan_device->properties().presentId2 && surface_present_id2_supported;
+    timing_state_out.use_present_id1 = false;
+    const VkResult queue_size_result =
+        vulkan_device->vkSetSwapchainPresentTimingQueueSizeEXT()(
+            device, swapchain, kPresentTimingQueueSize);
+    if (queue_size_result != VK_SUCCESS ||
+        timing_state_out.stage_query_mask == 0 ||
+        !timing_state_out.use_present_id2 ||
+        !QueryExtSwapchainTimingMetadata(vulkan_device, swapchain,
+                                         timing_state_out) ||
+        !TimeDomainMatchesSteadyClock(timing_state_out.time_domain)) {
+      XELOGW(
+          "VulkanPresenter: VK_EXT_present_timing swapchain setup incomplete "
+          "(queue_size_result={} mono={} id2={}), recreating swapchain without "
+          "PRESENT_TIMING_BIT_EXT",
+          int32_t(queue_size_result),
+          TimeDomainMatchesSteadyClock(timing_state_out.time_domain),
+          timing_state_out.use_present_id2);
+      timing_state_out = {};
+      const PresentTimingBackend fallback_backend = SelectPresentTimingBackend(
+          false, false, false, false, google_timing_supported);
+      // Never reuse a swapchain created with PRESENT_TIMING_BIT_EXT under
+      // VK_GOOGLE_display_timing; recreate it cleanly without the EXT bits.
+      swapchain_create_info.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+#ifdef VK_KHR_present_id2
+      swapchain_create_info.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+#endif
+      swapchain_create_info.oldSwapchain = swapchain;
+      VkSwapchainKHR fallback_swapchain = VK_NULL_HANDLE;
+      const VkResult fallback_result = dfn.vkCreateSwapchainKHR(
+          device, &swapchain_create_info, nullptr, &fallback_swapchain);
+      dfn.vkDestroySwapchainKHR(device, swapchain, nullptr);
+      if (fallback_result != VK_SUCCESS) {
+        XELOGE(
+            "VulkanPresenter: Failed to recreate fallback swapchain "
+            "(VkResult {})",
+            int32_t(fallback_result));
+        return VK_NULL_HANDLE;
+      }
+      swapchain = fallback_swapchain;
+      timing_state_out.backend = fallback_backend;
+    }
+  }
+#endif
+  if (timing_state_out.backend == PresentTimingBackend::kGoogleDisplayTiming &&
+      vulkan_device->vkGetRefreshCycleDurationGOOGLE()) {
+    VkRefreshCycleDurationGOOGLE refresh = {};
+    if (vulkan_device->vkGetRefreshCycleDurationGOOGLE()(
+            device, swapchain, &refresh) == VK_SUCCESS) {
+      timing_state_out.refresh_duration_ns = refresh.refreshDuration;
+    }
+  }
   requested_image_count_out = swapchain_create_info.minImageCount;
   present_mode_out = swapchain_create_info.presentMode;
   XELOGI(
       "VulkanPresenter: Created {}x{} swapchain with format {}, color space "
-      "{}, presentation mode {}",
+      "{}, presentation mode {}, timing_backend={}",
       swapchain_create_info.imageExtent.width,
       swapchain_create_info.imageExtent.height,
       uint32_t(swapchain_create_info.imageFormat),
       uint32_t(swapchain_create_info.imageColorSpace),
-      uint32_t(swapchain_create_info.presentMode));
+      uint32_t(swapchain_create_info.presentMode),
+      uint32_t(timing_state_out.backend));
 
   present_queue_family_out = queue_family_index_present;
   image_format_out = swapchain_create_info.imageFormat;
@@ -1907,6 +2190,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
   // The old swapchain must be destroyed externally.
   VkSwapchainKHR old_swapchain = swapchain;
   swapchain = nullptr;
+  swapchain_timing = {};
   return old_swapchain;
 }
 
@@ -2157,53 +2441,188 @@ void VulkanPresenter::RetireSwapchainForMainSurfaceAuthority() {
   zerofg_independent_presenter_->MainSurfaceReleasedByA();
 }
 
+#ifdef VK_EXT_present_timing
+bool VulkanPresenter::PaintContext::QueryExtSwapchainTimingMetadata(
+    const VulkanDevice* vulkan_device, VkSwapchainKHR swapchain,
+    SwapchainTimingState& state) {
+  if (!vulkan_device || !vulkan_device->HasPresentTimingExtPfns() ||
+      swapchain == VK_NULL_HANDLE) {
+    return false;
+  }
+  const VkDevice device = vulkan_device->device();
+  VkSwapchainTimingPropertiesEXT timing_props = {
+      VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT};
+  uint64_t timing_counter = state.timing_properties_counter;
+  if (vulkan_device->vkGetSwapchainTimingPropertiesEXT()(
+          device, swapchain, &timing_props, &timing_counter) == VK_SUCCESS) {
+    state.timing_properties_counter = timing_counter;
+    if (timing_props.refreshDuration) {
+      state.refresh_duration_ns = timing_props.refreshDuration;
+    }
+  }
+  VkSwapchainTimeDomainPropertiesEXT domain_props = {
+      VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT};
+  uint64_t domains_counter = state.time_domains_counter;
+  VkResult domain_result =
+      vulkan_device->vkGetSwapchainTimeDomainPropertiesEXT()(
+          device, swapchain, &domain_props, &domains_counter);
+  if ((domain_result != VK_SUCCESS && domain_result != VK_INCOMPLETE) ||
+      domain_props.timeDomainCount == 0) {
+    return false;
+  }
+  std::vector<VkTimeDomainKHR> domains(domain_props.timeDomainCount);
+  std::vector<uint64_t> domain_ids(domain_props.timeDomainCount);
+  domain_props.pTimeDomains = domains.data();
+  domain_props.pTimeDomainIds = domain_ids.data();
+  domain_result = vulkan_device->vkGetSwapchainTimeDomainPropertiesEXT()(
+      device, swapchain, &domain_props, &domains_counter);
+  if (domain_result != VK_SUCCESS && domain_result != VK_INCOMPLETE) {
+    return false;
+  }
+  const size_t count =
+      std::min<size_t>(domain_props.timeDomainCount, domains.size());
+  const SelectedTimeDomain selected =
+      SelectPreferredVkTimeDomain(domains.data(), domain_ids.data(), count);
+  if (!TimeDomainMatchesSteadyClock(selected)) {
+    return false;
+  }
+  state.time_domains_counter = domains_counter;
+  state.time_domain = selected;
+  return true;
+}
+#endif
+
+void VulkanPresenter::RefreshSwapchainTimingMetadata() {
+#ifdef VK_EXT_present_timing
+  if (paint_context_.swapchain == VK_NULL_HANDLE ||
+      paint_context_.swapchain_timing.backend !=
+          PresentTimingBackend::kExtPresentTiming) {
+    return;
+  }
+  if (!PaintContext::QueryExtSwapchainTimingMetadata(
+          vulkan_device_, paint_context_.swapchain,
+          paint_context_.swapchain_timing)) {
+    // Do not fall back to VK_GOOGLE_display_timing on an active swapchain that
+    // was created with VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT.
+    paint_context_.swapchain_timing = {};
+    paint_context_.swapchain_timing.backend = PresentTimingBackend::kNone;
+  }
+#endif
+}
+
 void VulkanPresenter::PollNativeLatency() {
 #if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
-  const PFN_vkGetPastPresentationTimingGOOGLE get_past_timing =
-      vulkan_device_->vkGetPastPresentationTimingGOOGLE();
-  if (!get_past_timing || !native_latency_present_id_ ||
+  const PresentTimingBackend backend = paint_context_.swapchain_timing.backend;
+  if (backend == PresentTimingBackend::kNone || !native_latency_present_id_ ||
       paint_context_.swapchain == VK_NULL_HANDLE) {
     return;
   }
-  // Android hands back the oldest timings first and forgets them once read;
-  // more than this many come back on the next present.
-  std::array<VkPastPresentationTimingGOOGLE, 16> timings;
-  uint32_t count = uint32_t(timings.size());
-  const VkResult result =
-      get_past_timing(vulkan_device_->device(), paint_context_.swapchain,
-                      &count, timings.data());
-  const uint64_t observation_ns = GetZeroFGMonotonicTimeNs();
-  if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
-    // A query fault invalidates this observation batch, just as on B.
-    ++native_latency_invalid_samples_;
-    return;
-  }
-  for (uint32_t i = 0; i < count; ++i) {
+  const auto process_past_timing = [this](uint64_t present_id,
+                                          uint64_t actual_present_time_ns,
+                                          uint64_t observation_ns,
+                                          bool is_64bit_id) {
     // Repaints of the same Real are untagged. Only tagged Reals enter the
     // measurement; a default ID zero is not an unmatched tagged Real.
-    if (!timings[i].presentID) continue;
-    bool matched = false;
-    for (NativeLatencyRecord& record : native_latency_records_) {
-      if (record.present_id && record.present_id == timings[i].presentID) {
-        matched = true;
-        if (record.source_id && record.issue_ns &&
-            timings[i].actualPresentTime > record.issue_ns &&
-            timings[i].actualPresentTime <= observation_ns) {
-          if (native_latency_samples_ns_.size() < kNativeLatencySampleLimit) {
-            native_latency_samples_ns_.push_back(timings[i].actualPresentTime -
-                                                 record.issue_ns);
-          } else {
-            ++native_latency_overflow_samples_;
-          }
-        } else {
-          ++native_latency_invalid_samples_;
-        }
-        record = {};
-        break;
+    if (!present_id) return;
+    const NativeLatencyPollResult poll_result =
+        MatchAndRetireNativeLatencyRecord(
+            native_latency_records_.data(), native_latency_records_.size(),
+            present_id, actual_present_time_ns, observation_ns, is_64bit_id);
+    if (!poll_result.matched) {
+      ++native_latency_unmatched_timings_;
+      return;
+    }
+    if (poll_result.sample_valid) {
+      if (native_latency_samples_ns_.size() < kNativeLatencySampleLimit) {
+        native_latency_samples_ns_.push_back(poll_result.latency_ns);
+      } else {
+        ++native_latency_overflow_samples_;
+      }
+    } else {
+      ++native_latency_invalid_samples_;
+    }
+  };
+#ifdef VK_EXT_present_timing
+  if (backend == PresentTimingBackend::kExtPresentTiming) {
+    const PFN_vkGetPastPresentationTimingEXT get_past_ext =
+        vulkan_device_->vkGetPastPresentationTimingEXT();
+    if (!get_past_ext) {
+      return;
+    }
+    std::array<std::array<VkPresentStageTimeEXT, 4>, 16> stage_storage = {};
+    std::array<VkPastPresentationTimingEXT, 16> ext_timings = {};
+    for (size_t i = 0; i < ext_timings.size(); ++i) {
+      ext_timings[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+      ext_timings[i].presentStageCount = uint32_t(stage_storage[i].size());
+      ext_timings[i].pPresentStages = stage_storage[i].data();
+    }
+    VkPastPresentationTimingInfoEXT query_info = {
+        VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT};
+    // Request strictly complete, in-order results (never partial reports).
+    query_info.flags = 0;
+    query_info.swapchain = paint_context_.swapchain;
+    VkPastPresentationTimingPropertiesEXT past_props = {
+        VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT};
+    past_props.presentationTimingCount = uint32_t(ext_timings.size());
+    past_props.pPresentationTimings = ext_timings.data();
+    const VkResult result =
+        get_past_ext(vulkan_device_->device(), &query_info, &past_props);
+    const uint64_t observation_ns = GetZeroFGMonotonicTimeNs();
+    const bool queue_full = result == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT;
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE && !queue_full) {
+      ++native_latency_invalid_samples_;
+      return;
+    }
+    if (ShouldRefreshSwapchainTimingMetadata(
+            paint_context_.swapchain_timing.timing_properties_counter,
+            past_props.timingPropertiesCounter,
+            paint_context_.swapchain_timing.time_domains_counter,
+            past_props.timeDomainsCounter, queue_full)) {
+      RefreshSwapchainTimingMetadata();
+    }
+    if (paint_context_.swapchain_timing.backend !=
+        PresentTimingBackend::kExtPresentTiming) {
+      return;
+    }
+    const uint32_t count =
+        std::min(past_props.presentationTimingCount,
+                 uint32_t(ext_timings.size()));
+    for (uint32_t i = 0; i < count; ++i) {
+      const UnifiedPastPresentationTiming conv =
+          ConvertVkPastPresentationTimingEXT(
+              ext_timings[i],
+              paint_context_.swapchain_timing.refresh_duration_ns);
+      if (IsCompleteMonotonicPastPresentationTiming(
+              conv, paint_context_.swapchain_timing.time_domain)) {
+        process_past_timing(conv.present_id, conv.actual_present_time_ns,
+                            observation_ns, /*is_64bit_id=*/true);
       }
     }
-    if (!matched) {
-      ++native_latency_unmatched_timings_;
+  } else
+#endif
+  {
+    const PFN_vkGetPastPresentationTimingGOOGLE get_past_timing =
+        vulkan_device_->vkGetPastPresentationTimingGOOGLE();
+    if (!get_past_timing) {
+      return;
+    }
+    // Android hands back the oldest timings first and forgets them once read;
+    // more than this many come back on the next present.
+    std::array<VkPastPresentationTimingGOOGLE, 16> timings;
+    uint32_t count = uint32_t(timings.size());
+    const VkResult result =
+        get_past_timing(vulkan_device_->device(), paint_context_.swapchain,
+                        &count, timings.data());
+    const uint64_t observation_ns = GetZeroFGMonotonicTimeNs();
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+      // A query fault invalidates this observation batch, just as on B.
+      ++native_latency_invalid_samples_;
+      return;
+    }
+    count = std::min(count, uint32_t(timings.size()));
+    for (uint32_t i = 0; i < count; ++i) {
+      process_past_timing(timings[i].presentID, timings[i].actualPresentTime,
+                          observation_ns, /*is_64bit_id=*/false);
     }
   }
   const uint64_t now_ns = GetZeroFGMonotonicTimeNs();
@@ -3119,6 +3538,16 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
   VkPresentTimeGOOGLE native_present_time = {};
   VkPresentTimesInfoGOOGLE native_present_times = {
       VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+#ifdef VK_EXT_present_timing
+  VkPresentTimingInfoEXT native_ext_timing = {
+      VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT};
+  VkPresentTimingsInfoEXT native_ext_timings = {
+      VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT};
+  uint64_t native_present_id_64 = 0;
+#ifdef VK_KHR_present_id2
+  VkPresentId2KHR native_present_id2 = {VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR};
+#endif
+#endif
   const SourcePublicationTelemetry& painted_source =
       guest_output_properties.source_publication;
   if (native_latency_swapchain_ != paint_context_.swapchain) {
@@ -3131,30 +3560,94 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
     native_latency_overflow_samples_ = 0;
     native_latency_unmatched_timings_ = 0;
     native_latency_overwritten_records_ = 0;
+    native_last_present_ns_ = 0;
   }
-  if (vulkan_device_->vkGetPastPresentationTimingGOOGLE() &&
+  const bool zerofg_active =
+      IsGuestOutputPresentationBackendActive() ||
+      xe::IsZeroFGMainSurfaceActive();
+  const bool late_swap_enabled = IsLateSwapPresentEnabledForPresenter();
+  const uint64_t present_now_ns = GetZeroFGMonotonicTimeNs();
+  const uint64_t refresh_ns =
+      paint_context_.swapchain_timing.refresh_duration_ns;
+  const uint64_t scheduled_target_ns =
+      (native_last_present_ns_ && refresh_ns)
+          ? (native_last_present_ns_ + refresh_ns)
+          : 0;
+  const LateSwapDecision late_swap = EvaluateLateSwapPresent(
+      present_now_ns, scheduled_target_ns, refresh_ns, zerofg_active,
+      late_swap_enabled);
+  const bool can_use_absolute_target =
+      (paint_context_.swapchain_timing.backend ==
+       PresentTimingBackend::kGoogleDisplayTiming) ||
+      (paint_context_.swapchain_timing.backend ==
+           PresentTimingBackend::kExtPresentTiming &&
+       paint_context_.swapchain_timing.present_at_absolute_time &&
+       TimeDomainMatchesSteadyClock(
+           paint_context_.swapchain_timing.time_domain));
+  // Native FIFO path has no VSync-lattice quantizer (unlike ZeroFG's
+  // QuantizeToVsync): sending an unquantized future desiredPresentTime
+  // (native_last_present_ns_ + refresh_ns) makes SurfaceFlinger retain early
+  // frames across VSync boundaries and drop them when a later overdue frame
+  // submits desiredPresentTime == 0. Keep native presentation ASAP (0) while
+  // preserving presentID telemetry and CommandProcessor throttle late-swap.
+  const uint64_t effective_target_time_ns = ResolveNativePresentTargetTimeNs(
+      late_swap, paint_context_.swapchain_is_fifo, can_use_absolute_target,
+      /*target_is_vsync_quantized=*/false);
+
+  const bool want_latency_tag =
+      paint_context_.swapchain_timing.backend != PresentTimingBackend::kNone &&
       guest_output_image && painted_source.issue_time_ns &&
       painted_source.source_id &&
-      painted_source.source_id != native_latency_last_source_id_) {
-    native_latency_last_source_id_ = painted_source.source_id;
-    if (!++native_latency_present_id_) {
-      ++native_latency_present_id_;
+      painted_source.source_id != native_latency_last_source_id_;
+  const PresentInfoTimingChain timing_chain = SelectPresentInfoTimingChain(
+      paint_context_.swapchain_timing.backend, want_latency_tag);
+  uint64_t candidate_present_id = 0;
+  uint64_t record_present_id = 0;
+  if (timing_chain != PresentInfoTimingChain::kNone) {
+    candidate_present_id = native_latency_present_id_ + 1;
+    if (!candidate_present_id) {
+      ++candidate_present_id;
     }
-    native_present_time.presentID = native_latency_present_id_;
-    native_present_times.swapchainCount = 1;
-    native_present_times.pTimes = &native_present_time;
-    present_info.pNext = &native_present_times;
-    if (native_latency_records_[native_latency_record_next_].present_id) {
-      ++native_latency_overwritten_records_;
+#ifdef VK_EXT_present_timing
+    if (timing_chain == PresentInfoTimingChain::kExtOnly) {
+      native_ext_timing.flags = 0;
+      native_ext_timing.targetTime = effective_target_time_ns;
+      native_ext_timing.timeDomainId =
+          paint_context_.swapchain_timing.time_domain.time_domain_id;
+      native_ext_timing.presentStageQueries =
+          paint_context_.swapchain_timing.stage_query_mask;
+      native_ext_timing.targetTimeDomainPresentStage =
+          effective_target_time_ns
+              ? paint_context_.swapchain_timing.target_stage
+              : 0u;
+      native_ext_timings.swapchainCount = 1;
+      native_ext_timings.pTimingInfos = &native_ext_timing;
+      native_present_id_64 = candidate_present_id;
+      record_present_id = candidate_present_id;
+#ifdef VK_KHR_present_id2
+      if (paint_context_.swapchain_timing.use_present_id2) {
+        native_present_id2.swapchainCount = 1;
+        native_present_id2.pPresentIds = &native_present_id_64;
+        native_ext_timings.pNext = &native_present_id2;
+      }
+#endif
+      present_info.pNext = &native_ext_timings;
+    } else
+#endif
+    if (timing_chain == PresentInfoTimingChain::kGoogleOnly) {
+      const uint32_t google_present_id =
+          NormalizeGooglePresentId32(candidate_present_id);
+      native_present_time.presentID = google_present_id;
+      native_present_time.desiredPresentTime = effective_target_time_ns;
+      native_present_times.swapchainCount = 1;
+      native_present_times.pTimes = &native_present_time;
+      record_present_id = uint64_t(google_present_id);
+      present_info.pNext = &native_present_times;
     }
-    native_latency_records_[native_latency_record_next_] = {
-        native_latency_present_id_, painted_source.source_id,
-        painted_source.issue_time_ns};
-    native_latency_record_next_ =
-        (native_latency_record_next_ + 1) % kNativeLatencyRecordCount;
   }
 #endif
   VkResult present_result;
+  bool retried_without_pnext = false;
   {
     const uint64_t present_queue_lock_begin_ns =
         cvars::vulkan_completion_wait_telemetry ? GetZeroFGMonotonicTimeNs()
@@ -3171,13 +3664,41 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
                                                 : 0;
     present_result =
         dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+#ifdef VK_EXT_present_timing
+    if (present_result == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) {
+      PollNativeLatency();
+      RefreshSwapchainTimingMetadata();
+      present_info.pNext = nullptr;
+      retried_without_pnext = true;
+      present_result =
+          dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+    }
+#endif
     if (cvars::vulkan_completion_wait_telemetry) {
       RecordNativePresentHostOperation(native_present_host_telemetry_.present,
                                        GetZeroFGMonotonicTimeNs() -
                                            present_begin_ns);
     }
   }
-  if (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) {
+  const bool present_succeeded =
+      present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR;
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  if (ShouldEnqueueTimingRecord(timing_chain, present_succeeded,
+                                retried_without_pnext)) {
+    native_latency_last_source_id_ = painted_source.source_id;
+    native_latency_present_id_ = candidate_present_id;
+    if (native_latency_records_[native_latency_record_next_].present_id) {
+      ++native_latency_overwritten_records_;
+    }
+    native_latency_records_[native_latency_record_next_] = {
+        record_present_id, painted_source.source_id,
+        painted_source.issue_time_ns};
+    native_latency_record_next_ =
+        (native_latency_record_next_ + 1) % kNativeLatencyRecordCount;
+  }
+#endif
+  if (present_succeeded) {
+    native_last_present_ns_ = GetZeroFGMonotonicTimeNs();
     PollNativeLatency();
   }
   if (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) {
@@ -3317,6 +3838,8 @@ bool VulkanPresenter::EnsureZeroFGSessionForMode() {
 }
 
 bool VulkanPresenter::InitializeSurfaceIndependent() {
+  xe::SetAndroidComputeHeadroomEnabled(cvars::vulkan_auto_vrs_headroom);
+  xe::PollAndroidAutoVrsHeadroomProperty();
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   {

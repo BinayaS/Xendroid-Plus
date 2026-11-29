@@ -1200,16 +1200,106 @@ void VulkanCommandProcessor::WaitUntilGpuIdleForBench() {
 }
 
 bool VulkanCommandProcessor::Save(ByteStream* stream) {
-  if (!render_target_cache_ || !AwaitAllQueueOperationsCompletion() ||
-      device_lost_ || !CommandProcessor::Save(stream) ||
-      !BeginSubmission(false)) {
+  if (!stream || !render_target_cache_ || !AwaitAllQueueOperationsCompletion() ||
+      device_lost_) {
     return false;
   }
+  DrainSubmitWorker();
+  DrainCompletedUmaReadbacks(GetCompletedSubmission());
+
+  if (!CommandProcessor::Save(stream) || !BeginSubmission(false)) {
+    return false;
+  }
+
+  // Ensure every GPU-written UMA resolve still resident only in shared_memory_
+  // (including unread ranges skipped by readback_resolve_uma_read_watch and any
+  // late #163 queue entries) is host-visible and flushed to guest RAM before
+  // Memory::Save() snapshots physical RAM.
+  const bool flush_uma_to_guest_ram =
+      shared_memory_ && shared_memory_->IsHostMapped() && texture_cache_ &&
+      !texture_cache_->IsDrawResolutionScaled();
+  bool has_unflushed_uma = !pending_uma_readbacks_.empty();
+  if (flush_uma_to_guest_ram && !has_unflushed_uma) {
+    for (const auto& entry : uma_readback_last_write_) {
+      const auto copied_it = uma_readback_last_copied_.find(entry.first);
+      const uint64_t copied =
+          copied_it != uma_readback_last_copied_.end() ? copied_it->second : 0;
+      if (entry.second > copied) {
+        has_unflushed_uma = true;
+        break;
+      }
+    }
+  }
+  if (flush_uma_to_guest_ram && has_unflushed_uma) {
+    PushBufferMemoryBarrier(
+        shared_memory_->buffer(), 0, VK_WHOLE_SIZE,
+        guest_shader_pipeline_stages_ | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_HOST_READ_BIT, VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED, false);
+    SubmitBarriers(true);
+  }
+
   const bool recorded = render_target_cache_->BeginCheckpointEdramReadback();
   // Also submits any partially recorded dump and drains the async submit worker.
   if (!AwaitAllQueueOperationsCompletion() || device_lost_) {
+    render_target_cache_->EndEdramSnapshotReadback();
     return false;
   }
+  DrainSubmitWorker();
+  DrainCompletedUmaReadbacks(GetCompletedSubmission());
+  if (flush_uma_to_guest_ram && has_unflushed_uma) {
+    constexpr uint32_t kPageBytes = 4096;
+    for (const auto& entry : uma_readback_last_write_) {
+      const auto copied_it = uma_readback_last_copied_.find(entry.first);
+      const uint64_t copied =
+          copied_it != uma_readback_last_copied_.end() ? copied_it->second : 0;
+      if (entry.second <= copied) {
+        continue;
+      }
+      const uint32_t address = uint32_t(entry.first >> 32);
+      const uint32_t length = uint32_t(entry.first);
+      if (!length || !IsResolveDestinationResident(address, length)) {
+        continue;
+      }
+      // Copy strictly 4 KiB pages currently marked GPU-written so any CPU-owned
+      // pages sharing the resolve region are never clobbered.
+      uint32_t pos = address;
+      const uint32_t end = address + length;
+      uint32_t run_start = 0;
+      uint32_t run_length = 0;
+      while (pos < end) {
+        const uint32_t page_end =
+            std::min(end, (pos + kPageBytes) & ~(kPageBytes - 1));
+        const uint32_t chunk_len = page_end - pos;
+        if (shared_memory_->IsRangeGpuWritten(pos, chunk_len)) {
+          if (!run_length) {
+            run_start = pos;
+          }
+          run_length += chunk_len;
+        } else if (run_length) {
+          shared_memory_->ReadHostMapped(run_start, run_length,
+                                         memory_->TranslatePhysical(run_start));
+          shared_memory_->NoteGuestCopy(
+              run_start, run_length,
+              SharedMemory::GuestCopySource::kResolveReadback);
+          run_length = 0;
+        }
+        pos = page_end;
+      }
+      if (run_length) {
+        shared_memory_->ReadHostMapped(run_start, run_length,
+                                       memory_->TranslatePhysical(run_start));
+        shared_memory_->NoteGuestCopy(
+            run_start, run_length,
+            SharedMemory::GuestCopySource::kResolveReadback);
+      }
+      uma_readback_last_copied_[entry.first] = entry.second;
+    }
+  }
+
   const void* snapshot =
       recorded ? render_target_cache_->MapEdramSnapshotReadback() : nullptr;
   if (!snapshot) {
@@ -1267,9 +1357,32 @@ bool VulkanCommandProcessor::Restore(ByteStream* stream) {
       device_lost_) {
     return false;
   }
+  DrainSubmitWorker();
   FlushClearCachesNow();
+  frame_open_ = false;
+  // Clear #163 deferred UMA readbacks and read-watch tracking while preserving
+  // resolve_read_callback_ and resolve_read_pages_ allocation so subsequent
+  // post-restore frames keep read-watching cleanly across 20x restores.
+  if (resolve_read_pages_) {
+    const uint32_t word_count = (SharedMemory::kBufferSize >> 12) / 64;
+    for (uint32_t i = 0; i < word_count; ++i) {
+      resolve_read_pages_[i].store(0, std::memory_order_relaxed);
+    }
+  }
+  resolve_armed_keys_.clear();
+  resolve_armed_key_order_.clear();
+  pending_uma_readbacks_.Clear();
+  uma_readback_last_write_.clear();
+  uma_readback_last_copied_.clear();
+  uma_readback_last_read_frame_.clear();
+  uma_readbacks_in_submission_ = false;
+  ResetMemexportPages();
   sysconst_dirty_tracker_.InvalidateAll();
   sysconst_memo_.valid = false;
+  current_samplers_fetch_up_to_date_vertex_ = 0;
+  current_samplers_fetch_up_to_date_pixel_ = 0;
+  pixel_spec_cache_.fetch_up_to_date = 0;
+  fetch_constants_decode_needed_ = UINT32_MAX;
   if (pipeline_cache_) {
     pipeline_cache_->InvalidateShaderLoadWatchCache();
   }
@@ -1299,9 +1412,11 @@ void VulkanCommandProcessor::InvalidateGpuMemory() {
   if (pipeline_cache_) {
     pipeline_cache_->InvalidateShaderLoadWatchCache();
   }
-  // No watch fires for this, so the resolve-to-texture store tracking would
-  // keep images that the reloaded guest memory no longer matches.
+  // No watch fires for wholesale guest RAM replacement, so drop XXH3 content
+  // hashes, mark any surviving textures outdated, and clear resolve-to-texture
+  // store tracking so stale images/hashes cannot survive post-restore.
   if (texture_cache_) {
+    texture_cache_->InvalidateAllTextureHashesAndData();
     texture_cache_->InvalidateResolveStoreTracking();
   }
 }
@@ -13342,6 +13457,44 @@ void VulkanCommandProcessor::FlushClearCachesNow() {
   ClearTransientDescriptorPools();
 
   uniform_buffer_pool_->ClearCache();
+  // MANDATORY: uniform_buffer_pool_->ClearCache() destroyed every VulkanPage
+  // (vkDestroyBuffer + vkFreeMemory). Reset cached constant buffer handles, BDA
+  // GPU addresses, float maps, descriptor set bindings, and descriptor buffer
+  // rings immediately so a mid-frame FlushClearCachesNow() (e.g. XSAV Restore)
+  // can never dereference freed VkBuffer/BDA pointers or leak ring headroom.
+  current_constant_buffers_up_to_date_ = 0;
+  std::memset(current_constant_buffer_infos_, 0,
+              sizeof(current_constant_buffer_infos_));
+  std::memset(current_constant_buffer_addresses_, 0,
+              sizeof(current_constant_buffer_addresses_));
+  std::memset(current_float_constant_map_vertex_, 0,
+              sizeof(current_float_constant_map_vertex_));
+  std::memset(current_float_constant_map_pixel_, 0,
+              sizeof(current_float_constant_map_pixel_));
+  std::memset(current_graphics_descriptor_sets_, 0,
+              sizeof(current_graphics_descriptor_sets_));
+  current_graphics_descriptor_sets_
+      [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] =
+          shared_memory_and_edram_descriptor_set_;
+  current_graphics_descriptor_set_values_up_to_date_ =
+      UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram;
+  current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+  constants_descriptor_set_valid_ = false;
+  if (use_descriptor_buffer_) {
+    // Reset() preserves initialized_, capacity_, alignment_, and
+    // reserved_prefix_ (keeping immutable Set 0 at Buffer 0 offset 0 intact).
+    descriptor_buffer_resource_.ring.Reset();
+    descriptor_buffer_sampler_.ring.Reset();
+    descriptor_buffers_bound_in_submission_ = false;
+    current_dbuf_set_offsets_
+        [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = 0;
+    current_dbuf_set_valid_
+        [SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = true;
+    for (uint32_t s = 1; s < SpirvShaderTranslator::kDescriptorSetCount; ++s) {
+      current_dbuf_set_offsets_[s] = 0;
+      current_dbuf_set_valid_[s] = false;
+    }
+  }
 
   texture_cache_->ClearCache();
 

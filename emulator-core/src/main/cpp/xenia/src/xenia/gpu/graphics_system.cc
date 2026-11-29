@@ -623,6 +623,9 @@ void GraphicsSystem::RebindHostThreadHandle() {
 }
 
 bool GraphicsSystem::Save(ByteStream* stream) {
+  if (!stream || !command_processor_) {
+    return false;
+  }
   stream->Write<uint32_t>(interrupt_callback_);
   stream->Write<uint32_t>(interrupt_callback_data_);
   stream->Write<uint32_t>(scaled_aspect_x_);
@@ -632,6 +635,11 @@ bool GraphicsSystem::Save(ByteStream* stream) {
 }
 
 bool GraphicsSystem::Restore(ByteStream* stream) {
+  if (!stream || !command_processor_ ||
+      stream->offset() > stream->data_length() ||
+      stream->data_length() - stream->offset() < 4 * sizeof(uint32_t)) {
+    return false;
+  }
   interrupt_callback_ = stream->Read<uint32_t>();
   interrupt_callback_data_ = stream->Read<uint32_t>();
   scaled_aspect_x_ = stream->Read<uint32_t>();

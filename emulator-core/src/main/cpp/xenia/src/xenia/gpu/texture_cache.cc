@@ -1014,6 +1014,25 @@ void TextureCache::Texture::MarkOutdated(
     bool mark_mips) {
   assert_true(global_lock.owns_lock());
   SharedMemory& shared_memory = texture_cache().shared_memory();
+  if (subresource_count_) {
+    for (uint32_t index = 0; index < subresource_count_; ++index) {
+      const bool is_base = index < subresource_layers_;
+      if ((is_base && mark_base) || (!is_base && mark_mips)) {
+        outdated_subresources_ |= uint64_t(1) << index;
+        if (subresource_watch_handles_[index]) {
+          shared_memory.UnwatchMemoryRange(subresource_watch_handles_[index]);
+          subresource_watch_handles_[index] = nullptr;
+        }
+      }
+    }
+    if (mark_base && GetGuestBaseSize() != 0) {
+      base_outdated_ = true;
+    }
+    if (mark_mips && GetGuestMipsSize() != 0) {
+      mips_outdated_ = true;
+    }
+    return;
+  }
   if (mark_base && GetGuestBaseSize() != 0) {
     base_outdated_ = true;
     if (base_watch_handle_) {
@@ -1114,6 +1133,13 @@ void TextureCache::WatchCallback(const global_unique_lock_type& global_lock,
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
   submission_gpu_write_seqs_.clear();
+  resolved_ranges_.fill({});
+  resolved_ranges_next_ = 0;
+  if (scaled_resolve_pages_) {
+    std::memset(scaled_resolve_pages_.get(), 0,
+                sizeof(uint32_t) * (SharedMemory::kBufferSize >> (12 + 5)));
+    std::memset(scaled_resolve_pages_l2_, 0, sizeof(scaled_resolve_pages_l2_));
+  }
   for (TextureFindMemoEntry& entry : texture_find_memo_) {
     entry.texture = nullptr;
   }
@@ -1121,6 +1147,28 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
   chain_max_levels_.clear();
   textures_.clear();
   COUNT_profile_set("gpu/texture_cache/textures", 0);
+}
+
+void TextureCache::InvalidateAllTextureHashesAndData() {
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    submission_gpu_write_seqs_.clear();
+    resolved_ranges_.fill({});
+    resolved_ranges_next_ = 0;
+    if (scaled_resolve_pages_) {
+      std::memset(scaled_resolve_pages_.get(), 0,
+                  sizeof(uint32_t) * (SharedMemory::kBufferSize >> (12 + 5)));
+      std::memset(scaled_resolve_pages_l2_, 0,
+                  sizeof(scaled_resolve_pages_l2_));
+    }
+    for (auto& entry : textures_) {
+      Texture& texture = *entry.second;
+      texture.ClearLoadedHashes(global_lock, true, true, true);
+      texture.MarkOutdated(global_lock, true, true);
+    }
+    texture_became_outdated_.store(true, std::memory_order_release);
+  }
+  ResetTextureBindings(false);
 }
 
 uint32_t TextureCache::GetTextureFindMemoIndex(const TextureKey& key) {

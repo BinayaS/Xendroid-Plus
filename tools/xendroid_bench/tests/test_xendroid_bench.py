@@ -1086,6 +1086,15 @@ class XendroidBenchTests(unittest.TestCase):
                     arms_spec="a:x=0;b:x=1", out_dir=out_dir, max_start_gpu0_c=40.0,
                 )
 
+    def test_adb_device_exposes_adb_and_adb_bin_alias(self) -> None:
+        dev = adb_utils.AdbDevice(serial="192.168.1.10:5555", adb_bin="/custom/adb")
+        self.assertEqual(dev.adb, "/custom/adb")
+        self.assertEqual(dev.adb_bin, "/custom/adb")
+        self.assertEqual(dev.prefix, ["/custom/adb", "-s", "192.168.1.10:5555"])
+        dev.adb_bin = "/other/adb"
+        self.assertEqual(dev.adb, "/other/adb")
+        self.assertEqual(dev.prefix, ["/other/adb", "-s", "192.168.1.10:5555"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -265,6 +265,10 @@ void SharedMemory::InvalidateAllPages() {
   unwatched_page_count_ = 0;
   unwatch_decay_counter_ = 0;
   subpage_tracker_.InvalidateAll();
+  // Monotonically advance gpu_write_seq_log_ over all 512 MiB (never Reset!)
+  // so any pre-restore Texture::load_gpu_write_seq_ observes a full-range write
+  // and cannot skip reload via XXH3 hash comparison across repeated restores.
+  gpu_write_seq_log_.RecordWrite(0, kBufferSize);
 
   // Mark all chunks dirty so the next copy refreshes everything.
   dirty_blocks_ = 0xFFFFFFFF;
@@ -387,6 +391,10 @@ void SharedMemory::ClearCache() {
     delete[] pool;
   }
   watch_range_pools_.clear();
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    std::fill(texture_watched_pages_.begin(), texture_watched_pages_.end(), 0);
+  }
   SetSystemPageBlocksValidWithGpuDataWritten();
 }
 

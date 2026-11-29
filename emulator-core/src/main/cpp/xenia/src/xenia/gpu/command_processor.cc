@@ -1982,6 +1982,14 @@ bool CommandProcessor::Save(ByteStream* stream) {
 
 bool CommandProcessor::Restore(ByteStream* stream) {
   assert_true(paused_);
+  if (!stream || stream->offset() > stream->data_length()) {
+    return false;
+  }
+  constexpr size_t kFixedHeaderBytes =
+      8 * sizeof(uint32_t) + 3 * sizeof(uint64_t);
+  if (stream->data_length() - stream->offset() < kFixedHeaderBytes) {
+    return false;
+  }
 
   primary_buffer_ptr_ = stream->Read<uint32_t>();
   primary_buffer_size_ = stream->Read<uint32_t>();
@@ -1994,6 +2002,19 @@ bool CommandProcessor::Restore(ByteStream* stream) {
   bin_select_ = stream->Read<uint64_t>();
   bin_mask_ = stream->Read<uint64_t>();
   const uint32_t me_bin_count = stream->Read<uint32_t>();
+  const size_t remaining_after_count =
+      stream->offset() <= stream->data_length()
+          ? stream->data_length() - stream->offset()
+          : 0;
+  constexpr size_t kFixedTailBytes =
+      RegisterFile::kRegisterCount * sizeof(uint32_t) +
+      sizeof(gamma_ramp_256_entry_table_) + sizeof(gamma_ramp_pwl_rgb_) +
+      sizeof(uint32_t);
+  if (remaining_after_count < kFixedTailBytes ||
+      me_bin_count >
+          (remaining_after_count - kFixedTailBytes) / sizeof(uint32_t)) {
+    return false;
+  }
   me_bin_.resize(me_bin_count);
   if (me_bin_count > 0) {
     stream->Read(me_bin_.data(), me_bin_count * sizeof(uint32_t));

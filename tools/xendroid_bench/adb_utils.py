@@ -162,6 +162,15 @@ class AdbDevice:
         self.serial = serial
 
     @property
+    def adb_bin(self) -> str:
+        """Backward-compatible alias for `self.adb`."""
+        return self.adb
+
+    @adb_bin.setter
+    def adb_bin(self, value: str) -> None:
+        self.adb = value
+
+    @property
     def prefix(self) -> list[str]:
         return [self.adb, "-s", self.serial] if self.serial else [self.adb]
 

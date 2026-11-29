@@ -2390,6 +2390,7 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
                                          edram_snapshot_restore_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                          edram_snapshot_restore_buffer_memory_);
+  edram_snapshot_restore_buffer_memory_type_ = UINT32_MAX;
   EndEdramSnapshotReadback();
 
   descriptor_set_pool_sampled_image_x2_.reset();
@@ -12732,6 +12733,7 @@ void VulkanRenderTargetCache::EndEdramSnapshotReadback() {
                                          edram_snapshot_download_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(
       dfn.vkFreeMemory, device, edram_snapshot_download_buffer_memory_);
+  edram_snapshot_download_buffer_memory_type_ = UINT32_MAX;
 }
 
 bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,

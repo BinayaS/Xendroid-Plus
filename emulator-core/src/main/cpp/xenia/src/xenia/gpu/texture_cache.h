@@ -96,6 +96,10 @@ class TextureCache {
   }
 
   virtual void ClearCache();
+  // Invalidates all cached XXH3 content hashes, GPU write sequence snapshots,
+  // resolved-range history, and marks every resident texture outdated after
+  // wholesale guest-RAM replacement (e.g. XSAV Restore).
+  void InvalidateAllTextureHashesAndData();
 
   virtual void CompletedSubmissionUpdated(uint64_t completed_submission_index);
   virtual void BeginSubmission(uint64_t new_submission_index);

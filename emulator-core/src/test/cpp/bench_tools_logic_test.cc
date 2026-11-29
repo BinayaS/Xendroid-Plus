@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "xe_audio_sanity.h"
@@ -15,6 +17,14 @@
 #include "xe_hle_census_logic.h"
 #include "xe_live_bench_logic.h"
 #include "xe_pad_script_parser.h"
+
+#define XENIA_GPU_SHARED_MEMORY_PURE_LOGIC_ONLY
+#include "xenia/gpu/shared_memory.h"
+#include "xenia/gpu/page_watch_refcount.h"
+#include "xenia/gpu/pm4_ib_cache.h"
+#define XENIA_GPU_DRAW_CUTS_PURE_LOGIC_ONLY
+#include "xenia/gpu/vulkan/vulkan_command_processor.h"
+#include "xenia/gpu/vulkan/vulkan_descriptor_buffer.h"
 
 namespace {
 
@@ -286,6 +296,193 @@ void TestLiveBenchAndXsavLogic() {
   assert(!xendroid::ResolveSafeXsavPath(root, "", resolved));
 }
 
+void TestWave7Onda3Xsav20xRestoreInvariants() {
+  constexpr uint32_t kBufferSizeLog2 = 29;  // 512 MiB
+  constexpr uint32_t kBufferSize = uint32_t(1) << kBufferSizeLog2;
+  constexpr uint32_t kHostPageLog2 = 14;    // 16 KiB (4x 4 KiB subpages)
+  constexpr int kRestoreCycles = 20;
+
+  // 1. SubpageTracker + GpuWriteSeqLog + XXH3 reload skip invalidation over 20x
+  // consecutive restores.
+  xe::gpu::SubpageTracker subpage_tracker;
+  assert(subpage_tracker.Initialize(kBufferSizeLog2, kHostPageLog2));
+  xe::gpu::GpuWriteSeqLog write_seq_log;
+  std::vector<std::pair<uint32_t, uint32_t>> dirty_ranges;
+  std::vector<std::pair<uint32_t, uint32_t>> upload_ranges;
+  std::vector<uint32_t> newly_full;
+
+  for (int cycle = 0; cycle < kRestoreCycles; ++cycle) {
+    const uint32_t addr = 0x00100000u + uint32_t(cycle) * 0x4000u;
+    const uint32_t len = 0x4000u;
+    const uint32_t sp_base = addr >> 12;
+    const uint64_t pre_restore_seq = write_seq_log.seq();
+
+    subpage_tracker.MarkRangeValid(addr, len, true);
+    subpage_tracker.SetSubpageUploadHash(sp_base, 0xCAFEBABE00000000ULL + cycle);
+    assert(subpage_tracker.IsRangeValid(addr, len));
+    assert(subpage_tracker.IsRangeGpuWritten(addr, len));
+
+    // Pre-restore: XXH3 reload skip is eligible when hashes are present and no
+    // GPU invalidation happened since load.
+    xe::gpu::TextureReloadSkipPolicyInput skip_in;
+    skip_in.cvar_enabled = true;
+    skip_in.ever_loaded = true;
+    skip_in.base_outdated = true;
+    skip_in.has_base_hash = true;
+    skip_in.base_size = 65536;
+    skip_in.max_bytes = 2 * 1024 * 1024;
+    assert(xe::gpu::CanAttemptUnchangedTextureReloadSkip(skip_in));
+
+    // Simulate SharedMemory::InvalidateAllPages() +
+    // TextureCache::InvalidateAllTextureHashesAndData() on XSAV Restore.
+    subpage_tracker.InvalidateAll();
+    write_seq_log.RecordWrite(0, kBufferSize);
+
+    assert(!subpage_tracker.IsRangeValid(addr, len));
+    assert(!subpage_tracker.IsRangeGpuWritten(addr, len));
+    // Monotonic RecordWrite(0, kBufferSize) must always flag any pre-restore
+    // load_gpu_write_seq_ (including seq == 0 on cycle 0!).
+    assert(write_seq_log.DidWriteRangeSince(addr, len, pre_restore_seq));
+    assert(write_seq_log.DidWriteRangeSince(0x00001000u, 0x1000u, 0));
+
+    // Upload hash bit must be cleared so FilterUnchangedDirtySubpages never
+    // skips re-uploading post-restore guest RAM bytes even with matching hash.
+    subpage_tracker.CollectDirtySubpageRanges(addr, len, dirty_ranges);
+    assert(!dirty_ranges.empty());
+    subpage_tracker.FilterUnchangedDirtySubpages(
+        dirty_ranges,
+        [cycle](uint32_t /*sp*/, uint64_t& out_hash) {
+          out_hash = 0xCAFEBABE00000000ULL + cycle;
+          return true;
+        },
+        upload_ranges, newly_full);
+    assert(!upload_ranges.empty());
+    assert(newly_full.empty());
+
+    // After TextureCache::InvalidateAllTextureHashesAndData():
+    skip_in.has_base_hash = false;
+    skip_in.gpu_invalidated_since_load = true;
+    assert(!xe::gpu::CanAttemptUnchangedTextureReloadSkip(skip_in));
+  }
+
+  // 2. SharedPageWatchRefcount + Pm4IndirectBufferCache + ShaderLoadWatchCache:
+  // prove 0 leaked page watch refcounts across 20x restores.
+  xe::gpu::SharedPageWatchRefcount shared_watch_refs;
+  xe::gpu::pm4_ib::Pm4IndirectBufferCache pm4_ib_cache(&shared_watch_refs);
+  xe::gpu::draw_cuts::ShaderLoadWatchCache<int> shader_watch_cache(
+      &shared_watch_refs);
+  int dummy_shader = 42;
+
+  for (int cycle = 0; cycle < kRestoreCycles; ++cycle) {
+    const uint32_t shared_addr = 0x01000000u + uint32_t(cycle) * 0x2000u;
+    const uint32_t shader_only_addr = 0x02000000u + uint32_t(cycle) * 0x2000u;
+    const uint32_t shared_page = shared_addr >> 12;
+    const uint32_t shader_only_page = shader_only_addr >> 12;
+
+    xe::gpu::pm4_ib::IbWatchSnapshot ib_snap;
+    assert(pm4_ib_cache.BeginArmAndSnapshot(shared_addr, 64, ib_snap));
+    auto compiled =
+        std::make_shared<xe::gpu::pm4_ib::CompiledIndirectBuffer>();
+    compiled->phys_address = shared_addr;
+    compiled->dword_count = 64;
+    assert(pm4_ib_cache.CommitIfUnchanged(shared_addr, 64, ib_snap, compiled));
+
+    xe::gpu::draw_cuts::ShaderWatchSnapshot sh_snap1;
+    assert(shader_watch_cache.BeginArmAndSnapshot(shared_addr, 64, sh_snap1));
+    assert(shader_watch_cache.CommitIfUnchanged(0, shared_addr, 64, sh_snap1,
+                                                &dummy_shader));
+    xe::gpu::draw_cuts::ShaderWatchSnapshot sh_snap2;
+    assert(
+        shader_watch_cache.BeginArmAndSnapshot(shader_only_addr, 64, sh_snap2));
+    assert(shader_watch_cache.CommitIfUnchanged(
+        1, shader_only_addr, 64, sh_snap2, &dummy_shader));
+
+    assert(shared_watch_refs.RefCount(xe::gpu::PageWatchOwner::kPm4Ib,
+                                      shared_page) == 1);
+    assert(shared_watch_refs.RefCount(xe::gpu::PageWatchOwner::kShader,
+                                      shared_page) == 1);
+    assert(shared_watch_refs.IsPageArmedAny(shared_page));
+    assert(shared_watch_refs.IsPageArmedAny(shader_only_page));
+
+    // Simulate Restore: CommandProcessor::InvalidatePm4IbCache() +
+    // pipeline_cache_->InvalidateShaderLoadWatchCache().
+    pm4_ib_cache.InvalidateAll();
+    shader_watch_cache.InvalidateAll();
+
+    assert(shared_watch_refs.RefCount(xe::gpu::PageWatchOwner::kPm4Ib,
+                                      shared_page) == 0);
+    assert(shared_watch_refs.RefCount(xe::gpu::PageWatchOwner::kShader,
+                                      shared_page) == 0);
+    assert(shared_watch_refs.RefCount(xe::gpu::PageWatchOwner::kShader,
+                                      shader_only_page) == 0);
+    assert(!shared_watch_refs.IsPageArmedAny(shared_page));
+    assert(!shared_watch_refs.IsPageArmedAny(shader_only_page));
+    assert(pm4_ib_cache.Lookup(shared_addr, 64) == nullptr);
+    assert(shader_watch_cache.Lookup(0, shared_addr, 64) == nullptr);
+  }
+
+  // 3. DescriptorBufferRing (Buffer 0 with reserved Set 0 prefix + Buffer 1
+  // sampler ring): prove 0 headroom leaks and Set 0 prefix preservation across
+  // 20x FlushClearCachesNow() resets.
+  xe::gpu::vulkan::DescriptorBufferRing res_ring;
+  xe::gpu::vulkan::DescriptorBufferRing smp_ring;
+  assert(res_ring.Initialize(65536, 256, 256));
+  assert(smp_ring.Initialize(65536, 256, 0));
+  const uint64_t expected_res_free = res_ring.FreeBytes();
+  const uint64_t expected_smp_free = smp_ring.FreeBytes();
+
+  for (int cycle = 0; cycle < kRestoreCycles; ++cycle) {
+    const uint64_t sub = uint64_t(cycle * 3 + 1);
+    uint64_t off0 = 0, off1 = 0, smp_off = 0;
+    assert(res_ring.Allocate(sub, 512, off0));
+    assert(off0 == 256);  // Immutable Set 0 at [0, 256) never overwritten.
+    res_ring.SealSubmission(sub);
+    assert(res_ring.Allocate(sub + 1, 1024, off1));
+    assert(off1 >= 768);
+    assert(smp_ring.Allocate(sub + 1, 2048, smp_off));
+    assert(smp_off == 0);
+
+    // Mid-frame Restore -> FlushClearCachesNow() -> ring.Reset().
+    res_ring.Reset();
+    smp_ring.Reset();
+    assert(res_ring.initialized());
+    assert(res_ring.reserved_prefix() == 256);
+    assert(res_ring.UsedBytes() == 0);
+    assert(res_ring.FreeBytes() == expected_res_free);
+    assert(res_ring.OldestPendingSubmission() == 0);
+    assert(smp_ring.initialized());
+    assert(smp_ring.UsedBytes() == 0);
+    assert(smp_ring.FreeBytes() == expected_smp_free);
+    assert(smp_ring.OldestPendingSubmission() == 0);
+  }
+
+  // 4. PendingUmaReadbackQueue (#163): Save drains all completed entries,
+  // Restore drops pending entries cleanly across 20x cycles.
+  xe::gpu::draw_cuts::PendingUmaReadbackQueue uma_queue;
+  for (int cycle = 0; cycle < kRestoreCycles; ++cycle) {
+    const uint64_t sub = uint64_t(cycle * 2 + 1);
+    const uint64_t key1 = (uint64_t(0x03000000u) << 32) | 0x8000u;
+    const uint64_t key2 = (uint64_t(0x03100000u) << 32) | 0x4000u;
+    uma_queue.EnqueueOrUpdate(key1, 0x03000000u, 0x8000u, sub);
+    uma_queue.EnqueueOrUpdate(key2, 0x03100000u, 0x4000u, sub);
+    assert(uma_queue.size() == 2);
+
+    // Save: AwaitAllQueueOperationsCompletion() + DrainCompletedUmaReadbacks().
+    size_t copied = 0;
+    const size_t drained = uma_queue.DrainCompleted(
+        sub, [&copied](const auto& /*e*/) { ++copied; });
+    assert(drained == 2 && copied == 2);
+    assert(uma_queue.empty());
+
+    // Mid-frame pending entry discarded on Restore -> Clear().
+    uma_queue.EnqueueOrUpdate(key1, 0x03000000u, 0x8000u, sub + 1);
+    assert(uma_queue.size() == 1);
+    uma_queue.Clear();
+    assert(uma_queue.empty());
+    assert(uma_queue.DrainCompleted(sub + 10, [](const auto&) {}) == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -295,6 +492,7 @@ int main() {
   TestPadRecordLogic();
   TestGpuBenchLogic();
   TestLiveBenchAndXsavLogic();
+  TestWave7Onda3Xsav20xRestoreInvariants();
   std::printf("bench_tools_logic_test: ok\n");
   return 0;
 }

@@ -234,6 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--use-xsav", action="store_true", help="Reset to XSAV v2 memory checkpoint before every ABBA block.")
     la.add_argument("--entry-frame", type=int, help="Arm the save at this swap frame (e.g. 4595 for GTA IV).")
     la.add_argument(
+        "--restore-file",
+        default=None,
+        help="Relative .xsav path under <storage_root>/xsav/ to restore directly (skips boot/menu; falls back to boot + save_file if missing/incompatible).",
+    )
+    la.add_argument(
         "--no-deterministic-capture",
         dest="deterministic_capture",
         action="store_false",
@@ -788,6 +793,7 @@ def main(argv: list[str] | None = None) -> int:
             min_crop_ssim=args.min_crop_ssim,
             use_xsav=args.use_xsav,
             entry_frame=args.entry_frame,
+            restore_file=args.restore_file,
             deterministic_capture=args.deterministic_capture,
             capture_end_tick=args.capture_end_tick,
             pad_script_path=args.pad_script,

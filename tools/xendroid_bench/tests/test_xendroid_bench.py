@@ -1225,6 +1225,140 @@ class XendroidBenchTests(unittest.TestCase):
             self.assertEqual(reparsed["rejected_pairs"], 1)
             self.assertTrue(any("end_crop_ssim=" in r for r in reparsed["pairs"][0]["rejection_reasons"]))
 
+    def test_live_abba_restore_file_hit_and_fallbacks(self) -> None:
+        from xendroid_bench import cli, live_abba
+
+        parser = cli.build_parser()
+        cli_args = parser.parse_args(
+            ["live-abba", "--arms", "base:a=0;opt:a=1", "--restore-file", "xsav/gta4/entry.xsav"]
+        )
+        self.assertEqual(cli_args.restore_file, "xsav/gta4/entry.xsav")
+        self.assertEqual(live_abba.normalize_xsav_relpath("xsav/gta4/entry.xsav"), "gta4/entry.xsav")
+        for bad in ("", "../escape.xsav", "/abs/file.xsav", "C:/win.xsav"):
+            with self.assertRaises(ValueError):
+                live_abba.normalize_xsav_relpath(bad)
+
+        def _run_case(mode: str) -> tuple[dict[str, object], list[tuple[str, str]]]:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = pathlib.Path(tmp) / f"rf_{mode}"
+                props_set: list[tuple[str, str]] = []
+                fake_log: list[str] = []
+                cur_arm = "base"
+                cur_blk = 0
+
+                def _record_prop(k: str, v: str) -> None:
+                    nonlocal cur_arm, cur_blk
+                    props_set.append((k, v))
+                    if k == "debug.xendroid.bench_mark" and v:
+                        arm_p, blk_s, rest = v.split(":", 2)
+                        cur_arm = arm_p
+                        cur_blk = int(blk_s)
+                        phase_p, nonce_p = rest.split("#", 1)
+                        if phase_p == "end":
+                            fake_log.append(
+                                f"i> XDROID-BENCH-LIVE: phase=end arm={cur_arm} block={cur_blk} tick=120 frame=4715 draws=2900 nonce={nonce_p}"
+                            )
+                    elif k == "debug.xendroid.xsav_cmd" and v:
+                        op_p, nonce_p = v.split("#", 1)
+                        if op_p.startswith("restore_file:"):
+                            if mode == "hit":
+                                fake_log.append(
+                                    f"i> XDROID-XSAV: restored op=restore_file bytes=1000 elapsed_ms=320.0 frame=4595 nonce={nonce_p}"
+                                )
+                            else:
+                                fake_log.append(
+                                    f"i> XDROID-XSAV: failed op=restore_file bytes=0 elapsed_ms=5.0 frame=10 nonce={nonce_p}"
+                                )
+                        elif op_p.startswith("save_mem"):
+                            fake_log.append(
+                                f"i> XDROID-XSAV: saved op=save_mem bytes=1000 elapsed_ms=250.0 frame=4595 nonce={nonce_p}"
+                            )
+                        elif op_p.startswith("save_file:"):
+                            fake_log.append(
+                                f"i> XDROID-XSAV: saved op=save_file bytes=1000 elapsed_ms=420.0 frame=4595 nonce={nonce_p}"
+                            )
+                        elif op_p == "pause":
+                            fake_log.append(
+                                f"i> XDROID-XSAV: paused op=pause bytes=1000 elapsed_ms=8.0 frame=4595 nonce={nonce_p}"
+                            )
+                        elif op_p == "resume":
+                            fake_log.append(
+                                f"i> XDROID-XSAV: resumed op=resume bytes=1000 elapsed_ms=4.0 frame=4595 nonce={nonce_p}"
+                            )
+                        elif op_p == "restore_mem":
+                            fake_log.append(
+                                f"i> XDROID-XSAV: restored op=restore_mem bytes=1000 elapsed_ms=700.0 frame=4595 nonce={nonce_p}"
+                            )
+                            fake_log.append(
+                                f"i> XDROID-BENCH-LIVE: phase=begin arm={cur_arm} block={cur_blk} tick=1 frame=4596 draws=2900 pause_on_mark=1 nonce={nonce_p}"
+                            )
+                            iv = 28.0 if cur_arm == "opt" else 33.0
+                            for _ in range(10):
+                                fake_log.append(
+                                    f"i> GpuFrame: 30 frames, interval avg={iv:.1f}ms max=34.0ms | per frame: exec=4.0ms draws=2900 draw=3.0ms swap=0.4ms stall=1.0ms"
+                                )
+
+                def _fake_shell_cmd(cmd: str, **_kw: object) -> str:
+                    if "test -s" in cmd:
+                        return "MISSING\n" if mode == "missing" else "EXISTS\n"
+                    if "wc -l" in cmd:
+                        return "0\n"
+                    if cmd.startswith("tail -n +"):
+                        start = int(cmd.split("tail -n +", 1)[1].split(" ", 1)[0]) - 1
+                        return "\n".join(fake_log[start:]) + ("\n" if fake_log[start:] else "")
+                    return ""
+
+                with mock.patch("xendroid_bench.live_abba.AdbDevice") as dev_cls, mock.patch(
+                    "xendroid_bench.live_abba.compare_images",
+                    return_value={"crop_ssim": 0.99, "passed": True},
+                ), mock.patch("xendroid_bench.live_abba.time.sleep", return_value=None):
+                    inst = dev_cls.return_value
+                    inst.storage_root.return_value = "/sdcard/x"
+                    inst.suppress_notifications.return_value = {"zen_mode": "0"}
+                    inst.wait_cooldown.return_value = {"cooled": True, "gpu0_c": 33.0}
+                    inst.read_thermal_state.return_value = {"gpu0_c": 33.0}
+                    inst.set_prop.side_effect = _record_prop
+                    inst.screencap.side_effect = lambda p: pathlib.Path(p).write_bytes(b"png")
+                    inst.shell.side_effect = _fake_shell_cmd
+                    inst.run.side_effect = lambda _args, **_kw: "\n".join(fake_log) + "\n"
+                    res = live_abba.run_live_abba_adb(
+                        serial="dev1",
+                        adb_bin="adb",
+                        package="xendroid.compose.fork",
+                        arms_spec="base:debug.xendroid.a=0;opt:debug.xendroid.a=1",
+                        out_dir=out_dir,
+                        rounds=1,
+                        block_s=10.5,
+                        transient_drop_s=1.5,
+                        restore_file="gta4/entry.xsav",
+                        entry_frame=4595,
+                    )
+                return res, props_set
+
+        # 1. Disk hit: skips boot @entry_frame, restores file directly, snapshots to RAM, no save_file.
+        res_hit, props_hit = _run_case("hit")
+        self.assertEqual(res_hit["verdict"], "PASS")
+        self.assertEqual(res_hit["metrics"]["restore_file_status"], "restored")
+        self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("restore_file:gta4/entry.xsav#") for k, v in props_hit))
+        self.assertFalse(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_mem@4595#") for k, v in props_hit))
+        self.assertFalse(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_file:") for k, v in props_hit))
+
+        # 2. Missing file: falls back to save_mem@4595 + save_file:gta4/entry.xsav.
+        res_miss, props_miss = _run_case("missing")
+        self.assertEqual(res_miss["verdict"], "PASS")
+        self.assertEqual(res_miss["metrics"]["restore_file_status"], "fallback_missing")
+        self.assertFalse(any(k == "debug.xendroid.xsav_cmd" and v.startswith("restore_file:") for k, v in props_miss))
+        self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_mem@4595#") for k, v in props_miss))
+        self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_file:gta4/entry.xsav#") for k, v in props_miss))
+
+        # 3. Incompatible/corrupt file: restore_file fails -> falls back cleanly to save_mem@4595 + save_file.
+        res_bad, props_bad = _run_case("incompatible")
+        self.assertEqual(res_bad["verdict"], "PASS")
+        self.assertEqual(res_bad["metrics"]["restore_file_status"], "fallback_incompatible")
+        self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("restore_file:gta4/entry.xsav#") for k, v in props_bad))
+        self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_mem@4595#") for k, v in props_bad))
+        self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_file:gta4/entry.xsav#") for k, v in props_bad))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,19 @@ XSAV_RE = re.compile(
 )
 
 
+def normalize_xsav_relpath(raw: str) -> str:
+    """Validate and normalize a relative `.xsav` path under `<storage_root>/xsav/`."""
+    cleaned = raw.strip().replace("\\", "/")
+    if cleaned.startswith("xsav/"):
+        cleaned = cleaned[5:]
+    if not cleaned or cleaned.startswith("/") or ":" in cleaned:
+        raise ValueError(f"Unsafe or empty XSAV path: {raw!r}")
+    parts = [p for p in cleaned.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"Path traversal rejected in XSAV path: {raw!r}")
+    return "/".join(parts)
+
+
 def parse_arm_specs(arms_spec: str) -> list[tuple[str, dict[str, str]]]:
     """Parse `"base:prop1=0,prop2=0;opt:prop1=1,prop2=1"` into ordered `(name, props)`."""
     arms: list[tuple[str, dict[str, str]]] = []
@@ -386,9 +399,25 @@ def parse_live_abba_log(
     restore_ms = [
         float(e["elapsed_ms"])
         for e in xsav_events
-        if e.get("event") == "restored" and isinstance(e.get("elapsed_ms"), (int, float))
+        if e.get("event") == "restored"
+        and e.get("op") != "restore_file"
+        and isinstance(e.get("elapsed_ms"), (int, float))
     ]
-    xsav_failures = [e for e in xsav_events if e.get("event") == "failed"]
+    file_restore_ms = [
+        float(e["elapsed_ms"])
+        for e in xsav_events
+        if e.get("event") == "restored"
+        and e.get("op") == "restore_file"
+        and isinstance(e.get("elapsed_ms"), (int, float))
+    ]
+    xsav_failures = [
+        e for e in xsav_events
+        if e.get("event") == "failed" and e.get("op") != "restore_file"
+    ]
+    file_restore_failures = [
+        e for e in xsav_events
+        if e.get("event") == "failed" and e.get("op") == "restore_file"
+    ]
 
     return {
         "arm_a": arm_a,
@@ -403,6 +432,8 @@ def parse_live_abba_log(
             "restores": len(restore_ms),
             "restore_ms": summarize_samples(restore_ms),
             "restore_latencies_ms": restore_ms,
+            "file_restores": len(file_restore_ms),
+            "file_restore_failures": len(file_restore_failures),
             "failures": len(xsav_failures),
         },
     }
@@ -450,6 +481,7 @@ def run_live_abba_adb(
     min_crop_ssim: float = 0.90,
     use_xsav: bool = False,
     entry_frame: int | None = None,
+    restore_file: str | None = None,
     deterministic_capture: bool = True,
     capture_end_tick: int | None = None,
     pad_script_path: pathlib.Path | None = None,
@@ -463,6 +495,10 @@ def run_live_abba_adb(
     arm_b, props_b = arms[1]
     arm_props = {arm_a: props_a, arm_b: props_b}
     schedule = build_abba_schedule(arm_a, arm_b, rounds=rounds)
+    restore_file_rel: str | None = None
+    if restore_file is not None:
+        restore_file_rel = normalize_xsav_relpath(restore_file)
+        use_xsav = True
     if entry_frame is not None and (not use_xsav or entry_frame < 0):
         raise ValueError("--entry-frame requires --use-xsav and a nonnegative frame")
     if capture_end_tick is not None and (not use_xsav or capture_end_tick <= 0):
@@ -479,6 +515,7 @@ def run_live_abba_adb(
     block_metadata: dict[int, dict[str, Any]] = {}
     ref_entry_png = out_dir / "ref_entry.png"
     ref_end_png = out_dir / "ref_end.png"
+    restore_file_status: str | None = None
 
     try:
         # 1. Strict pre-clean thermal gate (gpu0_c <= 35 C) while app is cool/idle.
@@ -562,28 +599,104 @@ def run_live_abba_adb(
             return True
 
         if use_xsav:
-            nonce = uuid.uuid4().hex[:8]
-            frame_suffix = "" if entry_frame is None else f"@{entry_frame}"
-            dev.set_prop("debug.xendroid.xsav_cmd", f"save_mem{frame_suffix}#{nonce}")
-            saved_m, log_cursor = _wait_for_log_match(
-                dev,
-                log_remote,
-                re.compile(rf"XDROID-XSAV:\s*(saved|failed)\b.*\bnonce={nonce}\b"),
-                start_line=log_cursor,
-                timeout_s=240.0 if entry_frame is not None else 30.0,
-            )
-            if saved_m is None or saved_m.group(1) != "saved":
-                return {
-                    "verdict": "FAIL",
-                    "summary": saved_m.group() if saved_m else "XSAV save_mem timed out",
-                    "metrics": {},
-                    "details": {},
-                }
+            need_boot_save = True
+            if restore_file_rel is not None:
+                remote_xsav = f"{root}/xsav/{restore_file_rel}"
+                probe = dev.shell(
+                    f"test -s '{remote_xsav}' && echo EXISTS || echo MISSING",
+                    check=False,
+                ).strip()
+                if probe == "EXISTS":
+                    rf_nonce = uuid.uuid4().hex[:8]
+                    dev.set_prop(
+                        "debug.xendroid.xsav_cmd",
+                        f"restore_file:{restore_file_rel}#{rf_nonce}",
+                    )
+                    rf_m, log_cursor = _wait_for_log_match(
+                        dev,
+                        log_remote,
+                        re.compile(rf"XDROID-XSAV:\s*(restored|failed)\b.*\bnonce={rf_nonce}\b"),
+                        start_line=log_cursor,
+                        timeout_s=30.0,
+                    )
+                    if rf_m is not None and rf_m.group(1) == "restored":
+                        xsav_paused = False
+                        restore_file_status = "restored"
+                        # Snapshot restored disk state into RAM for fast per-block restore_mem.
+                        sm_nonce = uuid.uuid4().hex[:8]
+                        dev.set_prop("debug.xendroid.xsav_cmd", f"save_mem#{sm_nonce}")
+                        saved_m, log_cursor = _wait_for_log_match(
+                            dev,
+                            log_remote,
+                            re.compile(rf"XDROID-XSAV:\s*(saved|failed)\b.*\bnonce={sm_nonce}\b"),
+                            start_line=log_cursor,
+                            timeout_s=30.0,
+                        )
+                        if saved_m is None or saved_m.group(1) != "saved":
+                            return {
+                                "verdict": "FAIL",
+                                "summary": (
+                                    saved_m.group()
+                                    if saved_m
+                                    else "XSAV save_mem timed out after restore_file"
+                                ),
+                                "metrics": {"restore_file_status": restore_file_status},
+                                "details": {},
+                            }
+                        need_boot_save = False
+                    else:
+                        restore_file_status = "fallback_incompatible"
+                else:
+                    restore_file_status = "fallback_missing"
+
+            if need_boot_save:
+                nonce = uuid.uuid4().hex[:8]
+                frame_suffix = "" if entry_frame is None else f"@{entry_frame}"
+                dev.set_prop("debug.xendroid.xsav_cmd", f"save_mem{frame_suffix}#{nonce}")
+                saved_m, log_cursor = _wait_for_log_match(
+                    dev,
+                    log_remote,
+                    re.compile(rf"XDROID-XSAV:\s*(saved|failed)\b.*\bnonce={nonce}\b"),
+                    start_line=log_cursor,
+                    timeout_s=240.0 if entry_frame is not None else 30.0,
+                )
+                if saved_m is None or saved_m.group(1) != "saved":
+                    return {
+                        "verdict": "FAIL",
+                        "summary": saved_m.group() if saved_m else "XSAV save_mem timed out",
+                        "metrics": {"restore_file_status": restore_file_status},
+                        "details": {},
+                    }
+                if restore_file_rel is not None:
+                    # Persist newly created compatible checkpoint to disk for future runs.
+                    sf_nonce = uuid.uuid4().hex[:8]
+                    dev.set_prop(
+                        "debug.xendroid.xsav_cmd",
+                        f"save_file:{restore_file_rel}#{sf_nonce}",
+                    )
+                    sf_m, log_cursor = _wait_for_log_match(
+                        dev,
+                        log_remote,
+                        re.compile(rf"XDROID-XSAV:\s*(saved|failed)\b.*\bnonce={sf_nonce}\b"),
+                        start_line=log_cursor,
+                        timeout_s=60.0,
+                    )
+                    if sf_m is None or sf_m.group(1) != "saved":
+                        return {
+                            "verdict": "FAIL",
+                            "summary": (
+                                sf_m.group()
+                                if sf_m
+                                else f"XSAV fallback save_file:{restore_file_rel} timed out"
+                            ),
+                            "metrics": {"restore_file_status": restore_file_status},
+                            "details": {},
+                        }
             if not _pause_for_cool():
                 return {
                     "verdict": "FAIL",
                     "summary": "XSAV pause timed out after save_mem",
-                    "metrics": {},
+                    "metrics": {"restore_file_status": restore_file_status},
                     "details": {},
                 }
             dev.screencap(ref_entry_png)
@@ -795,6 +908,11 @@ def run_live_abba_adb(
             f" | guest_fps delta={fps_ci['estimate']:+.2f} "
             f"[{fps_ci['ci_low']:+.2f}, {fps_ci['ci_high']:+.2f}]"
         )
+    if restore_file_rel is not None:
+        parsed["restore_file"] = {
+            "path": restore_file_rel,
+            "status": restore_file_status,
+        }
     return {
         "verdict": verdict,
         "summary": summary,
@@ -806,6 +924,7 @@ def run_live_abba_adb(
             "guest_fps_ci_high": fps_ci["ci_high"] if fps_ci else None,
             "xsav_restores": parsed["xsav"]["restores"],
             "xsav_restore_ms_med": parsed["xsav"]["restore_ms"]["median"],
+            "restore_file_status": restore_file_status,
         },
         "details": parsed,
     }

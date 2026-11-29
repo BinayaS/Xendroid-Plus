@@ -172,4 +172,21 @@ if (Test-Path $Onda2cSrc) {
   $Passed++
 }
 
+# XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
+foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
+  $XsavSrc = Join-Path $TestDir "$XsavName.cc"
+  if (Test-Path $XsavSrc) {
+    $XsavExe = Join-Path $BuildDir "$XsavName.exe"
+    & $Compiler @CommonFlags "-pthread" `
+      $XsavSrc `
+      (Join-Path $XeniaSrc "xenia\base\byte_stream.cc") `
+      (Join-Path $Xenia "third_party\lz4\lz4.c") `
+      -o $XsavExe
+    if ($LASTEXITCODE -ne 0) { throw "Compile failed for $XsavName" }
+    & $XsavExe $Cpp
+    if ($LASTEXITCODE -ne 0) { throw "Test failed: $XsavName" }
+    $Passed++
+  }
+}
+
 Write-Output "test-native-logic.ps1: PASS ($Passed suite(s) passed on Windows host via $Compiler)"

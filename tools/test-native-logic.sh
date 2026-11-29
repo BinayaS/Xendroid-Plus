@@ -127,6 +127,17 @@ done
 "$build/wave7_onda3e_pause_guard_test" "$root"
 "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda3f_readback_fix_test.cc" -o "$build/wave7_onda3f_readback_fix_test"
 "$build/wave7_onda3f_readback_fix_test" "$root"
+# XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
+for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
+    if [[ -f "$test/$xsav_name.cc" ]]; then
+        "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread \
+            "$test/$xsav_name.cc" \
+            "$cpp/xenia/src/xenia/base/byte_stream.cc" \
+            "$cpp/xenia/third_party/lz4/lz4.c" \
+            -o "$build/$xsav_name"
+        "$build/$xsav_name" "$cpp"
+    fi
+done
 # Host threads and APC delivery (Thread::QueueUserCallback) on the fork's Android
 # path (XE_PLATFORM_xendroid), so only with the NDK; Xenia's headers need clang.
 if [[ -n "${XENDROID_NDK:-}" ]]; then

@@ -170,6 +170,13 @@ public class Emulator extends xendroid.emulator.Emulator{
     /** Discs the host offers for this title; set before boot. */
     public native void disc_set_known(String[] labels, String[] paths);
 
+    // ---- XSAV v3 save-state JNI bridge (blocking I/O & checkpoint pause/restore; call off main thread).
+    public native boolean xsav_save_file(String path);
+    public native boolean xsav_restore_file(String path);
+    public native boolean xsav_undo_restore();
+    public native boolean xsav_has_undo();
+    public native XsavInfo xsav_read_metadata(String path);
+
     // ---- Real-path (All Files Access) scan probes: take an ABSOLUTE host path
     // (no Context: no ContentResolver / fd). The core's real-path DiscImageDevice /
     // DiscZarchiveDevice / Extract*Metadata back these. format: 0=ISO, 1=XEX_FOLDER,
@@ -298,5 +305,15 @@ public class Emulator extends xendroid.emulator.Emulator{
         public int discNumber;       // the disc the guest asked for, 1-based
         public String[] discLabels;  // parallel to discPaths
         public String[] discPaths;   // absolute host paths
+    }
+
+    /** Header-only 128-byte XSAV v3 save-state metadata returned by xsav_read_metadata. */
+    public static class XsavInfo {
+        public int formatVersion;
+        public String titleId;       // "4D5309C9" or "" if !has_title_id
+        public long savedTimestampUnix;
+        public long totalSize;
+        public boolean relocatable;
+        public String buildTag;
     }
 }

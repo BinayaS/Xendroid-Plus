@@ -33,9 +33,12 @@ class ThermalWatch(private val enterAt: Float = 0.85f, private val leaveBelow: F
      *  PowerManager.THERMAL_STATUS_* (-1 unknown). The new level when it changed, else null. */
     fun sample(headroom: Float?, status: Int): Level? {
         val h = headroom?.takeIf { it.isFinite() && it >= 0f }
+        val s = status.takeIf { it >= 0 }
+        // Neither sensor reported a valid value: hold current advisory level instead of flapping.
+        if (h == null && s == null) return null
         val next = when {
-            status >= SEVERE || (h != null && h >= 1f) -> Level.THROTTLING
-            status == MODERATE || (h != null && h >= enterAt) -> Level.NEAR_LIMIT
+            (s != null && s >= SEVERE) || (h != null && h >= 1f) -> Level.THROTTLING
+            (s != null && s == MODERATE) || (h != null && h >= enterAt) -> Level.NEAR_LIMIT
             level != Level.OK && h != null && h >= leaveBelow -> Level.NEAR_LIMIT
             else -> Level.OK
         }

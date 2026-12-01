@@ -269,11 +269,12 @@ void TestD24S8ProbeValuesAndReadback() {
 
   W7_3C_CHECK(vk::kD24S8ProbeValueCount == 8u);
   const uint32_t expected[8] = {
-      0x000001u, 0x000002u, 0x000100u, 0x3FFFFFu,
-      0x7FFFFFu, 0x800000u, 0xFFFFFDu, 0xFFFFFEu,
+      0x000001u, 0x000002u, 0x000101u, 0x3FFFFFu,
+      0x7FFFFFu, 0xF80001u, 0xFFFFFDu, 0xFFFFFEu,
   };
   for (size_t i = 0; i < 8u; ++i) {
     W7_3C_CHECK(vk::kD24S8ProbeValues[i] == expected[i]);
+    W7_3C_CHECK(vk::IsD24S8ProbeValueUnambiguous(expected[i]));
     const float f = vk::D24S8ProbeFloatForIndex(i);
     W7_3C_CHECK(f > 0.0f && f < 1.0f);
     // Mathematical bijection in IEEE-754 float32 for 24-bit UNORM.

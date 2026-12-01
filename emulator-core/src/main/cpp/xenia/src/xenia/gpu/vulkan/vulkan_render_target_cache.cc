@@ -1371,11 +1371,13 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
           first_mismatch < kD24S8ProbeValueCount
               ? kD24S8ProbeValues[first_mismatch]
               : 0u;
+      const double ulp_err =
+          D24S8ProbeMismatchUlpDelta(expected_word, actual_word);
       XELOGW(
           "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe FAILED "
-          "(first mismatch index={} expected=0x{:06X} actual=0x{:06X}); "
-          "falling back to VK_FORMAT_D32_SFLOAT_S8_UINT",
-          first_mismatch, expected_word, actual_word);
+          "(first mismatch index={} expected=0x{:06X} actual=0x{:06X} "
+          "ulp_err={:+.6f}); falling back to VK_FORMAT_D32_SFLOAT_S8_UINT",
+          first_mismatch, expected_word, actual_word, ulp_err);
     }
   }
   XELOGGPU(

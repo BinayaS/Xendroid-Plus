@@ -27,8 +27,8 @@
 #include <vector>
 
 #if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
-#include <dirent.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
 #include "third_party/libadrenotools/include/adrenotools/bcenabler.h"
 #include "third_party/libadrenotools/include/adrenotools/driver.h"
 #endif
@@ -73,20 +73,12 @@ DEFINE_bool(
     "Vulkan");
 
 DEFINE_bool(
-    vulkan_upload_rings_host_cached, false,
-    "Opt-in: prefer HOST_VISIBLE | HOST_COHERENT | HOST_CACHED memory "
-    "(preferring DEVICE_LOCAL on UMA/KGSL) for Vulkan upload/UBO rings. "
-    "Strictly rejects non-coherent HOST_CACHED memory and falls back to the "
-    "standard upload memory type when unavailable. Overridable at boot via "
-    "debug.xendroid.upload_rings_host_cached.",
-    "Vulkan");
-
-DEFINE_bool(
     vulkan_use_descriptor_buffer, false,
-    "Opt-in: enable VK_EXT_descriptor_buffer on Mesa Turnip and PanVK v9+ "
-    "(Valhall/5th-Gen) instead of per-draw VkDescriptorSet updates. Falls "
-    "back cleanly to traditional descriptor sets on unsupported drivers or "
-    "modes. Overridable at boot via debug.xendroid.descriptor_buffer.",
+    "Opt-in: enable VK_EXT_descriptor_buffer on Mesa PanVK v9+ "
+    "(Valhall/5th-Gen) instead of per-draw VkDescriptorSet updates. Blocked "
+    "on Mesa Turnip (CPU vkGetDescriptorEXT regression) and proprietary "
+    "drivers, falling back cleanly to traditional descriptor sets. "
+    "Overridable at boot via debug.xendroid.descriptor_buffer.",
     "Vulkan");
 
 namespace xe {
@@ -100,18 +92,6 @@ void ApplyTrack3ABootPropertiesOnce() {
   static std::once_flag prop_once;
   std::call_once(prop_once, []() {
     char prop[PROP_VALUE_MAX] = {};
-    if (__system_property_get("debug.xendroid.upload_rings_host_cached",
-                              prop) > 0) {
-      bool parsed = false;
-      if (xe::gpu::vulkan::ParseStrictBinaryBoolProp(prop, parsed)) {
-        cvars::vulkan_upload_rings_host_cached = parsed;
-        XELOGI(
-            "debug.xendroid.upload_rings_host_cached: "
-            "vulkan_upload_rings_host_cached = {}",
-            parsed);
-      }
-    }
-    std::memset(prop, 0, sizeof(prop));
     if (__system_property_get("debug.xendroid.descriptor_buffer", prop) > 0) {
       bool parsed = false;
       if (xe::gpu::vulkan::ParseStrictBinaryBoolProp(prop, parsed)) {
@@ -2181,9 +2161,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
 #ifdef VK_EXT_descriptor_buffer
   // VK_EXT_descriptor_buffer (#317): strictly opt-in and allowlisted for Mesa
-  // Turnip and PanVK v9+ (Valhall/5th-Gen) with bufferDeviceAddress. Prune from
-  // enabled_extensions before vkCreateDevice on all other drivers so enabling
-  // the cvar on proprietary blobs or Bifrost PanVK has zero device side effect.
+  // PanVK v9+ (Valhall/5th-Gen) with bufferDeviceAddress. Prune from
+  // enabled_extensions before vkCreateDevice on Turnip, proprietary blobs, and
+  // Bifrost PanVK so enabling the cvar has zero device side effect.
   if (device->extensions_.ext_EXT_descriptor_buffer) {
     const bool driver_eligible =
         xe::gpu::vulkan::IsDriverEligibleForDescriptorBufferDeviceCreation(
@@ -3302,91 +3282,35 @@ std::optional<uint32_t> VulkanDevice::QueryGpuBusyPermille() const {
     return parse_busy_line(buf);
   };
 
-  // Fast path on Qualcomm Adreno KGSL.
-  if (properties_.vendorID == 0x5143) {
-    if (auto kgsl = try_read_permille("/sys/class/kgsl/kgsl-3d0/gpubusy")) {
-      return kgsl;
-    }
-  }
-
-  // Discover and cache a readable GPU utilization sysfs node once per process
-  // across Android GKI (/sys/kernel/gpu/gpu_busy), Arm Mali / Immortalis,
-  // MediaTek GED, and Samsung Exynos / Xclipse.
-  static std::once_flag probe_once;
-  static std::string cached_busy_path;
-  std::call_once(probe_once, [&]() {
-    static constexpr const char* kFixedCandidates[] = {
-        "/sys/kernel/gpu/gpu_busy",
-        "/sys/class/kgsl/kgsl-3d0/gpubusy",
-        "/sys/class/misc/mali0/device/utilization",
-        "/sys/devices/platform/mali.0/utilization",
-        "/sys/module/ged/parameters/gpu_loading",
-    };
-    for (const char* candidate : kFixedCandidates) {
+  // One-shot SELinux-safe GPU busy sysfs discovery: prioritize Android GKI
+  // (/sys/kernel/gpu/gpu_busy) and known direct driver nodes verified with
+  // access(R_OK). Avoids platform/devfreq directory scans on Android
+  // untrusted_app and never opens Mali character device ioctl nodes.
+  std::call_once(gpu_busy_probe_once_, [&]() {
+    const xe::gpu::vulkan::VulkanDriverFamily family =
+        xe::gpu::vulkan::ClassifyGpuTelemetryFamily(
+            properties_.vendorID, uint32_t(properties_.driverID),
+            properties_.isPanvk);
+    const xe::gpu::vulkan::GpuBusySysfsCandidateList candidates =
+        xe::gpu::vulkan::SelectGpuBusySysfsCandidates(
+            family, /*android_untrusted_app=*/true);
+    for (size_t i = 0; i < candidates.count; ++i) {
+      const char* candidate = candidates.paths[i];
+      if (!candidate || ::access(candidate, R_OK) != 0) {
+        continue;
+      }
       if (try_read_permille(candidate).has_value()) {
-        cached_busy_path = candidate;
+        gpu_busy_cached_path_ = candidate;
         return;
       }
     }
-    static constexpr const char* kPlatformDirs[] = {
-        "/sys/devices/platform/soc",
-        "/sys/devices/platform",
-    };
-    for (const char* base_dir : kPlatformDirs) {
-      DIR* dir = opendir(base_dir);
-      if (!dir) {
-        continue;
-      }
-      while (struct dirent* entry = readdir(dir)) {
-        if (entry->d_name[0] == '.') {
-          continue;
-        }
-        const std::string name(entry->d_name);
-        if (name.find("mali") == std::string::npos &&
-            name.find("gpu") == std::string::npos &&
-            name.find("g3d") == std::string::npos) {
-          continue;
-        }
-        for (const char* leaf : {"utilization", "gpu_busy", "load"}) {
-          const std::string candidate =
-              std::string(base_dir) + "/" + name + "/" + leaf;
-          if (try_read_permille(candidate.c_str()).has_value()) {
-            cached_busy_path = candidate;
-            closedir(dir);
-            return;
-          }
-        }
-      }
-      closedir(dir);
-    }
-    if (DIR* devfreq_dir = opendir("/sys/class/devfreq")) {
-      while (struct dirent* entry = readdir(devfreq_dir)) {
-        if (entry->d_name[0] == '.') {
-          continue;
-        }
-        const std::string name(entry->d_name);
-        if (name.find("mali") == std::string::npos &&
-            name.find("gpu") == std::string::npos &&
-            name.find("g3d") == std::string::npos &&
-            name.find("kgsl") == std::string::npos) {
-          continue;
-        }
-        const std::string candidate =
-            std::string("/sys/class/devfreq/") + name + "/load";
-        if (try_read_permille(candidate.c_str()).has_value()) {
-          cached_busy_path = candidate;
-          closedir(devfreq_dir);
-          return;
-        }
-      }
-      closedir(devfreq_dir);
-    }
+    gpu_busy_probe_exhausted_ = true;
   });
 
-  if (!cached_busy_path.empty()) {
-    return try_read_permille(cached_busy_path.c_str());
+  if (gpu_busy_probe_exhausted_ || gpu_busy_cached_path_.empty()) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  return try_read_permille(gpu_busy_cached_path_.c_str());
 #else
   return std::nullopt;
 #endif

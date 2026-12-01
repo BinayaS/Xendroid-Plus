@@ -330,14 +330,15 @@ void TestD24S8ProbeUnambiguousMathAndRejection(const fs::path& xenia_src) {
   }
   W7_4A_CHECK(!vk::EvaluateD24S8ProbeReadback(u23_readback, 8u, &mismatch));
 
-  // Diagnostics & safe default contracts.
+  // Diagnostics & promoted default contracts (Gate G2 8/8 exact PASS on Turnip
+  // Adreno 825).
   const std::string probe_cc =
       ReadSourceText(xenia_src / "gpu" / "vulkan" / "d24s8_precision_probe.cc");
   const std::string rtc_cc = ReadSourceText(
       xenia_src / "gpu" / "vulkan" / "vulkan_render_target_cache.cc");
   W7_4A_CHECK(probe_cc.find("ulp_err") != std::string::npos);
   W7_4A_CHECK(rtc_cc.find("ulp_err") != std::string::npos);
-  W7_4A_CHECK(rtc_cc.find("vulkan_depth_unorm24_probe, false") !=
+  W7_4A_CHECK(rtc_cc.find("vulkan_depth_unorm24_probe, true") !=
               std::string::npos);
 }
 

@@ -334,11 +334,12 @@ void TestD24S8ProbeSourceContracts(const fs::path& repo_root) {
   W7_3C_CHECK(probe_text.find("vkCreateGraphicsPipelines") ==
               std::string::npos);
 
-  // RenderTargetCache opt-in CVar default=false + Android boot prop + fallback.
+  // RenderTargetCache CVar default=true (promoted after Wave 7 Onda 4 Gate G2
+  // 8/8 exact PASS on Turnip Adreno 825) + Android boot prop + fallback.
   const std::string rtc_text = ReadFileText(rtc_cc);
-  W7_3C_CHECK(rtc_text.find("DEFINE_bool(\n    vulkan_depth_unorm24_probe, false") !=
+  W7_3C_CHECK(rtc_text.find("DEFINE_bool(\n    vulkan_depth_unorm24_probe, true") !=
                   std::string::npos ||
-              rtc_text.find("DEFINE_bool(vulkan_depth_unorm24_probe, false") !=
+              rtc_text.find("DEFINE_bool(vulkan_depth_unorm24_probe, true") !=
                   std::string::npos);
   W7_3C_CHECK(rtc_text.find("debug.xendroid.depth_unorm24_probe") !=
               std::string::npos);

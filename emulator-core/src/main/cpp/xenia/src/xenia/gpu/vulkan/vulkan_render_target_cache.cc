@@ -360,8 +360,8 @@ DEFINE_bool(
     "Vulkan");
 
 DEFINE_bool(
-    vulkan_depth_unorm24_probe, false,
-    "Opt-in startup probe verifying 24-bit UNORM bit-exactness of "
+    vulkan_depth_unorm24_probe, true,
+    "Startup probe verifying 24-bit UNORM bit-exactness of "
     "VK_FORMAT_D24_UNORM_S8_UINT via shader-less Vulkan 1.0 depth clears and "
     "readback. Automatically falls back to VK_FORMAT_D32_SFLOAT_S8_UINT if "
     "the driver loses depth precision. Boot property override: "

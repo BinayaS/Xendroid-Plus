@@ -368,120 +368,6 @@ void TestSubpageTrackerMultiThreadStress() {
   torn_writer.join();
 }
 
-void TestGpuWriteSeqLogAndTextureSkipPolicy() {
-  using xe::gpu::CanAttemptUnchangedTextureReloadSkip;
-  using xe::gpu::GpuWriteSeqLog;
-  using xe::gpu::TextureReloadSkipPolicyInput;
-
-  // 1. GpuWriteSeqLog: overlapping vs disjoint vs wraparound (2048 entries).
-  GpuWriteSeqLog log;
-  W7_O3B_CHECK(log.seq() == 0u);
-  W7_O3B_CHECK(!log.DidWriteRangeSince(0x10000u, 0x4000u, 0u));
-
-  // Record disjoint GPU write [0x20000, 0x24000).
-  log.RecordWrite(0x20000u, 0x4000u);
-  const uint64_t seq1 = log.seq();
-  W7_O3B_CHECK(seq1 == 1u);
-  W7_O3B_CHECK(!log.DidWriteRangeSince(0x10000u, 0x4000u, 0u));
-  // Adjacent boundary [0x24000, 0x28000) is disjoint from [0x20000, 0x24000).
-  W7_O3B_CHECK(!log.DidWriteRangeSince(0x24000u, 0x4000u, 0u));
-  // Overlapping GPU write after load_seq -> MUST return true (MUST NOT skip!).
-  W7_O3B_CHECK(log.DidWriteRangeSince(0x23FFFu, 0x100u, 0u));
-  // Query after seq1 sees no newer writes.
-  W7_O3B_CHECK(!log.DidWriteRangeSince(0x20000u, 0x4000u, seq1));
-
-  // Record overlapping write after seq1.
-  log.RecordWrite(0x11000u, 0x1000u);
-  W7_O3B_CHECK(log.DidWriteRangeSince(0x10000u, 0x4000u, seq1));
-  W7_O3B_CHECK(!log.DidWriteRangeSince(0x30000u, 0x4000u, seq1));
-
-  // Exact full-capacity boundary (2048 disjoint writes): still exact, NOT wrapped.
-  const uint64_t seq_before_ring = log.seq();
-  for (uint32_t i = 0; i < GpuWriteSeqLog::kLogSize; ++i) {
-    log.RecordWrite(0x04000000u + i * 0x100u, 0x100u);
-  }
-  W7_O3B_CHECK(!log.DidWriteRangeSince(0x00100000u, 0x1000u, seq_before_ring));
-  // One more write (2049 total > kLogSize 2048) -> wraparound -> CONSERVATIVE true!
-  log.RecordWrite(0x05000000u, 0x100u);
-  W7_O3B_CHECK(log.DidWriteRangeSince(0x00100000u, 0x1000u, seq_before_ring));
-
-  // Future after_seq (e.g. after Reset) -> CONSERVATIVE true!
-  const uint64_t high_seq = log.seq();
-  log.Reset();
-  W7_O3B_CHECK(log.seq() == 0u);
-  W7_O3B_CHECK(log.DidWriteRangeSince(0x00100000u, 0x1000u, high_seq));
-
-  // 2. XXH3 texture reload skip eligibility policy.
-  TextureReloadSkipPolicyInput base_ok{};
-  base_ok.cvar_enabled = true;
-  base_ok.scaled_resolve = false;
-  base_ok.has_subresource_watches = false;
-  base_ok.ever_loaded = true;
-  base_ok.gpu_invalidated_since_load = false;
-  base_ok.base_outdated = true;
-  base_ok.mips_outdated = false;
-  base_ok.has_base_hash = true;
-  base_ok.has_mips_hash = false;
-  base_ok.base_size = 64u * 1024u;
-  base_ok.mips_size = 0u;
-  base_ok.max_bytes = 2097152u;
-  W7_O3B_CHECK(CanAttemptUnchangedTextureReloadSkip(base_ok));
-
-  // Disabled cvar -> rejected.
-  {
-    auto p = base_ok;
-    p.cvar_enabled = false;
-    W7_O3B_CHECK(!CanAttemptUnchangedTextureReloadSkip(p));
-  }
-  // scaled_resolve == true -> rejected.
-  {
-    auto p = base_ok;
-    p.scaled_resolve = true;
-    W7_O3B_CHECK(!CanAttemptUnchangedTextureReloadSkip(p));
-  }
-  // has_subresource_watches == true -> rejected.
-  {
-    auto p = base_ok;
-    p.has_subresource_watches = true;
-    W7_O3B_CHECK(!CanAttemptUnchangedTextureReloadSkip(p));
-  }
-  // !ever_loaded -> rejected.
-  {
-    auto p = base_ok;
-    p.ever_loaded = false;
-    W7_O3B_CHECK(!CanAttemptUnchangedTextureReloadSkip(p));
-  }
-  // gpu_invalidated_since_load == true -> rejected.
-  {
-    auto p = base_ok;
-    p.gpu_invalidated_since_load = true;
-    W7_O3B_CHECK(!CanAttemptUnchangedTextureReloadSkip(p));
-  }
-  // Missing stored hash for outdated base -> rejected.
-  {
-    auto p = base_ok;
-    p.has_base_hash = false;
-    W7_O3B_CHECK(!CanAttemptUnchangedTextureReloadSkip(p));
-  }
-  // Size > max_bytes (2 MiB) -> rejected.
-  {
-    auto p = base_ok;
-    p.base_size = 2097153u;
-    W7_O3B_CHECK(!CanAttemptUnchangedTextureReloadSkip(p));
-  }
-  // Combined base + mips exceeding max_bytes -> rejected.
-  {
-    auto p = base_ok;
-    p.mips_outdated = true;
-    p.has_mips_hash = true;
-    p.base_size = 1500000u;
-    p.mips_size = 1000000u;
-    W7_O3B_CHECK(!CanAttemptUnchangedTextureReloadSkip(p));
-    p.mips_size = 500000u;
-    W7_O3B_CHECK(CanAttemptUnchangedTextureReloadSkip(p));
-  }
-}
-
 void TestAllTask3BSourceContracts(const fs::path& cpp_root) {
   const fs::path gpu_dir = cpp_root / "xenia" / "src" / "xenia" / "gpu";
   const std::string cp_h = ReadSourceText(gpu_dir / "command_processor.h");
@@ -505,42 +391,32 @@ void TestAllTask3BSourceContracts(const fs::path& cpp_root) {
                std::string::npos);
   W7_O3B_CHECK(shmem_h.find("__atomic_store_n(&valid_mask_") ==
                std::string::npos);
-  W7_O3B_CHECK(shmem_h.find("class GpuWriteSeqLog") != std::string::npos);
-  W7_O3B_CHECK(shmem_cc.find("gpu_write_seq_log_.RecordWrite(") !=
-               std::string::npos);
-  W7_O3B_CHECK(shmem_cc.find("SharedMemory::HashGuestPhysicalRange(") !=
+  // Wave 7 Onda 4B (Fence #19): gpu_skip_unchanged_texture_reloads &
+  // GpuWriteSeqLog cleanly retired (-1.82% FPS in Onda 3 ABBA); XXH3 remains
+  // only for dynamic writewatch unwatching / SubpageTracker in shared_memory.cc.
+  W7_O3B_CHECK(shmem_h.find("class GpuWriteSeqLog") == std::string::npos);
+  W7_O3B_CHECK(shmem_cc.find("gpu_write_seq_log_") == std::string::npos);
+  W7_O3B_CHECK(shmem_cc.find("SharedMemory::HashGuestPhysicalRange(") ==
                std::string::npos);
   W7_O3B_CHECK(shmem_cc.find("XXH3_64bits(") != std::string::npos);
 
-  // Task 3B.3 TextureCache contracts: opt-in false, 2 MiB default, no
-  // UPDATE_from_*, Android live property, and watch re-armed BEFORE XXH3 hash!
   const std::string tex_h = ReadSourceText(gpu_dir / "texture_cache.h");
   const std::string tex_cc = ReadSourceText(gpu_dir / "texture_cache.cc");
-  W7_O3B_CHECK(tex_cc.find("gpu_skip_unchanged_texture_reloads, false") !=
+  W7_O3B_CHECK(tex_cc.find("gpu_skip_unchanged_texture_reloads") ==
                std::string::npos);
-  W7_O3B_CHECK(tex_cc.find("gpu_skip_unchanged_texture_max_bytes, 2097152") !=
+  W7_O3B_CHECK(tex_cc.find("gpu_skip_unchanged_texture_max_bytes") ==
                std::string::npos);
-  W7_O3B_CHECK(tex_cc.find("UPDATE_from_bool(gpu_skip_unchanged_texture_reloads") ==
+  W7_O3B_CHECK(tex_cc.find("debug.xendroid.skip_unchanged_tex_reloads") ==
                std::string::npos);
-  W7_O3B_CHECK(tex_cc.find("debug.xendroid.skip_unchanged_tex_reloads") !=
+  W7_O3B_CHECK(tex_h.find("gpu_invalidated_since_load_") == std::string::npos);
+  W7_O3B_CHECK(tex_h.find("submission_gpu_write_seqs_") == std::string::npos);
+  W7_O3B_CHECK(tex_cc.find("TryReuseUnchangedTexture") == std::string::npos);
+  W7_O3B_CHECK(tex_cc.find("RecordLoadedTextureHashes") == std::string::npos);
+  // InvalidateAllTextureHashesAndData() remains for XSAV Restore.
+  W7_O3B_CHECK(tex_h.find("void InvalidateAllTextureHashesAndData();") !=
                std::string::npos);
-  W7_O3B_CHECK(tex_h.find("gpu_invalidated_since_load_") != std::string::npos);
-  W7_O3B_CHECK(tex_h.find("submission_gpu_write_seqs_") != std::string::npos);
-
-  // Source-order contract: inside TryReuseUnchangedTexture, MakeUpToDateAndWatch
-  // MUST execute BEFORE HashGuestPhysicalRange (XXH3_64bits)!
-  const size_t reuse_pos =
-      tex_cc.find("bool TextureCache::TryReuseUnchangedTexture(");
-  const size_t record_pos =
-      tex_cc.find("void TextureCache::RecordLoadedTextureHashes(");
-  W7_O3B_CHECK(reuse_pos != std::string::npos &&
-               record_pos != std::string::npos && reuse_pos < record_pos);
-  const std::string reuse_body =
-      tex_cc.substr(reuse_pos, record_pos - reuse_pos);
-  const size_t watch_pos = reuse_body.find("MakeUpToDateAndWatch(");
-  const size_t hash_pos = reuse_body.find("HashGuestPhysicalRange(");
-  W7_O3B_CHECK(watch_pos != std::string::npos &&
-               hash_pos != std::string::npos && watch_pos < hash_pos);
+  W7_O3B_CHECK(tex_cc.find("void TextureCache::InvalidateAllTextureHashesAndData()") !=
+               std::string::npos);
 }
 
 }  // namespace
@@ -549,7 +425,6 @@ int main(int argc, char** argv) {
   TestSharedPageWatchRefcountIsolationAndSaturation();
   TestPm4IbCacheSharedPageWatchRefcount();
   TestSubpageTrackerMultiThreadStress();
-  TestGpuWriteSeqLogAndTextureSkipPolicy();
   const fs::path cpp_root = ResolveCppRoot(argc, argv);
   if (!cpp_root.empty()) {
     TestAllTask3BSourceContracts(cpp_root);

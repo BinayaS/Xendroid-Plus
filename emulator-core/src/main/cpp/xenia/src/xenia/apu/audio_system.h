@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 namespace xe {
@@ -159,6 +160,101 @@ class AudioPauseStateMachine {
   std::atomic<AudioPauseState> state_{AudioPauseState::kRunning};
 };
 
+// Two-phase pause/resume ordering contract for Emulator::Pause()/Resume().
+// XmaDecoder MUST remain active while GuestScheduler parks guest CPUs
+// (PauseForCheckpoint), because a guest audio thread blocked in host
+// XmaContext::WaitForKick() cannot reach a GuestScheduler safepoint until
+// XmaDecoder services its kick (Forza Horizon 4D5309C9 hang fix).
+enum class EmulatorPausePhase : uint8_t {
+  kPauseClientWorker = 0,
+  kPauseGraphics = 1,
+  kParkGuestCpus = 2,
+  kPauseXmaDecoder = 3,
+  kHoldGuestTime = 4,
+};
+
+enum class EmulatorResumePhase : uint8_t {
+  kReleaseGuestTime = 0,
+  kResumeXmaDecoder = 1,
+  kUnparkGuestCpus = 2,
+  kResumeGraphics = 3,
+  kResumeClientWorker = 4,
+};
+
+inline constexpr bool ValidateEmulatorPauseOrder(
+    const EmulatorPausePhase* phases, size_t count) {
+  if (!phases || count < 5) {
+    return false;
+  }
+  size_t idx_client = count;
+  size_t idx_gfx = count;
+  size_t idx_park = count;
+  size_t idx_xma = count;
+  size_t idx_hold = count;
+  for (size_t i = 0; i < count; ++i) {
+    switch (phases[i]) {
+      case EmulatorPausePhase::kPauseClientWorker:
+        idx_client = i;
+        break;
+      case EmulatorPausePhase::kPauseGraphics:
+        idx_gfx = i;
+        break;
+      case EmulatorPausePhase::kParkGuestCpus:
+        idx_park = i;
+        break;
+      case EmulatorPausePhase::kPauseXmaDecoder:
+        idx_xma = i;
+        break;
+      case EmulatorPausePhase::kHoldGuestTime:
+        idx_hold = i;
+        break;
+    }
+  }
+  if (idx_client == count || idx_gfx == count || idx_park == count ||
+      idx_xma == count || idx_hold == count) {
+    return false;
+  }
+  return idx_client < idx_park && idx_park < idx_xma && idx_gfx < idx_hold &&
+         idx_xma < idx_hold;
+}
+
+inline constexpr bool ValidateEmulatorResumeOrder(
+    const EmulatorResumePhase* phases, size_t count) {
+  if (!phases || count < 5) {
+    return false;
+  }
+  size_t idx_unhold = count;
+  size_t idx_xma = count;
+  size_t idx_unpark = count;
+  size_t idx_gfx = count;
+  size_t idx_client = count;
+  for (size_t i = 0; i < count; ++i) {
+    switch (phases[i]) {
+      case EmulatorResumePhase::kReleaseGuestTime:
+        idx_unhold = i;
+        break;
+      case EmulatorResumePhase::kResumeXmaDecoder:
+        idx_xma = i;
+        break;
+      case EmulatorResumePhase::kUnparkGuestCpus:
+        idx_unpark = i;
+        break;
+      case EmulatorResumePhase::kResumeGraphics:
+        idx_gfx = i;
+        break;
+      case EmulatorResumePhase::kResumeClientWorker:
+        idx_client = i;
+        break;
+    }
+  }
+  if (idx_unhold == count || idx_xma == count || idx_unpark == count ||
+      idx_gfx == count || idx_client == count) {
+    return false;
+  }
+  return idx_unhold < idx_xma && idx_xma < idx_unpark &&
+         idx_unpark < idx_client;
+}
+
 }  // namespace apu
 }  // namespace xe
 
@@ -233,6 +329,14 @@ class AudioSystem {
       std::chrono::milliseconds timeout = std::chrono::milliseconds(1000));
   void Pause();
   void Resume();
+  // Two-phase pause/resume for checkpointing: PauseClientWorker() parks the
+  // audio client worker and drivers while keeping XmaDecoder active so guest
+  // CPUs blocked in XmaContext::WaitForKick() can drain and park before
+  // PauseXmaDecoder() stops the XMA worker.
+  void PauseClientWorker();
+  void PauseXmaDecoder();
+  void ResumeXmaDecoder();
+  void ResumeClientWorker();
 
  protected:
   explicit AudioSystem(cpu::Processor* processor);
@@ -299,6 +403,12 @@ class AudioSystem {
   // Save()/Restore() can safely wait out a kTimedOutPause drain without racing.
   std::mutex worker_park_mutex_;
   std::condition_variable worker_park_cv_;
+
+ private:
+  bool PauseClientWorkerLocked();
+  void PauseXmaDecoderLocked();
+  void ResumeXmaDecoderLocked();
+  void ResumeClientWorkerLocked();
 };
 
 }  // namespace apu

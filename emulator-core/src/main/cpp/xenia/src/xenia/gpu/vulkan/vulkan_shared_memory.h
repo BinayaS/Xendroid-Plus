@@ -359,8 +359,8 @@ class VulkanSharedMemory : public SharedMemory {
   VkBuffer host_buffer() const { return host_buffer_; }
 
   // True when the buffer aliases guest RAM directly
-  // (VK_EXT_external_memory_host import). Uploads and memexport readback copies
-  // are then unnecessary.
+  // (VK_EXT_external_memory_host or OPAQUE_FD import). Uploads, staging pools,
+  // and memexport readback copies are then unnecessary.
   bool is_zero_copy() const { return zero_copy_; }
 
   // Returns true if any downloads were submitted to the command processor.

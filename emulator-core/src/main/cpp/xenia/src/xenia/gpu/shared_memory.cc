@@ -126,7 +126,6 @@ bool SharedMemory::InitializeCommon() {
   dirty_score_.assign(size_t(num_system_page_flags_) * 64, 0);
   unwatched_page_count_ = 0;
   unwatch_decay_counter_ = 0;
-  gpu_write_seq_log_.Reset();
 
   if (cvars::shared_memory_page_history) {
     page_history_.resize(kBufferSize >> page_size_log2_);
@@ -233,7 +232,6 @@ void SharedMemory::ShutdownCommon() {
   dirty_score_.clear();
   unwatched_page_count_ = 0;
   unwatch_decay_counter_ = 0;
-  gpu_write_seq_log_.Reset();
   num_system_page_flags_ = 0;
   subpage_tracker_.Reset();
   dirty_subpage_ranges_.clear();
@@ -265,10 +263,6 @@ void SharedMemory::InvalidateAllPages() {
   unwatched_page_count_ = 0;
   unwatch_decay_counter_ = 0;
   subpage_tracker_.InvalidateAll();
-  // Monotonically advance gpu_write_seq_log_ over all 512 MiB (never Reset!)
-  // so any pre-restore Texture::load_gpu_write_seq_ observes a full-range write
-  // and cannot skip reload via XXH3 hash comparison across repeated restores.
-  gpu_write_seq_log_.RecordWrite(0, kBufferSize);
 
   // Mark all chunks dirty so the next copy refreshes everything.
   dirty_blocks_ = 0xFFFFFFFF;
@@ -790,7 +784,6 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
       }
     }
     if (written_by_gpu) {
-      gpu_write_seq_log_.RecordWrite(start, length);
       NotePages<&PageHistory::gpu_write>(start, length);
       if (!page_history_.empty()) {
         for (uint32_t page = valid_page_first; page <= valid_page_last;
@@ -1516,43 +1509,6 @@ bool SharedMemory::IsAnyPageGpuWritten(uint32_t start, uint32_t length) const {
     }
   }
   return false;
-}
-
-uint64_t SharedMemory::gpu_write_seq() const {
-  auto global_lock = global_critical_region_.Acquire();
-  return gpu_write_seq_log_.seq();
-}
-
-bool SharedMemory::DidGpuWriteRangeSince(uint32_t start, uint32_t length,
-                                         uint64_t after_seq) const {
-  auto global_lock = global_critical_region_.Acquire();
-  return gpu_write_seq_log_.DidWriteRangeSince(start, length, after_seq);
-}
-
-bool SharedMemory::HashGuestPhysicalRange(uint32_t start, uint32_t length,
-                                          uint64_t& hash_out) const {
-  if (!length || start >= kBufferSize || (kBufferSize - start) < length) {
-    return false;
-  }
-  auto* phys_heap = memory().GetPhysicalHeap();
-  if (!phys_heap) {
-    return false;
-  }
-  const uint32_t page_start = start & ~UINT32_C(4095);
-  const uint32_t page_end = (start + length - 1u) & ~UINT32_C(4095);
-  for (uint32_t addr = page_start; addr <= page_end; addr += 4096u) {
-    uint32_t protect = 0;
-    if (!phys_heap->QueryProtectUnlocked(addr, &protect) ||
-        !(protect & kMemoryProtectRead)) {
-      return false;
-    }
-  }
-  const uint8_t* ptr = memory().TranslatePhysical<const uint8_t*>(start);
-  if (!ptr) {
-    return false;
-  }
-  hash_out = XXH3_64bits(ptr, size_t(length));
-  return true;
 }
 
 template <typename T>

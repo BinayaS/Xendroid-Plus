@@ -112,10 +112,8 @@ bool VulkanSharedMemory::Initialize() {
       TryInitializeZeroCopy()) {
     last_usage_ = Usage::kTransferDestination;
     last_written_range_ = std::make_pair<uint32_t, uint32_t>(0, 0);
-    upload_buffer_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
-        vulkan_device, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        xe::align(ui::vulkan::VulkanUploadBufferPool::kDefaultPageSize,
-                  size_t(1) << page_size_log2()));
+    // Zero-copy aliases guest RAM directly (UploadUnitRanges returns early
+    // without touching staging buffers), so skip staging pool allocation.
     return true;
   }
 
@@ -762,7 +760,53 @@ bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy() {
     }
 
     VkMemoryRequirements mem_req = {};
-    dfn.vkGetBufferMemoryRequirements(device, buffer, &mem_req);
+    bool prefers_dedicated = false;
+    bool requires_dedicated = false;
+    if (vulkan_device->extensions().ext_1_1_KHR_get_memory_requirements2 &&
+        dfn.vkGetBufferMemoryRequirements2) {
+      VkBufferMemoryRequirementsInfo2 req_info = {};
+      req_info.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+      req_info.buffer = buffer;
+      VkMemoryDedicatedRequirements ded_req = {};
+      ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+      VkMemoryRequirements2 mem_req2 = {};
+      mem_req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+      mem_req2.pNext = &ded_req;
+      dfn.vkGetBufferMemoryRequirements2(device, &req_info, &mem_req2);
+      mem_req = mem_req2.memoryRequirements;
+      prefers_dedicated = ded_req.prefersDedicatedAllocation == VK_TRUE;
+      requires_dedicated = ded_req.requiresDedicatedAllocation == VK_TRUE;
+    } else {
+      dfn.vkGetBufferMemoryRequirements(device, buffer, &mem_req);
+    }
+
+    uint32_t ext_features = memory().external_physical_memory_features();
+    if (const ui::vulkan::VulkanInstance* const vk_inst =
+            vulkan_device->vulkan_instance()) {
+      if (vk_inst->functions().vkGetInstanceProcAddr &&
+          vk_inst->instance() != VK_NULL_HANDLE) {
+        auto get_ext_buf_props =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+                vk_inst->functions().vkGetInstanceProcAddr(
+                    vk_inst->instance(),
+                    "vkGetPhysicalDeviceExternalBufferProperties"));
+        if (get_ext_buf_props) {
+          VkPhysicalDeviceExternalBufferInfo ext_buf_info = {};
+          ext_buf_info.sType =
+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+          ext_buf_info.usage = buffer_create_info.usage;
+          ext_buf_info.handleType =
+              VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+          VkExternalBufferProperties ext_buf_props = {};
+          ext_buf_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+          get_ext_buf_props(vulkan_device->physical_device(), &ext_buf_info,
+                            &ext_buf_props);
+          ext_features = static_cast<uint32_t>(
+              ext_buf_props.externalMemoryProperties.externalMemoryFeatures);
+        }
+      }
+    }
+
     if (exported_size != 0 && mem_req.size > exported_size) {
       dfn.vkDestroyBuffer(device, buffer, nullptr);
       if (try_bda) {
@@ -772,6 +816,23 @@ bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy() {
           "Shared memory OPAQUE_FD import: required size {} exceeds exported "
           "size {}",
           uint64_t(mem_req.size), uint64_t(exported_size));
+      return false;
+    }
+
+    const OpaqueFdExternalFeatureDecision ext_decision =
+        EvaluateOpaqueFdExternalFeatures(
+            ext_features, uint64_t(mem_req.size), uint64_t(exported_size),
+            prefers_dedicated, requires_dedicated);
+    if (!ext_decision.supported) {
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      if (try_bda) {
+        continue;
+      }
+      XELOGW(
+          "Shared memory OPAQUE_FD import: external features unsupported "
+          "(features=0x{:X}, reason={})",
+          ext_features,
+          OpaqueFdRejectReasonToString(ext_decision.reject_reason));
       return false;
     }
 
@@ -798,9 +859,12 @@ bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy() {
       return false;
     }
 
+    const VkDeviceSize import_alloc_size =
+        static_cast<VkDeviceSize>(ext_decision.alloc_size);
+
     VkMemoryAllocateInfo alloc_info = {};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    alloc_info.allocationSize = mem_req.size;
+    alloc_info.allocationSize = import_alloc_size;
     alloc_info.memoryTypeIndex = memory_type;
 
     VkImportMemoryFdInfoKHR import_fd_info = {};
@@ -810,9 +874,12 @@ bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy() {
     import_fd_info.pNext = alloc_info.pNext;
     alloc_info.pNext = &import_fd_info;
 
+    const bool use_dedicated =
+        vulkan_device->extensions().ext_1_1_KHR_dedicated_allocation &&
+        (ext_decision.dedicated_allocation ||
+         memory().external_physical_requires_dedicated());
     VkMemoryDedicatedAllocateInfo dedicated_info = {};
-    if (vulkan_device->extensions().ext_1_1_KHR_dedicated_allocation &&
-        (exported_size == 0 || mem_req.size == exported_size)) {
+    if (use_dedicated) {
       dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
       dedicated_info.buffer = buffer;
       dedicated_info.pNext = alloc_info.pNext;
@@ -883,9 +950,11 @@ bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy() {
     // vA0000000/vC0000000/vE0000000 retain write-watch protection.
     memory().SetPhysicalAliasSkipHostProtect(true);
     XELOGI(
-        "Shared memory: using clean-room OPAQUE_FD zero-copy guest RAM import "
-        "(size=0x{:X}, mem_type={}, bda=0x{:X})",
-        uint64_t(buffer_size), memory_type, uint64_t(buffer_device_address_));
+        "[OPAQUE_FD] Shared memory zero-copy guest RAM import active "
+        "(size=0x{:X}, alloc_size=0x{:X}, dedicated={}, mem_type={}, "
+        "bda=0x{:X}, upload_pool=skipped)",
+        uint64_t(buffer_size), uint64_t(import_alloc_size), use_dedicated,
+        memory_type, uint64_t(buffer_device_address_));
     return true;
   }
   return false;
@@ -985,15 +1054,21 @@ void VulkanSharedMemory::Shutdown(bool from_destructor) {
 void VulkanSharedMemory::ClearCache() {
   SharedMemory::ClearCache();
 
-  upload_buffer_pool_->ClearCache();
+  if (upload_buffer_pool_) {
+    upload_buffer_pool_->ClearCache();
+  }
 }
 
 void VulkanSharedMemory::CompletedSubmissionUpdated() {
-  upload_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
+  if (upload_buffer_pool_) {
+    upload_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
+  }
 }
 
 void VulkanSharedMemory::EndSubmission() {
-  upload_buffer_pool_->FlushWrites();
+  if (upload_buffer_pool_) {
+    upload_buffer_pool_->FlushWrites();
+  }
   if (++zero_copy_prop_poll_counter_ >= 30) {
     zero_copy_prop_poll_counter_ = 0;
     PollZeroCopyUploadProperty();
@@ -1621,6 +1696,10 @@ bool VulkanSharedMemory::UploadUnitRanges(
 
   auto upload_span = [&](uint32_t upload_range_start,
                          uint32_t upload_range_length) -> bool {
+    if (!upload_buffer_pool_) {
+      XELOGE("Shared memory: upload_buffer_pool_ unavailable for staging path");
+      return false;
+    }
     while (upload_range_length) {
       VkBuffer upload_buffer;
       VkDeviceSize upload_buffer_offset, upload_buffer_size;

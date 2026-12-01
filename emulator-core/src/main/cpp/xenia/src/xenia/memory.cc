@@ -237,22 +237,7 @@ Memory::~Memory() {
 bool Memory::Initialize() {
   file_name_ = fmt::format("xenia_memory_{}", Clock::QueryHostTickCount());
 
-  // Create main page file-backed mapping. This is all reserved but
-  // uncommitted (so it shouldn't expand page file).
-  // Entire 4gb space + 512mb physical, plus alignment slack for 4K offset
-  // mappings on platforms with larger pages.
-  const size_t mapping_size =
-      xe::round_up(0x120000000ull + system_allocation_granularity_,
-                   system_allocation_granularity_);
-  mapping_ = xe::memory::CreateFileMappingHandle(
-      file_name_, mapping_size, xe::memory::PageAccess::kReadWrite, false);
-  if (mapping_ == xe::memory::kFileMappingHandleInvalid) {
-    XELOGE("Unable to reserve the 4gb guest address space.");
-    assert_always();
-    return false;
-  }
-
-#if !XE_PLATFORM_WIN32
+#if !XE_PLATFORM_WIN32 && !XE_PLATFORM_MAC
   if (IsGuestRamOpaqueFdEnabled()) {
     const size_t phys_alloc_size = ComputeOpaqueFdPhysicalAllocationSize(
         0x20000000ull, system_allocation_granularity_);
@@ -276,6 +261,26 @@ bool Memory::Initialize() {
     }
   }
 #endif
+
+  // Create main page file-backed mapping. This is all reserved but
+  // uncommitted (so it shouldn't expand page file).
+  // When OPAQUE_FD backs physical views (>= 0x100000000), only 4 GiB is
+  // needed for virtual views; otherwise reserve 4 GiB + 512 MiB physical +
+  // alignment slack for 4K offset mappings on platforms with larger pages.
+  const size_t mapping_size = static_cast<size_t>(ComputePrimaryMappingSize(
+      has_external_physical_fd(), system_allocation_granularity_));
+  mapping_ = xe::memory::CreateFileMappingHandle(
+      file_name_, mapping_size, xe::memory::PageAccess::kReadWrite, false);
+  if (mapping_ == xe::memory::kFileMappingHandleInvalid) {
+    if (guest_ram_opaque_fd_) {
+      guest_ram_opaque_fd_->Shutdown();
+      guest_ram_opaque_fd_.reset();
+      physical_mapping_ = xe::memory::kFileMappingHandleInvalid;
+    }
+    XELOGE("Unable to reserve the 4gb guest address space.");
+    assert_always();
+    return false;
+  }
 
 #if XE_PLATFORM_MAC
   // On macOS, reserve a contiguous region chosen by the OS, then map views
@@ -313,11 +318,20 @@ bool Memory::Initialize() {
   if (!mapping_base_ && has_external_physical_fd()) {
     XELOGW(
         "Memory: MapViews failed with OPAQUE_FD physical backing; tearing "
-        "down OPAQUE_FD and retrying with standard mapping_");
+        "down OPAQUE_FD and retrying with full standard mapping_");
     guest_ram_opaque_fd_->Shutdown();
     guest_ram_opaque_fd_.reset();
     physical_mapping_ = xe::memory::kFileMappingHandleInvalid;
-    mapping_base_ = try_map_views();
+    xe::memory::CloseFileMappingHandle(mapping_, file_name_);
+    mapping_ = xe::memory::kFileMappingHandleInvalid;
+    const size_t full_mapping_size = static_cast<size_t>(
+        ComputePrimaryMappingSize(false, system_allocation_granularity_));
+    mapping_ = xe::memory::CreateFileMappingHandle(
+        file_name_, full_mapping_size, xe::memory::PageAccess::kReadWrite,
+        false);
+    if (mapping_ != xe::memory::kFileMappingHandleInvalid) {
+      mapping_base_ = try_map_views();
+    }
   }
   if (!mapping_base_) {
     XELOGE("Unable to find a continuous block in the 64bit address space.");

@@ -1189,8 +1189,25 @@ void AudioSystem::RebindHostThreadHandle(kernel::KernelState* kernel_state) {
 
 void AudioSystem::Pause() {
   std::lock_guard<std::mutex> pause_lock(pause_mutex_);
-  if (!pause_state_.BeginPause()) {
+  if (!PauseClientWorkerLocked()) {
     return;
+  }
+  PauseXmaDecoderLocked();
+}
+
+void AudioSystem::PauseClientWorker() {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  PauseClientWorkerLocked();
+}
+
+void AudioSystem::PauseXmaDecoder() {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  PauseXmaDecoderLocked();
+}
+
+bool AudioSystem::PauseClientWorkerLocked() {
+  if (!pause_state_.BeginPause()) {
+    return false;
   }
 
   constexpr auto kPauseTimeout = AudioPauseStateMachine::kDefaultPauseTimeout;
@@ -1214,13 +1231,13 @@ void AudioSystem::Pause() {
       XELOGW(
           "AudioSystem::Pause: audio worker did not acknowledge pause within "
           "{} ms (likely blocked in guest audio callback); pausing audio "
-          "drivers and XMA decoder anyway",
+          "drivers anyway",
           kPauseTimeout.count());
     }
   }
 
-  // Pause drivers and XMA decoder even after a worker acknowledgement timeout
-  // so Emulator::Pause() can still quiesce GPU and guest clock without
+  // Pause audio output drivers even after a worker acknowledgement timeout
+  // so Emulator::Pause() can still quiesce GPU and guest CPUs without
   // blocking xe_lifecycle indefinitely.
   {
     std::lock_guard<std::mutex> clients_lock(clients_mutex_);
@@ -1230,12 +1247,38 @@ void AudioSystem::Pause() {
       }
     }
   }
+  return true;
+}
 
-  xma_decoder_->Pause();
+void AudioSystem::PauseXmaDecoderLocked() {
+  if (xma_decoder_) {
+    xma_decoder_->Pause();
+  }
 }
 
 void AudioSystem::Resume() {
   std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  ResumeXmaDecoderLocked();
+  ResumeClientWorkerLocked();
+}
+
+void AudioSystem::ResumeXmaDecoder() {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  ResumeXmaDecoderLocked();
+}
+
+void AudioSystem::ResumeClientWorker() {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  ResumeClientWorkerLocked();
+}
+
+void AudioSystem::ResumeXmaDecoderLocked() {
+  if (xma_decoder_) {
+    xma_decoder_->Resume();
+  }
+}
+
+void AudioSystem::ResumeClientWorkerLocked() {
   const auto action = pause_state_.BeginResume();
   if (action == AudioResumeAction::kAlreadyRunning) {
     return;
@@ -1253,8 +1296,6 @@ void AudioSystem::Resume() {
   if (action == AudioResumeAction::kResumeAndWakeWorker) {
     resume_event_->Set();
   }
-
-  xma_decoder_->Resume();
 }
 
 }  // namespace apu

@@ -6,7 +6,7 @@
 //      body span-ordinal CallExtern/TryEmitInlineHleSync, tail EmitPreemptCheck,
 //      both g2h_kind=1/2, x29 scrubbing, and fail-closed rejection)
 //   3. 20x restore re-arm coherence for PhysicalReadWatchBitmap, SubpageTracker,
-//      SharedPageWatchRefcount (kShader + kPm4Ib), GpuWriteSeqLog + XXH3 cache
+//      SharedPageWatchRefcount (kShader + kPm4Ib), and SubpageTracker XXH3 cache
 //   4. AudioPauseStateMachine kTimedOutPause blocking concurrent Save/Restore
 //   5. HostWaitTripwireTracker under 45s XSAV pause -> 0 false positives
 //   6. 20x cycles + TSan stress for DescriptorBufferRing, PendingUmaReadbackQueue,
@@ -634,7 +634,6 @@ void TestCrossProcessColdStartA64StackRelocation() {
 // ============================================================================
 void TestPostRestoreWatchAndCacheCoherence20x() {
   constexpr int kCycles = 20;
-  constexpr uint32_t kSharedMemSize = 512u * 1024u * 1024u;
 
   // PhysicalReadWatchBitmap (#163): clear on Memory::Restore + clean re-arm.
   xe::PhysicalReadWatchBitmap rw_bmp;
@@ -703,21 +702,22 @@ void TestPostRestoreWatchAndCacheCoherence20x() {
     ADV_CHECK(!refs.IsPageArmedAny(page_idx));
   }
 
-  // GpuWriteSeqLog monotonic advance + TextureCache XXH3 content invalidation.
-  xe::gpu::GpuWriteSeqLog seq_log;
-  uint64_t prev_seq = seq_log.seq();
+  // SubpageTracker XXH3 upload hash invalidation across 20x restores
+  // (GpuWriteSeqLog & gpu_skip_unchanged_texture_reloads retired in Onda 4B).
   std::vector<uint8_t> tex_bytes(4096, 0x3Cu);
   for (int c = 0; c < kCycles; ++c) {
-    const uint64_t loaded_seq = seq_log.seq();
+    const uint32_t addr = 0x01000000u + uint32_t(c) * 0x4000u;
+    const uint32_t sp = addr >> 12;
     const uint64_t hash_before = Xxh3Fn(tex_bytes.data(), tex_bytes.size());
-    // InvalidateAllPages advances seq over entire 512 MiB (never resets!).
-    seq_log.RecordWrite(0u, kSharedMemSize);
-    const uint64_t after_seq = seq_log.seq();
-    ADV_CHECK(after_seq > prev_seq);
-    ADV_CHECK(seq_log.DidWriteRangeSince(0x01000000u, 4096u, loaded_seq));
+    subpages.MarkRangeValid(addr, 0x4000u, /*written_by_gpu=*/false);
+    subpages.SetSubpageUploadHash(sp, hash_before);
+    ADV_CHECK(subpages.IsRangeValid(addr, 0x4000u));
+    ADV_CHECK(subpages.hash_valid_mask(addr >> 14) != 0u);
+    subpages.InvalidateAll();
+    ADV_CHECK(!subpages.IsRangeValid(addr, 0x4000u));
+    ADV_CHECK(subpages.hash_valid_mask(addr >> 14) == 0u);
     tex_bytes[c] ^= 0xFFu;
     ADV_CHECK(Xxh3Fn(tex_bytes.data(), tex_bytes.size()) != hash_before);
-    prev_seq = after_seq;
   }
 }
 

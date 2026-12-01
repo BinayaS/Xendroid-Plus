@@ -1712,14 +1712,21 @@ void Emulator::Pause() {
   // Park the subsystems while the guest clock still runs: the vblank pacer on
   // Android derives its deadlines from QueryGuestTickCount(), and a mid-packet
   // WAIT_REG_MEM in the command processor can only drain while vblanks keep
-  // advancing. Audio first so an in-flight guest audio callback drains while
-  // CP and vblank are live; then Graphics/CP; then cooperative GuestScheduler,
-  // TimerQueue, and KernelState dispatch thread.
-  audio_system_->Pause();
+  // advancing. Two-phase audio pause eliminates the AB-BA deadlock where
+  // XmaDecoder::Pause() parks the XMA worker while a guest audio CPU is still
+  // blocked in host XmaContext::WaitForKick() (Forza Horizon 4D5309C9):
+  // 1. PauseClientWorker() stops new guest audio callbacks & pauses AAudio
+  //    while keeping XmaDecoder live.
+  // 2. graphics_system_->Pause() drains CP + gates vblank while clock is live.
+  // 3. kernel_state_->PauseForCheckpoint() parks all guest CPUs + I/O (any
+  //    in-flight WaitForKick completes immediately because XmaDecoder is live).
+  // 4. PauseXmaDecoder() parks the XMA worker with zero active guest CPUs.
+  audio_system_->PauseClientWorker();
   graphics_system_->Pause();
   if (kernel_state_) {
     kernel_state_->PauseForCheckpoint();
   }
+  audio_system_->PauseXmaDecoder();
 
   // Only once every thread is parked: the guest time must not advance while
   // paused, but it has to advance until the park has actually happened.
@@ -1738,12 +1745,14 @@ void Emulator::Resume() {
   Clock::HoldGuestTime(false);
   XELOGI("! EMULATOR RESUMED !");
 
-  // Reverse of Pause().
+  // Exact reverse of Pause(): wake XmaDecoder BEFORE releasing guest CPUs so
+  // the first Context*Kick immediately finds a live XMA worker.
+  audio_system_->ResumeXmaDecoder();
   if (kernel_state_) {
     kernel_state_->ResumeFromCheckpoint();
   }
   graphics_system_->Resume();
-  audio_system_->Resume();
+  audio_system_->ResumeClientWorker();
 }
 
 bool Emulator::SaveToStream(ByteStream* stream) {

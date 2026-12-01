@@ -212,6 +212,20 @@ inline bool ComputeHostProtectSpan(uint32_t start_page, uint32_t page_count,
   return out_host_end > out_host_start;
 }
 
+// Computes the required size of the primary memfd/pagefile mapping_.
+// When an external physical OPAQUE_FD backs offsets >= 0x100000000, the
+// primary mapping only needs the 4 GiB virtual window (0x100000000) instead
+// of 4.5 GiB + granularity, avoiding an unused 512 MiB physical tail.
+inline constexpr uint64_t ComputePrimaryMappingSize(
+    bool has_external_physical_fd, uint64_t allocation_granularity) {
+  const uint64_t gran =
+      allocation_granularity > 0u ? allocation_granularity : uint64_t{0x1000u};
+  const uint64_t raw_size =
+      has_external_physical_fd ? uint64_t{0x100000000ull}
+                               : (uint64_t{0x120000000ull} + gran);
+  return ((raw_size + gran - 1u) / gran) * gran;
+}
+
 }  // namespace xe
 
 #if !defined(XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY)
@@ -734,6 +748,15 @@ class Memory {
   }
   size_t external_physical_alloc_size() const {
     return has_external_physical_fd() ? guest_ram_opaque_fd_->alloc_size() : 0;
+  }
+  uint32_t external_physical_memory_features() const {
+    return has_external_physical_fd()
+               ? guest_ram_opaque_fd_->external_memory_features()
+               : 0u;
+  }
+  bool external_physical_requires_dedicated() const {
+    return has_external_physical_fd() &&
+           guest_ram_opaque_fd_->requires_dedicated_allocation();
   }
   const std::array<uint8_t, GuestRamOpaqueFd::kUuidSize>&
   external_physical_device_uuid() const {

@@ -607,114 +607,6 @@ class SubpageTracker {
   std::unique_ptr<std::atomic<uint64_t>[]> upload_hash_;
 };
 
-// Fixed-size circular ring log of GPU physical memory writes (e.g. resolves,
-// memexports) keyed by a monotonic sequence number. Used by TextureCache to
-// guarantee XXH3 unchanged-texture reload skipping never ignores a GPU write
-// to guest-aliased memory. Conservatively returns true on ring wraparound.
-class GpuWriteSeqLog {
- public:
-  static constexpr uint32_t kLogSize = 2048u;
-  static_assert((kLogSize & (kLogSize - 1u)) == 0u);
-
-  struct Entry {
-    uint32_t start = 0;
-    uint32_t end = 0;  // exclusive end
-  };
-
-  void Reset() {
-    seq_ = 0;
-    entries_.fill(Entry{});
-  }
-
-  uint64_t seq() const { return seq_; }
-
-  void RecordWrite(uint32_t start, uint32_t length) {
-    if (!length) {
-      return;
-    }
-    const uint64_t end64 = uint64_t(start) + uint64_t(length);
-    const uint32_t end = end64 > UINT32_MAX ? UINT32_MAX : uint32_t(end64);
-    entries_[seq_ & (kLogSize - 1u)] = Entry{start, end};
-    ++seq_;
-  }
-
-  bool DidWriteRangeSince(uint32_t start, uint32_t length,
-                          uint64_t after_seq) const {
-    if (!length) {
-      return false;
-    }
-    if (after_seq > seq_) {
-      // Conservative: sequence was reset or wrapped past caller's snapshot.
-      return true;
-    }
-    const uint64_t delta = seq_ - after_seq;
-    if (delta == 0) {
-      return false;
-    }
-    if (delta > kLogSize) {
-      // Conservative: ring wrapped around and oldest entries were overwritten.
-      return true;
-    }
-    const uint64_t range_end64 = uint64_t(start) + uint64_t(length);
-    const uint32_t range_end =
-        range_end64 > UINT32_MAX ? UINT32_MAX : uint32_t(range_end64);
-    for (uint64_t s = after_seq; s < seq_; ++s) {
-      const Entry& e = entries_[s & (kLogSize - 1u)];
-      if (start < e.end && e.start < range_end) {
-        return true;
-      }
-    }
-    return false;
-  }
-
- private:
-  uint64_t seq_ = 0;
-  std::array<Entry, kLogSize> entries_{};
-};
-
-// Pure eligibility policy for XXH3 unchanged-texture reload skipping.
-struct TextureReloadSkipPolicyInput {
-  bool cvar_enabled = false;
-  bool scaled_resolve = false;
-  bool has_subresource_watches = false;
-  bool ever_loaded = false;
-  bool gpu_invalidated_since_load = false;
-  bool base_outdated = false;
-  bool mips_outdated = false;
-  bool has_base_hash = false;
-  bool has_mips_hash = false;
-  uint32_t base_size = 0;
-  uint32_t mips_size = 0;
-  uint32_t max_bytes = 0;
-};
-
-inline bool CanAttemptUnchangedTextureReloadSkip(
-    const TextureReloadSkipPolicyInput& in) noexcept {
-  if (!in.cvar_enabled || in.scaled_resolve || in.has_subresource_watches ||
-      !in.ever_loaded || in.gpu_invalidated_since_load || in.max_bytes == 0u) {
-    return false;
-  }
-  if (!in.base_outdated && !in.mips_outdated) {
-    return false;
-  }
-  uint64_t total_bytes = 0;
-  if (in.base_outdated) {
-    if (!in.has_base_hash || in.base_size == 0u ||
-        in.base_size > in.max_bytes) {
-      return false;
-    }
-    total_bytes += in.base_size;
-  }
-  if (in.mips_outdated) {
-    if (!in.has_mips_hash || in.mips_size == 0u ||
-        in.mips_size > in.max_bytes) {
-      return false;
-    }
-    total_bytes += in.mips_size;
-  }
-  return total_bytes > 0u && total_bytes <= uint64_t(in.max_bytes);
-}
-
 }  // namespace gpu
 }  // namespace xe
 
@@ -831,15 +723,6 @@ class SharedMemory {
   // resolve against another.
   bool IsRangeGpuWritten(uint32_t start, uint32_t length) const;
   bool IsAnyPageGpuWritten(uint32_t start, uint32_t length) const;
-
-  using GpuWriteSeqLog = xe::gpu::GpuWriteSeqLog;
-  uint64_t gpu_write_seq() const;
-  bool DidGpuWriteRangeSince(uint32_t start, uint32_t length,
-                             uint64_t after_seq) const;
-  // Safely computes XXH3_64bits over guest physical range [start, start +
-  // length) after verifying every covered 4 KB page has kMemoryProtectRead.
-  bool HashGuestPhysicalRange(uint32_t start, uint32_t length,
-                              uint64_t& hash_out) const;
 
   void TryFindUploadRange(const uint32_t& block_first,
                           const uint32_t& block_last,
@@ -1087,7 +970,6 @@ class SharedMemory {
       bool from_unwatch_verify);
 
   SubpageTracker subpage_tracker_;
-  GpuWriteSeqLog gpu_write_seq_log_;
   std::vector<std::pair<uint32_t, uint32_t>> dirty_subpage_ranges_;
   std::vector<std::pair<uint32_t, uint32_t>> filtered_subpage_ranges_;
   std::vector<uint32_t> newly_full_host_pages_;

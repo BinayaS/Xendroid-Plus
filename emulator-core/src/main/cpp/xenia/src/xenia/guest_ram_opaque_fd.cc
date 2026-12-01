@@ -76,9 +76,20 @@ void GuestRamOpaqueFd::Shutdown() {
   alloc_size_ = 0;
   device_uuid_.fill(0);
   driver_uuid_.fill(0);
+  last_preflight_result_ = OpaqueFdPreflightResult{};
 }
 
 #if XE_PLATFORM_LINUX || XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+
+static_assert(kOpaqueFdExtFeatureDedicatedOnlyBit ==
+                  VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT,
+              "DEDICATED_ONLY bit mismatch");
+static_assert(kOpaqueFdExtFeatureExportableBit ==
+                  VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT,
+              "EXPORTABLE bit mismatch");
+static_assert(kOpaqueFdExtFeatureImportableBit ==
+                  VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+              "IMPORTABLE bit mismatch");
 
 namespace {
 
@@ -205,27 +216,40 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
                                            size_t alloc_size) {
   Shutdown();
 
+  bool used_custom_driver = false;
+  auto reject = [&](OpaqueFdRejectReason reason, const char* detail) -> bool {
+    last_preflight_result_.reject_reason = reason;
+    XELOGW(
+        "[OPAQUE_FD] status=REJECT reason={} driver_id={} driver='{}' "
+        "info='{}' device='{}' custom_icd={} ext_features=0x{:X} dedicated={} "
+        "mem_type={} size=0x{:X} detail={}",
+        OpaqueFdRejectReasonToString(reason), last_preflight_result_.driver_id,
+        last_preflight_result_.driver_name, last_preflight_result_.driver_info,
+        last_preflight_result_.device_name, used_custom_driver,
+        last_preflight_result_.external_memory_features,
+        last_preflight_result_.dedicated_allocation,
+        last_preflight_result_.selected_memory_type,
+        last_preflight_result_.exported_size, detail ? detail : "");
+    return false;
+  };
+
   const size_t page_bytes = xe::memory::page_size();
   if (page_bytes == 0 || alloc_size < page_bytes) {
-    XELOGW("GuestRamOpaqueFd: invalid alloc_size={} (page_size={})", alloc_size,
-           page_bytes);
-    return false;
+    return reject(OpaqueFdRejectReason::kInvalidSize, "invalid_alloc_size");
   }
   alloc_size = ((alloc_size + page_bytes - 1u) / page_bytes) * page_bytes;
 
   TempVulkanContext ctx;
-  bool used_custom_driver = false;
   ctx.loader = OpenVulkanLoader(vulkan_lib_path, used_custom_driver);
   if (!ctx.loader) {
-    XELOGW("GuestRamOpaqueFd: unable to open Vulkan loader");
-    return false;
+    return reject(OpaqueFdRejectReason::kLoaderUnavailable, "dlopen_failed");
   }
 
   auto get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
       dlsym(ctx.loader, "vkGetInstanceProcAddr"));
   if (!get_instance_proc) {
-    XELOGW("GuestRamOpaqueFd: vkGetInstanceProcAddr missing");
-    return false;
+    return reject(OpaqueFdRejectReason::kLoaderUnavailable,
+                  "vkGetInstanceProcAddr_missing");
   }
 
   auto vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(
@@ -234,7 +258,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
       reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
           get_instance_proc(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
   if (!vkCreateInstance) {
-    return false;
+    return reject(OpaqueFdRejectReason::kLoaderUnavailable,
+                  "vkCreateInstance_missing");
   }
 
   uint32_t loader_version = VK_API_VERSION_1_0;
@@ -242,9 +267,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
     vkEnumerateInstanceVersion(&loader_version);
   }
   if (loader_version < VK_API_VERSION_1_1) {
-    XELOGW("GuestRamOpaqueFd: Vulkan 1.1+ required (loader version=0x{:X})",
-           loader_version);
-    return false;
+    return reject(OpaqueFdRejectReason::kVulkanVersionTooOld,
+                  "loader_below_1_1");
   }
 
   VkApplicationInfo app_info = {};
@@ -253,7 +277,9 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
   app_info.applicationVersion = 1;
   app_info.pEngineName = "Xenia";
   app_info.engineVersion = 1;
-  app_info.apiVersion = VK_API_VERSION_1_1;
+  app_info.apiVersion =
+      loader_version >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2
+                                           : VK_API_VERSION_1_1;
 
   VkInstanceCreateInfo inst_info = {};
   inst_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -261,8 +287,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
 
   if (vkCreateInstance(&inst_info, nullptr, &ctx.instance) != VK_SUCCESS ||
       ctx.instance == VK_NULL_HANDLE) {
-    XELOGW("GuestRamOpaqueFd: vkCreateInstance failed");
-    return false;
+    return reject(OpaqueFdRejectReason::kLoaderUnavailable,
+                  "vkCreateInstance_failed");
   }
 
   ctx.vkDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(
@@ -301,22 +327,23 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
       !vkGetPhysicalDeviceMemoryProperties ||
       !vkGetPhysicalDeviceQueueFamilyProperties || !vkCreateDevice ||
       !vkGetDeviceProcAddr) {
-    XELOGW("GuestRamOpaqueFd: missing core Vulkan 1.1 instance entry points");
-    return false;
+    return reject(OpaqueFdRejectReason::kVulkanVersionTooOld,
+                  "missing_vk11_instance_procs");
   }
 
   uint32_t pd_count = 0;
   if (vkEnumeratePhysicalDevices(ctx.instance, &pd_count, nullptr) !=
           VK_SUCCESS ||
       pd_count == 0) {
-    XELOGW("GuestRamOpaqueFd: no Vulkan physical devices found");
-    return false;
+    return reject(OpaqueFdRejectReason::kLoaderUnavailable,
+                  "no_physical_devices");
   }
   std::vector<VkPhysicalDevice> physical_devices(pd_count);
   if (vkEnumeratePhysicalDevices(ctx.instance, &pd_count,
                                  physical_devices.data()) != VK_SUCCESS ||
       pd_count == 0) {
-    return false;
+    return reject(OpaqueFdRejectReason::kLoaderUnavailable,
+                  "enumerate_physical_devices_failed");
   }
 
   VkPhysicalDevice physical_device = physical_devices[0];
@@ -342,30 +369,47 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
       selected_props2 = props2;
     }
   }
+  last_preflight_result_.device_name = selected_props2.properties.deviceName;
 
   if (selected_props2.properties.apiVersion < VK_API_VERSION_1_1) {
-    XELOGW("GuestRamOpaqueFd: physical device '{}' apiVersion=0x{:X} < 1.1",
-           selected_props2.properties.deviceName,
-           selected_props2.properties.apiVersion);
-    return false;
+    return reject(OpaqueFdRejectReason::kVulkanVersionTooOld,
+                  "device_api_below_1_1");
   }
 
   uint32_t ext_count = 0;
   if (vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &ext_count,
                                            nullptr) != VK_SUCCESS) {
-    return false;
+    return reject(OpaqueFdRejectReason::kNoExtension,
+                  "enumerate_device_exts_failed");
   }
   std::vector<VkExtensionProperties> dev_exts(ext_count);
   if (ext_count > 0 &&
       vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &ext_count,
                                            dev_exts.data()) != VK_SUCCESS) {
-    return false;
+    return reject(OpaqueFdRejectReason::kNoExtension,
+                  "enumerate_device_exts_read_failed");
   }
+
+  // Query VkPhysicalDeviceDriverProperties when Vulkan 1.2+ or
+  // VK_KHR_driver_properties is advertised (Adreno stock / Turnip / Mali /
+  // PanVK diagnostics).
+  if (selected_props2.properties.apiVersion >= VK_API_VERSION_1_2 ||
+      HasExtension(dev_exts, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
+    VkPhysicalDeviceDriverProperties driver_props = {};
+    driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    VkPhysicalDeviceProperties2 driver_props2 = {};
+    driver_props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    driver_props2.pNext = &driver_props;
+    vkGetPhysicalDeviceProperties2(physical_device, &driver_props2);
+    last_preflight_result_.driver_id =
+        static_cast<uint32_t>(driver_props.driverID);
+    last_preflight_result_.driver_name = driver_props.driverName;
+    last_preflight_result_.driver_info = driver_props.driverInfo;
+  }
+
   if (!HasExtension(dev_exts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)) {
-    XELOGW(
-        "GuestRamOpaqueFd: VK_KHR_external_memory_fd not advertised on '{}'",
-        selected_props2.properties.deviceName);
-    return false;
+    return reject(OpaqueFdRejectReason::kNoExtension,
+                  "VK_KHR_external_memory_fd_missing");
   }
 
   constexpr VkBufferUsageFlags kSharedMemoryUsage =
@@ -383,16 +427,18 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
                                               &ext_buf_props);
   const VkExternalMemoryFeatureFlags ext_features =
       ext_buf_props.externalMemoryProperties.externalMemoryFeatures;
-  constexpr VkExternalMemoryFeatureFlags kRequiredExtFeatures =
-      VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
-      VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
-  if ((ext_features & kRequiredExtFeatures) != kRequiredExtFeatures) {
-    XELOGW(
-        "GuestRamOpaqueFd: OPAQUE_FD buffer export/import unsupported "
-        "(features=0x{:X})",
-        uint32_t(ext_features));
-    return false;
+  last_preflight_result_.external_memory_features =
+      static_cast<uint32_t>(ext_features);
+
+  const OpaqueFdExternalFeatureDecision ext_decision =
+      EvaluateOpaqueFdExternalFeatures(static_cast<uint32_t>(ext_features),
+                                       alloc_size, alloc_size);
+  if (!ext_decision.supported) {
+    return reject(ext_decision.reject_reason,
+                  "opaque_fd_not_exportable_and_importable");
   }
+  last_preflight_result_.dedicated_allocation =
+      ext_decision.dedicated_allocation;
 
   VkPhysicalDeviceMemoryProperties mem_props = {};
   vkGetPhysicalDeviceMemoryProperties(physical_device, &mem_props);
@@ -420,7 +466,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
   uint32_t qf_count = 0;
   vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &qf_count, nullptr);
   if (qf_count == 0) {
-    return false;
+    return reject(OpaqueFdRejectReason::kDeviceCreationFailed,
+                  "no_queue_families");
   }
   const float queue_priority = 1.0f;
   VkDeviceQueueCreateInfo queue_info = {};
@@ -440,8 +487,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
   if (vkCreateDevice(physical_device, &dev_info, nullptr, &ctx.device) !=
           VK_SUCCESS ||
       ctx.device == VK_NULL_HANDLE) {
-    XELOGW("GuestRamOpaqueFd: temporary vkCreateDevice failed");
-    return false;
+    return reject(OpaqueFdRejectReason::kDeviceCreationFailed,
+                  "temp_vkCreateDevice_failed");
   }
 
   ctx.vkDestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(
@@ -453,6 +500,9 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
   auto vkGetBufferMemoryRequirements =
       reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(
           vkGetDeviceProcAddr(ctx.device, "vkGetBufferMemoryRequirements"));
+  auto vkGetBufferMemoryRequirements2 =
+      reinterpret_cast<PFN_vkGetBufferMemoryRequirements2>(
+          vkGetDeviceProcAddr(ctx.device, "vkGetBufferMemoryRequirements2"));
   auto vkAllocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(
       vkGetDeviceProcAddr(ctx.device, "vkAllocateMemory"));
   auto vkFreeMemory = reinterpret_cast<PFN_vkFreeMemory>(
@@ -465,16 +515,19 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
   if (!ctx.vkDestroyDevice || !vkCreateBuffer || !vkDestroyBuffer ||
       !vkGetBufferMemoryRequirements || !vkAllocateMemory || !vkFreeMemory ||
       !vkBindBufferMemory || !vkGetMemoryFdKHR) {
-    XELOGW("GuestRamOpaqueFd: missing Vulkan device entry points");
-    return false;
+    return reject(OpaqueFdRejectReason::kDeviceCreationFailed,
+                  "missing_device_procs");
   }
 
   // Helper to allocate and export an OPAQUE_FD buffer of |req_bytes|.
-  auto export_opaque_fd_buffer = [&](size_t req_bytes, int& out_fd,
-                                     size_t& out_alloc_bytes,
-                                     const char* tag) -> bool {
+  auto export_opaque_fd_buffer =
+      [&](size_t req_bytes, int& out_fd, size_t& out_alloc_bytes,
+          bool& out_used_dedicated, OpaqueFdRejectReason& out_fail_reason,
+          const char* tag) -> bool {
     out_fd = -1;
     out_alloc_bytes = 0;
+    out_used_dedicated = false;
+    out_fail_reason = OpaqueFdRejectReason::kExportFailed;
 
     VkExternalMemoryBufferCreateInfo ext_mem_buf = {};
     ext_mem_buf.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
@@ -495,7 +548,24 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
     }
 
     VkMemoryRequirements mem_req = {};
-    vkGetBufferMemoryRequirements(ctx.device, buf, &mem_req);
+    bool prefers_dedicated = false;
+    bool requires_dedicated = false;
+    if (vkGetBufferMemoryRequirements2) {
+      VkBufferMemoryRequirementsInfo2 req_info = {};
+      req_info.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+      req_info.buffer = buf;
+      VkMemoryDedicatedRequirements ded_req = {};
+      ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+      VkMemoryRequirements2 mem_req2 = {};
+      mem_req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+      mem_req2.pNext = &ded_req;
+      vkGetBufferMemoryRequirements2(ctx.device, &req_info, &mem_req2);
+      mem_req = mem_req2.memoryRequirements;
+      prefers_dedicated = ded_req.prefersDedicatedAllocation == VK_TRUE;
+      requires_dedicated = ded_req.requiresDedicatedAllocation == VK_TRUE;
+    } else {
+      vkGetBufferMemoryRequirements(ctx.device, buf, &mem_req);
+    }
 
     // Kill-Switch #1: strictly require HOST_VISIBLE|HOST_COHERENT|HOST_CACHED.
     const uint32_t mem_type = SelectOpaqueFdMemoryType(
@@ -509,20 +579,34 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
           tag, mem_req.memoryTypeBits, host_visible_bits, host_coherent_bits,
           host_cached_bits);
       vkDestroyBuffer(ctx.device, buf, nullptr);
+      out_fail_reason = OpaqueFdRejectReason::kNoCoherentCachedType;
       return false;
     }
+    last_preflight_result_.selected_memory_type = mem_type;
 
+    const OpaqueFdExternalFeatureDecision alloc_decision =
+        EvaluateOpaqueFdExternalFeatures(static_cast<uint32_t>(ext_features),
+                                         mem_req.size, req_bytes,
+                                         prefers_dedicated, requires_dedicated);
+    if (!alloc_decision.supported) {
+      vkDestroyBuffer(ctx.device, buf, nullptr);
+      out_fail_reason = alloc_decision.reject_reason;
+      return false;
+    }
     const VkDeviceSize final_alloc_size =
-        std::max<VkDeviceSize>(mem_req.size, static_cast<VkDeviceSize>(req_bytes));
-
-    VkMemoryDedicatedAllocateInfo dedicated_info = {};
-    dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-    dedicated_info.buffer = buf;
+        static_cast<VkDeviceSize>(alloc_decision.alloc_size);
 
     VkExportMemoryAllocateInfo export_info = {};
     export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
-    export_info.pNext = &dedicated_info;
     export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+    VkMemoryDedicatedAllocateInfo dedicated_info = {};
+    if (alloc_decision.dedicated_allocation) {
+      dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+      dedicated_info.buffer = buf;
+      export_info.pNext = &dedicated_info;
+      out_used_dedicated = true;
+    }
 
     VkMemoryAllocateInfo alloc_info = {};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -578,9 +662,12 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
   {
     int raw_probe_fd = -1;
     size_t probe_alloc_bytes = 0;
+    bool probe_dedicated = false;
+    OpaqueFdRejectReason probe_fail = OpaqueFdRejectReason::kExportFailed;
     if (!export_opaque_fd_buffer(page_bytes, raw_probe_fd, probe_alloc_bytes,
+                                 probe_dedicated, probe_fail,
                                  "preflight-1page")) {
-      return false;
+      return reject(probe_fail, "preflight_1page_export_failed");
     }
     ScopedPosixFd probe_fd(raw_probe_fd);
 
@@ -591,7 +678,7 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
           "GuestRamOpaqueFd: Kill-Switch #3 triggered — dup(fd) failed: {} "
           "({})",
           std::strerror(errno), errno);
-      return false;
+      return reject(OpaqueFdRejectReason::kDupFailed, "dup_fd_failed");
     }
 
     // Map two MAP_SHARED aliases and verify cross-alias CPU coherence.
@@ -605,7 +692,7 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
       XELOGW(
           "GuestRamOpaqueFd: 1-page dual MAP_SHARED mmap failed: {} ({})",
           std::strerror(errno), errno);
-      return false;
+      return reject(OpaqueFdRejectReason::kMmapFailed, "dual_mmap_failed");
     }
 
     constexpr uint32_t kSentinelA = 0x5A3CC3A5u;
@@ -619,7 +706,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
           "GuestRamOpaqueFd: 1-page alias coherence check A->B failed "
           "(expected 0x{:08X}, got 0x{:08X})",
           kSentinelA, read_b);
-      return false;
+      return reject(OpaqueFdRejectReason::kCrossAliasCoherencyFailed,
+                    "pre_mprotect_A_to_B");
     }
     *reinterpret_cast<volatile uint32_t*>(alias_b.addr) = kSentinelB;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -630,7 +718,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
           "GuestRamOpaqueFd: 1-page alias coherence check B->A failed "
           "(expected 0x{:08X}, got 0x{:08X})",
           kSentinelB, read_a);
-      return false;
+      return reject(OpaqueFdRejectReason::kCrossAliasCoherencyFailed,
+                    "pre_mprotect_B_to_A");
     }
 
     // Kill-Switch #2: mprotect(alias_a, PROT_READ) MUST succeed AND visibly
@@ -641,7 +730,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
           "GuestRamOpaqueFd: Kill-Switch #2 triggered — mprotect(PROT_READ) "
           "failed: {} ({})",
           std::strerror(errno), errno);
-      return false;
+      return reject(OpaqueFdRejectReason::kMprotectIgnored,
+                    "mprotect_ro_failed");
     }
 
     std::string maps_after_ro;
@@ -655,7 +745,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
       XELOGW(
           "GuestRamOpaqueFd: Kill-Switch #2 triggered — unable to locate probe "
           "aliases in /proc/self/maps");
-      return false;
+      return reject(OpaqueFdRejectReason::kMprotectIgnored,
+                    "proc_maps_ro_lookup_failed");
     }
     if (!VerifyProcMapsReadOnlyTransition(line_a.c_str()) ||
         !VerifyProcMapsReadWriteShared(line_b.c_str())) {
@@ -663,7 +754,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
           "GuestRamOpaqueFd: Kill-Switch #2 triggered — VMA permissions did "
           "not transition cleanly (alias_a='{}', alias_b='{}')",
           line_a, line_b);
-      return false;
+      return reject(OpaqueFdRejectReason::kMprotectIgnored,
+                    "vma_ro_transition_ignored");
     }
 
     if (mprotect(alias_a.addr, page_bytes, PROT_READ | PROT_WRITE) != 0) {
@@ -671,7 +763,8 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
           "GuestRamOpaqueFd: Kill-Switch #2 triggered — "
           "mprotect(PROT_READ|PROT_WRITE) restore failed: {} ({})",
           std::strerror(errno), errno);
-      return false;
+      return reject(OpaqueFdRejectReason::kMprotectIgnored,
+                    "mprotect_rw_restore_failed");
     }
 
     std::string maps_after_rw;
@@ -685,16 +778,28 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
           "GuestRamOpaqueFd: Kill-Switch #2 triggered — VMA failed to restore "
           "rw-s (alias_a='{}')",
           line_a_restored);
-      return false;
+      return reject(OpaqueFdRejectReason::kMprotectIgnored,
+                    "vma_rw_restore_ignored");
     }
 
-    constexpr uint32_t kSentinelRestored = 0x13579BDFu;
-    *reinterpret_cast<volatile uint32_t*>(alias_a.addr) = kSentinelRestored;
+    // Verify bidirectional cross-alias CPU coherence AFTER mprotect(RW->RO->RW).
+    constexpr uint32_t kSentinelRestoredA = 0x13579BDFu;
+    constexpr uint32_t kSentinelRestoredB = 0x2468ACE0u;
+    *reinterpret_cast<volatile uint32_t*>(alias_a.addr) = kSentinelRestoredA;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (*reinterpret_cast<const volatile uint32_t*>(alias_b.addr) !=
-        kSentinelRestored) {
-      XELOGW("GuestRamOpaqueFd: post-restore coherence check failed");
-      return false;
+        kSentinelRestoredA) {
+      XELOGW("GuestRamOpaqueFd: post-restore coherence check A->B failed");
+      return reject(OpaqueFdRejectReason::kCrossAliasCoherencyFailed,
+                    "post_mprotect_A_to_B");
+    }
+    *reinterpret_cast<volatile uint32_t*>(alias_b.addr) = kSentinelRestoredB;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (*reinterpret_cast<const volatile uint32_t*>(alias_a.addr) !=
+        kSentinelRestoredB) {
+      XELOGW("GuestRamOpaqueFd: post-restore coherence check B->A failed");
+      return reject(OpaqueFdRejectReason::kCrossAliasCoherencyFailed,
+                    "post_mprotect_B_to_A");
     }
   }
 
@@ -703,11 +808,16 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
   // --------------------------------------------------------------------------
   int raw_full_fd = -1;
   size_t full_alloc_bytes = 0;
+  bool full_dedicated = false;
+  OpaqueFdRejectReason full_fail = OpaqueFdRejectReason::kExportFailed;
   if (!export_opaque_fd_buffer(alloc_size, raw_full_fd, full_alloc_bytes,
-                               "full-512m")) {
-    return false;
+                               full_dedicated, full_fail, "full-512m")) {
+    return reject(full_fail, "full_512m_export_failed");
   }
   ScopedPosixFd full_fd(raw_full_fd);
+  last_preflight_result_.dedicated_allocation =
+      last_preflight_result_.dedicated_allocation || full_dedicated;
+  last_preflight_result_.exported_size = full_alloc_bytes;
 
   // Tear down the temporary Vulkan device/instance and verify the exported fd
   // remains independently mmap-able across the entire [0, alloc_size) range
@@ -728,21 +838,27 @@ bool GuestRamOpaqueFd::TryAllocateAndProbe(const std::string& vulkan_lib_path,
           "GuestRamOpaqueFd: exported fd did not survive temporary VkDevice "
           "teardown (size=0x{:X}): {} ({})",
           full_alloc_bytes, std::strerror(errno), errno);
-      return false;
+      return reject(OpaqueFdRejectReason::kPostTeardownMmapFailed,
+                    "post_teardown_head_tail_mmap_failed");
     }
   }
 
   fd_ = full_fd.Release();
   alloc_size_ = full_alloc_bytes;
+  last_preflight_result_.reject_reason = OpaqueFdRejectReason::kOk;
   static_assert(kUuidSize == VK_UUID_SIZE, "UUID size mismatch");
   std::memcpy(device_uuid_.data(), selected_id_props.deviceUUID, kUuidSize);
   std::memcpy(driver_uuid_.data(), selected_id_props.driverUUID, kUuidSize);
 
   XELOGI(
-      "GuestRamOpaqueFd: preflight probe PASSED and allocated {} bytes "
-      "(custom_icd={}, device='{}', fd={})",
-      alloc_size_, used_custom_driver, selected_props2.properties.deviceName,
-      fd_);
+      "[OPAQUE_FD] status=PASS reason=ok driver_id={} driver='{}' info='{}' "
+      "device='{}' custom_icd={} ext_features=0x{:X} dedicated={} "
+      "mem_type={} size=0x{:X} fd={}",
+      last_preflight_result_.driver_id, last_preflight_result_.driver_name,
+      last_preflight_result_.driver_info, last_preflight_result_.device_name,
+      used_custom_driver, last_preflight_result_.external_memory_features,
+      last_preflight_result_.dedicated_allocation,
+      last_preflight_result_.selected_memory_type, alloc_size_, fd_);
   return true;
 }
 

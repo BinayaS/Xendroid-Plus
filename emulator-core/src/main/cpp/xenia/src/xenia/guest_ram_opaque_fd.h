@@ -24,6 +24,116 @@ namespace xe {
 // VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT allocation (Khronos
 // VK_KHR_external_memory_fd + Linux mmap/mprotect).
 
+// Matches Khronos VkExternalMemoryFeatureFlagBits values so pure-logic policy
+// tests run on host without Vulkan headers.
+inline constexpr uint32_t kOpaqueFdExtFeatureDedicatedOnlyBit = 0x00000001u;
+inline constexpr uint32_t kOpaqueFdExtFeatureExportableBit = 0x00000002u;
+inline constexpr uint32_t kOpaqueFdExtFeatureImportableBit = 0x00000004u;
+
+enum class OpaqueFdRejectReason : uint8_t {
+  kOk = 0,
+  kInvalidSize,
+  kLoaderUnavailable,
+  kVulkanVersionTooOld,
+  kNoExtension,
+  kNotExportableOrImportable,
+  kNoCoherentCachedType,
+  kDeviceCreationFailed,
+  kExportFailed,
+  kDupFailed,
+  kMmapFailed,
+  kMprotectIgnored,
+  kCrossAliasCoherencyFailed,
+  kPostTeardownMmapFailed,
+  kDriverBlocked,
+};
+
+inline constexpr const char* OpaqueFdRejectReasonToString(
+    OpaqueFdRejectReason reason) {
+  switch (reason) {
+    case OpaqueFdRejectReason::kOk:
+      return "ok";
+    case OpaqueFdRejectReason::kInvalidSize:
+      return "invalid_size";
+    case OpaqueFdRejectReason::kLoaderUnavailable:
+      return "loader_unavailable";
+    case OpaqueFdRejectReason::kVulkanVersionTooOld:
+      return "vulkan_version_too_old";
+    case OpaqueFdRejectReason::kNoExtension:
+      return "no_extension";
+    case OpaqueFdRejectReason::kNotExportableOrImportable:
+      return "not_exportable_or_importable";
+    case OpaqueFdRejectReason::kNoCoherentCachedType:
+      return "no_coherent_cached_type";
+    case OpaqueFdRejectReason::kDeviceCreationFailed:
+      return "device_creation_failed";
+    case OpaqueFdRejectReason::kExportFailed:
+      return "export_failed";
+    case OpaqueFdRejectReason::kDupFailed:
+      return "dup_failed";
+    case OpaqueFdRejectReason::kMmapFailed:
+      return "mmap_failed";
+    case OpaqueFdRejectReason::kMprotectIgnored:
+      return "mprotect_ignored";
+    case OpaqueFdRejectReason::kCrossAliasCoherencyFailed:
+      return "cross_alias_coherency_failed";
+    case OpaqueFdRejectReason::kPostTeardownMmapFailed:
+      return "post_teardown_mmap_failed";
+    case OpaqueFdRejectReason::kDriverBlocked:
+      return "driver_blocked";
+  }
+  return "unknown";
+}
+
+struct OpaqueFdExternalFeatureDecision {
+  bool supported = false;
+  bool dedicated_allocation = false;
+  uint64_t alloc_size = 0;
+  OpaqueFdRejectReason reject_reason = OpaqueFdRejectReason::kOk;
+};
+
+// Evaluates VkExternalBufferProperties::externalMemoryFeatures together with
+// VkMemoryRequirements::size / exported allocation size and optional dedicated
+// allocation hints (Adreno stock / Mali / PanVK multi-driver preflight).
+inline constexpr OpaqueFdExternalFeatureDecision
+EvaluateOpaqueFdExternalFeatures(uint32_t external_memory_features,
+                                 uint64_t mem_req_size,
+                                 uint64_t exported_size,
+                                 bool prefers_dedicated = false,
+                                 bool requires_dedicated = false) {
+  OpaqueFdExternalFeatureDecision out{};
+  constexpr uint32_t kRequired =
+      kOpaqueFdExtFeatureExportableBit | kOpaqueFdExtFeatureImportableBit;
+  if ((external_memory_features & kRequired) != kRequired) {
+    out.supported = false;
+    out.reject_reason = OpaqueFdRejectReason::kNotExportableOrImportable;
+    return out;
+  }
+  out.supported = true;
+  out.dedicated_allocation =
+      ((external_memory_features & kOpaqueFdExtFeatureDedicatedOnlyBit) !=
+       0u) ||
+      prefers_dedicated || requires_dedicated;
+  out.alloc_size =
+      exported_size > mem_req_size ? exported_size : mem_req_size;
+  out.reject_reason = OpaqueFdRejectReason::kOk;
+  return out;
+}
+
+struct OpaqueFdPreflightResult {
+  OpaqueFdRejectReason reject_reason = OpaqueFdRejectReason::kOk;
+  uint32_t driver_id = 0;
+  std::string driver_name;
+  std::string driver_info;
+  std::string device_name;
+  uint32_t external_memory_features = 0;
+  bool dedicated_allocation = false;
+  uint32_t selected_memory_type = UINT32_MAX;
+  size_t exported_size = 0;
+
+  bool ok() const { return reject_reason == OpaqueFdRejectReason::kOk; }
+};
+
 // Minimum slack required beyond the 512 MiB physical RAM window so the
 // 0xE0000000 view (file offset 0x1000 on 4 KB kernels, or 0x0 with 0x1000
 // host_address_offset on 16 KB kernels) stays strictly in-bounds without
@@ -233,6 +343,15 @@ class GuestRamOpaqueFd {
   bool is_valid() const { return fd_ >= 0; }
   int fd() const { return fd_; }
   size_t alloc_size() const { return alloc_size_; }
+  uint32_t external_memory_features() const {
+    return last_preflight_result_.external_memory_features;
+  }
+  bool requires_dedicated_allocation() const {
+    return last_preflight_result_.dedicated_allocation;
+  }
+  const OpaqueFdPreflightResult& preflight_result() const {
+    return last_preflight_result_;
+  }
   const std::array<uint8_t, kUuidSize>& device_uuid() const {
     return device_uuid_;
   }
@@ -245,6 +364,7 @@ class GuestRamOpaqueFd {
   size_t alloc_size_ = 0;
   std::array<uint8_t, kUuidSize> device_uuid_{};
   std::array<uint8_t, kUuidSize> driver_uuid_{};
+  OpaqueFdPreflightResult last_preflight_result_{};
 };
 
 }  // namespace xe

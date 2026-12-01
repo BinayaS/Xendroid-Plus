@@ -96,9 +96,8 @@ class TextureCache {
   }
 
   virtual void ClearCache();
-  // Invalidates all cached XXH3 content hashes, GPU write sequence snapshots,
-  // resolved-range history, and marks every resident texture outdated after
-  // wholesale guest-RAM replacement (e.g. XSAV Restore).
+  // Clears resolved-range / scaled-resolve history and marks every resident
+  // texture outdated after wholesale guest-RAM replacement (e.g. XSAV Restore).
   void InvalidateAllTextureHashesAndData();
 
   virtual void CompletedSubmissionUpdated(uint64_t completed_submission_index);
@@ -371,23 +370,8 @@ class TextureCache {
     void WatchCallback(const global_unique_lock_type& global_lock,
                        uint64_t argument, bool invalidated_by_gpu = false);
 
-    bool gpu_invalidated_since_load() const {
-      return gpu_invalidated_since_load_;
-    }
-    bool has_base_hash() const { return has_base_hash_; }
-    bool has_mips_hash() const { return has_mips_hash_; }
-    uint64_t base_hash() const { return base_hash_; }
-    uint64_t mips_hash() const { return mips_hash_; }
-    uint64_t load_gpu_write_seq() const { return load_gpu_write_seq_; }
     void MarkOutdated(const global_unique_lock_type& global_lock,
                       bool mark_base, bool mark_mips);
-    void SetLoadedHashes(const global_unique_lock_type& global_lock,
-                         bool set_base, uint64_t base_hash, bool set_mips,
-                         uint64_t mips_hash, uint64_t gpu_write_seq,
-                         bool clear_gpu_invalidated);
-    void ClearLoadedHashes(const global_unique_lock_type& global_lock,
-                           bool clear_base, bool clear_mips,
-                           bool mark_gpu_invalidated);
 
     // texture_partial_reload: a texture with several layers or levels and no
     // packed mip tail watches the memory of each layer of each level on its
@@ -472,15 +456,6 @@ class TextureCache {
     uint64_t outdated_subresources_ = 0;
     uint64_t loading_subresources_ = 0;
     std::unique_ptr<SharedMemory::WatchHandle[]> subresource_watch_handles_;
-
-    // XXH3 unchanged-texture reload skip state (protected by
-    // global_critical_region_).
-    uint64_t base_hash_ = 0;
-    uint64_t mips_hash_ = 0;
-    uint64_t load_gpu_write_seq_ = 0;
-    bool has_base_hash_ = false;
-    bool has_mips_hash_ = false;
-    bool gpu_invalidated_since_load_ = false;
   };
 
   // Rules of data access in load shaders:
@@ -757,20 +732,6 @@ class TextureCache {
                                       uint8_t swizzled_signs);
   bool LoadTextureData(Texture& texture);
   void LoadTexturesData(Texture** textures, uint32_t n_textures);
-  struct PrecomputedTextureHashes {
-    uint64_t base_hash = 0;
-    uint64_t mips_hash = 0;
-    uint64_t gpu_write_seq = 0;
-    bool has_base = false;
-    bool has_mips = false;
-  };
-  bool TryReuseUnchangedTexture(
-      Texture& texture, bool base_outdated, bool mips_outdated,
-      bool& watched_in_reuse_attempt_out,
-      PrecomputedTextureHashes* precomputed_out = nullptr);
-  void RecordLoadedTextureHashes(
-      Texture& texture, bool loaded_base, bool loaded_mips,
-      const PrecomputedTextureHashes* precomputed = nullptr);
   // Requests the outdated memory of the texture: the base and the mips, or
   // only the subresources the load covers (texture_partial_reload).
   bool RequestOutdatedTextureRanges(Texture& texture, bool base_outdated,
@@ -887,7 +848,6 @@ class TextureCache {
 
   uint64_t current_submission_index_ = 0;
   uint64_t current_submission_time_ = 0;
-  std::deque<std::pair<uint64_t, uint64_t>> submission_gpu_write_seqs_;
 
   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher>
       textures_;

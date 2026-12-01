@@ -318,7 +318,7 @@ void XmaDecoder::WorkerThreadMain() {
       }
     }
 
-    if (paused_) {
+    if (paused_.load(std::memory_order_acquire)) {
       pause_fence_.Signal();
       resume_fence_.Wait();
     }
@@ -344,7 +344,7 @@ void XmaDecoder::Shutdown() {
     work_event_->Set();
   }
 
-  if (paused_) {
+  if (paused_.load(std::memory_order_acquire)) {
     Resume();
   }
 
@@ -463,7 +463,14 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     // The context ID is a bit in the range of the entire context array.
     const uint32_t base_context_id = (r - XmaRegister::Context0Kick) * 32;
     const uint32_t kicked_value = value;
-    const bool dedicated = cvars::use_dedicated_xma_thread;
+    const bool decoder_paused = paused_.load(std::memory_order_acquire);
+    const bool dedicated = cvars::use_dedicated_xma_thread && !decoder_paused;
+    if (decoder_paused && cvars::use_dedicated_xma_thread) {
+      XELOGW(
+          "XmaDecoder::WriteRegister(Context{}Kick=0x{:08X}) while paused; "
+          "decoding inline to avoid WaitForKick deadlock",
+          r - XmaRegister::Context0Kick, kicked_value);
+    }
     // One sequence per kicked context, so each wait below is satisfied only by
     // its own kick being serviced or cancelled.
     uint64_t kick_seqs[32] = {};
@@ -474,20 +481,43 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
       if (!dedicated) {
         if (context.Work()) {
           context.CompleteConsumedKick();
+        } else if (decoder_paused) {
+          context.CancelPendingKicks();
         }
       }
       value &= value - 1;
     }
-    // Signal the decoder thread to start processing.
-    work_event_->SetBoostPriority();
     if (dedicated) {
+      // Signal the decoder thread to start processing.
+      work_event_->SetBoostPriority();
       // Block until the worker finishes, so the game sees updated context data.
       uint32_t remaining = kicked_value;
       while (remaining) {
         const uint32_t bit = std::countr_zero(remaining);
+        // Defensive anti-deadlock guard: never enter blocking WaitForKick() if
+        // Pause() was requested concurrently.
+        if (paused_.load(std::memory_order_acquire)) {
+          XELOGW(
+              "XmaDecoder::WriteRegister(Context{}Kick): decoder paused before "
+              "WaitForKick; servicing remaining contexts inline",
+              r - XmaRegister::Context0Kick);
+          while (remaining) {
+            const uint32_t rem_bit = std::countr_zero(remaining);
+            auto& rem_ctx = *contexts_[base_context_id + rem_bit];
+            if (rem_ctx.Work()) {
+              rem_ctx.CompleteConsumedKick();
+            } else {
+              rem_ctx.CancelPendingKicks();
+            }
+            remaining &= remaining - 1;
+          }
+          break;
+        }
         contexts_[base_context_id + bit]->WaitForKick(kick_seqs[bit]);
         remaining &= remaining - 1;
       }
+    } else if (!decoder_paused && work_event_) {
+      work_event_->SetBoostPriority();
     }
   } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
     // Context lock command.
@@ -538,11 +568,15 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
   }
 }
 
+bool XmaDecoder::HasAnyEnabledContext() const {
+  return xendroid::HasAnyEnabledXmaContext(enabled_context_mask_,
+                                           kEnabledContextMaskWords);
+}
+
 void XmaDecoder::Pause() {
-  if (paused_) {
+  if (paused_.exchange(true, std::memory_order_acq_rel)) {
     return;
   }
-  paused_ = true;
 
   // Wake the worker if it's parked idle (no active XMA contexts) so it can
   // reach the pause check and ack - otherwise this fence deadlocks the
@@ -560,13 +594,18 @@ void XmaDecoder::Pause() {
 }
 
 void XmaDecoder::Resume() {
-  if (!paused_) {
+  if (!paused_.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
-  paused_ = false;
 
   if (worker_loop_active_.load(std::memory_order_acquire)) {
     resume_fence_.Signal();
+  }
+  // If any XMA context is enabled (e.g. pending before pause or restored by
+  // XmaDecoder::Restore), wake work_event_ so WorkerThreadMain drains it
+  // immediately instead of sleeping until a future guest kick.
+  if (HasAnyEnabledContext() && work_event_) {
+    work_event_->Set();
   }
 }
 

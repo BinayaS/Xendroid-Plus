@@ -298,15 +298,13 @@ void TestLiveBenchAndXsavLogic() {
 
 void TestWave7Onda3Xsav20xRestoreInvariants() {
   constexpr uint32_t kBufferSizeLog2 = 29;  // 512 MiB
-  constexpr uint32_t kBufferSize = uint32_t(1) << kBufferSizeLog2;
   constexpr uint32_t kHostPageLog2 = 14;    // 16 KiB (4x 4 KiB subpages)
   constexpr int kRestoreCycles = 20;
 
-  // 1. SubpageTracker + GpuWriteSeqLog + XXH3 reload skip invalidation over 20x
-  // consecutive restores.
+  // 1. SubpageTracker invalidation over 20x consecutive restores (note:
+  // GpuWriteSeqLog & XXH3 texture reload skip were retired in Wave 7 Onda 4B).
   xe::gpu::SubpageTracker subpage_tracker;
   assert(subpage_tracker.Initialize(kBufferSizeLog2, kHostPageLog2));
-  xe::gpu::GpuWriteSeqLog write_seq_log;
   std::vector<std::pair<uint32_t, uint32_t>> dirty_ranges;
   std::vector<std::pair<uint32_t, uint32_t>> upload_ranges;
   std::vector<uint32_t> newly_full;
@@ -315,35 +313,17 @@ void TestWave7Onda3Xsav20xRestoreInvariants() {
     const uint32_t addr = 0x00100000u + uint32_t(cycle) * 0x4000u;
     const uint32_t len = 0x4000u;
     const uint32_t sp_base = addr >> 12;
-    const uint64_t pre_restore_seq = write_seq_log.seq();
 
     subpage_tracker.MarkRangeValid(addr, len, true);
     subpage_tracker.SetSubpageUploadHash(sp_base, 0xCAFEBABE00000000ULL + cycle);
     assert(subpage_tracker.IsRangeValid(addr, len));
     assert(subpage_tracker.IsRangeGpuWritten(addr, len));
 
-    // Pre-restore: XXH3 reload skip is eligible when hashes are present and no
-    // GPU invalidation happened since load.
-    xe::gpu::TextureReloadSkipPolicyInput skip_in;
-    skip_in.cvar_enabled = true;
-    skip_in.ever_loaded = true;
-    skip_in.base_outdated = true;
-    skip_in.has_base_hash = true;
-    skip_in.base_size = 65536;
-    skip_in.max_bytes = 2 * 1024 * 1024;
-    assert(xe::gpu::CanAttemptUnchangedTextureReloadSkip(skip_in));
-
-    // Simulate SharedMemory::InvalidateAllPages() +
-    // TextureCache::InvalidateAllTextureHashesAndData() on XSAV Restore.
+    // Simulate SharedMemory::InvalidateAllPages() on XSAV Restore.
     subpage_tracker.InvalidateAll();
-    write_seq_log.RecordWrite(0, kBufferSize);
 
     assert(!subpage_tracker.IsRangeValid(addr, len));
     assert(!subpage_tracker.IsRangeGpuWritten(addr, len));
-    // Monotonic RecordWrite(0, kBufferSize) must always flag any pre-restore
-    // load_gpu_write_seq_ (including seq == 0 on cycle 0!).
-    assert(write_seq_log.DidWriteRangeSince(addr, len, pre_restore_seq));
-    assert(write_seq_log.DidWriteRangeSince(0x00001000u, 0x1000u, 0));
 
     // Upload hash bit must be cleared so FilterUnchangedDirtySubpages never
     // skips re-uploading post-restore guest RAM bytes even with matching hash.
@@ -358,11 +338,6 @@ void TestWave7Onda3Xsav20xRestoreInvariants() {
         upload_ranges, newly_full);
     assert(!upload_ranges.empty());
     assert(newly_full.empty());
-
-    // After TextureCache::InvalidateAllTextureHashesAndData():
-    skip_in.has_base_hash = false;
-    skip_in.gpu_invalidated_since_load = true;
-    assert(!xe::gpu::CanAttemptUnchangedTextureReloadSkip(skip_in));
   }
 
   // 2. SharedPageWatchRefcount + Pm4IndirectBufferCache + ShaderLoadWatchCache:

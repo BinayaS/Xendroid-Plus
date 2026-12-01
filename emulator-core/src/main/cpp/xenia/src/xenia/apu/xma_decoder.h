@@ -48,6 +48,7 @@ class XmaDecoder {
   void WriteRegister(uint32_t addr, uint32_t value);
 
   bool is_paused() const { return paused_.load(std::memory_order_acquire); }
+  bool HasAnyEnabledContext() const;
   void Pause();
   void Resume();
   bool Save(ByteStream* stream);

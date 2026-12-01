@@ -127,6 +127,13 @@ done
 "$build/wave7_onda3e_pause_guard_test" "$root"
 "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda3f_readback_fix_test.cc" -o "$build/wave7_onda3f_readback_fix_test"
 "$build/wave7_onda3f_readback_fix_test" "$root"
+# Wave 7 Onda 4 (4A FP16 CAS/SGSR + D24S8 + Mali/PanVK, 4B Pause/XMA fix + OPAQUE_FD Ph2, 4C XSAV JNI + Android clean-room).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda4a_gpu_mobile_test.cc" -o "$build/wave7_onda4a_gpu_mobile_test"
+"$build/wave7_onda4a_gpu_mobile_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda4b_ram_pause_fix_test.cc" -o "$build/wave7_onda4b_ram_pause_fix_test"
+"$build/wave7_onda4b_ram_pause_fix_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda4c_xsav_jni_contract_test.cc" -o "$build/wave7_onda4c_xsav_jni_contract_test"
+"$build/wave7_onda4c_xsav_jni_contract_test" "$root"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

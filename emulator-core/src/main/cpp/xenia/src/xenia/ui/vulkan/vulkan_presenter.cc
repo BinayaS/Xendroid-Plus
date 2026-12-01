@@ -154,6 +154,13 @@ DEFINE_bool(
     "Prefer R16G16B16A16_SFLOAT with VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT "
     "(scRGB HDR / wide gamut) when supported by the Vulkan surface.",
     "Vulkan");
+DEFINE_bool(
+    vulkan_postprocess_fp16, false,
+    "Opt-in: use RelaxedPrecision (mediump FP16 color math with highp "
+    "coordinates/push constants) fragment shaders for CAS sharpen/resample "
+    "and base SGSR presentation upscaling. Overridable at boot via "
+    "debug.xendroid.postprocess_fp16.",
+    "Vulkan");
 DEFINE_int32(
     vulkan_android_present_divisor, 0,
     "Android swapchain integer divisor: 0 - auto (largest integer divisor "
@@ -290,6 +297,28 @@ bool IsSwapchainPreTransformEnabledForPresenter() {
   return cvars::vulkan_swapchain_pretransform;
 }
 
+bool IsPostprocessFp16EnabledForPresenter() {
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  static std::once_flag prop_once;
+  static bool has_prop_override = false;
+  static bool prop_override_value = false;
+  std::call_once(prop_once, []() {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.postprocess_fp16", prop) > 0) {
+      bool parsed = false;
+      if (ParseStrictBoolProperty(prop, parsed)) {
+        has_prop_override = true;
+        prop_override_value = parsed;
+      }
+    }
+  });
+  if (has_prop_override) {
+    return prop_override_value;
+  }
+#endif
+  return cvars::vulkan_postprocess_fp16;
+}
+
 constexpr uint64_t kNativePresentTelemetryIntervalNs = 2500000000ull;
 // Bounded scheduler seed for the Synthetic GPU cost until it is measured.
 constexpr uint64_t kZeroFGSyntheticCostSeedNs = 8000000ull;
@@ -346,13 +375,19 @@ namespace shaders {
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_bilinear_dither_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_bilinear_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_resample_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_resample_fp16_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_resample_fp16_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_resample_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_sharpen_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_sharpen_fp16_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_sharpen_fp16_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_sharpen_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_fsr_easu_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_dither_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_edge_direction_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_edge_direction_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_fp16_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_fp16_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_lanczos_dither_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_lanczos_ps.h"
@@ -4173,9 +4208,19 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
       }
     }
   }
+  const bool use_fp16_postprocess = IsPostprocessFp16EnabledForPresenter();
+  if (use_fp16_postprocess) {
+    XELOGI(
+        "VulkanPresenter: vulkan_postprocess_fp16 enabled (RelaxedPrecision "
+        "mediump color + highp coords for CAS and SGSR)");
+  }
   for (size_t i = 0; i < size_t(GuestOutputPaintEffect::kCount); ++i) {
     GuestOutputPaintEffect guest_output_paint_effect =
         GuestOutputPaintEffect(i);
+    const bool use_fp16_variant =
+        SelectPostprocessShaderVariant(guest_output_paint_effect,
+                                       use_fp16_postprocess) ==
+        PostprocessShaderVariant::kFp16Relaxed;
     switch (guest_output_paint_effect) {
       case GuestOutputPaintEffect::kBilinear:
         shader_module_create_info.codeSize =
@@ -4189,28 +4234,56 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
             shaders::guest_output_bilinear_dither_ps;
         break;
       case GuestOutputPaintEffect::kCasSharpen:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_sharpen_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_sharpen_ps;
+        if (use_fp16_variant) {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_ffx_cas_sharpen_fp16_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_ffx_cas_sharpen_fp16_ps;
+        } else {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_ffx_cas_sharpen_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_ffx_cas_sharpen_ps;
+        }
         break;
       case GuestOutputPaintEffect::kCasSharpenDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_sharpen_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_sharpen_dither_ps;
+        if (use_fp16_variant) {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_ffx_cas_sharpen_fp16_dither_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_ffx_cas_sharpen_fp16_dither_ps;
+        } else {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_ffx_cas_sharpen_dither_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_ffx_cas_sharpen_dither_ps;
+        }
         break;
       case GuestOutputPaintEffect::kCasResample:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_resample_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_resample_ps;
+        if (use_fp16_variant) {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_ffx_cas_resample_fp16_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_ffx_cas_resample_fp16_ps;
+        } else {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_ffx_cas_resample_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_ffx_cas_resample_ps;
+        }
         break;
       case GuestOutputPaintEffect::kCasResampleDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_resample_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_resample_dither_ps;
+        if (use_fp16_variant) {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_ffx_cas_resample_fp16_dither_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_ffx_cas_resample_fp16_dither_ps;
+        } else {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_ffx_cas_resample_dither_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_ffx_cas_resample_dither_ps;
+        }
         break;
       case GuestOutputPaintEffect::kFsrEasu:
         shader_module_create_info.codeSize =
@@ -4229,14 +4302,28 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
             shaders::guest_output_ffx_fsr_rcas_dither_ps;
         break;
       case GuestOutputPaintEffect::kSgsr:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_ps);
-        shader_module_create_info.pCode = shaders::guest_output_sgsr_ps;
+        if (use_fp16_variant) {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_sgsr_fp16_ps);
+          shader_module_create_info.pCode = shaders::guest_output_sgsr_fp16_ps;
+        } else {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_sgsr_ps);
+          shader_module_create_info.pCode = shaders::guest_output_sgsr_ps;
+        }
         break;
       case GuestOutputPaintEffect::kSgsrDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_dither_ps);
-        shader_module_create_info.pCode = shaders::guest_output_sgsr_dither_ps;
+        if (use_fp16_variant) {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_sgsr_fp16_dither_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_sgsr_fp16_dither_ps;
+        } else {
+          shader_module_create_info.codeSize =
+              sizeof(shaders::guest_output_sgsr_dither_ps);
+          shader_module_create_info.pCode =
+              shaders::guest_output_sgsr_dither_ps;
+        }
         break;
       case GuestOutputPaintEffect::kSgsrEdgeDirection:
         shader_module_create_info.codeSize =

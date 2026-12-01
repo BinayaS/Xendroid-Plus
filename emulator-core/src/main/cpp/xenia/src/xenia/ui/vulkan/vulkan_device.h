@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -835,6 +836,10 @@ class VulkanDevice {
   // Set when LogFaultInfo() has already logged - prevents repeat logging from
   // multiple device-loss observers.
   std::atomic_flag fault_info_logged_ = ATOMIC_FLAG_INIT;
+  // One-shot SELinux-safe GPU busy sysfs node discovery cache (Android).
+  mutable std::once_flag gpu_busy_probe_once_;
+  mutable std::string gpu_busy_cached_path_;
+  mutable bool gpu_busy_probe_exhausted_ = false;
 };
 
 }  // namespace vulkan

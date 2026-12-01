@@ -241,7 +241,10 @@ void TestHostCachedCoherentUploadRingPolicy(const fs::path& xenia_src) {
                   /*host_coherent=*/0b101u,
                   /*host_cached=*/0b100u) == 2u);
 
-  // Static source checks for Task 3A.2 wiring & defaults.
+  // Static source checks: vulkan_upload_rings_host_cached cleanly retired in
+  // Wave 7 Onda 4A (Refuted Fence #18; SelectHostCachedCoherentUploadType kept
+  // in vulkan_driver_quirks.h for DescriptorBuffer allocation), while the
+  // memory_requirements_expanded bugfix and BDA support remain intact.
   const std::string vk_device_cc =
       ReadSourceText(xenia_src / "ui" / "vulkan" / "vulkan_device.cc");
   const std::string vk_util_h =
@@ -251,13 +254,11 @@ void TestHostCachedCoherentUploadRingPolicy(const fs::path& xenia_src) {
   const std::string vk_pool_cc = ReadSourceText(
       xenia_src / "ui" / "vulkan" / "vulkan_upload_buffer_pool.cc");
 
-  W7_3A_CHECK(vk_device_cc.find("vulkan_upload_rings_host_cached, false") !=
+  W7_3A_CHECK(vk_device_cc.find("vulkan_upload_rings_host_cached") ==
               std::string::npos);
-  W7_3A_CHECK(vk_device_cc.find("debug.xendroid.upload_rings_host_cached") !=
+  W7_3A_CHECK(vk_device_cc.find("debug.xendroid.upload_rings_host_cached") ==
               std::string::npos);
-  W7_3A_CHECK(vk_util_h.find("SelectHostCachedCoherentUploadType(") !=
-              std::string::npos);
-  W7_3A_CHECK(vk_util_h.find("cvars::vulkan_upload_rings_host_cached") !=
+  W7_3A_CHECK(vk_util_h.find("vulkan_upload_rings_host_cached") ==
               std::string::npos);
   // Expanded upload buffer retry MUST use memory_requirements_expanded.
   W7_3A_CHECK(
@@ -272,8 +273,9 @@ void TestHostCachedCoherentUploadRingPolicy(const fs::path& xenia_src) {
 }
 
 // -----------------------------------------------------------------------------
-// Task 3A.3: VulkanDevice negotiation for VK_EXT_descriptor_buffer (Turnip +
-// PanVK v9+ only) & VK_KHR_external_memory_fd + deviceUUID/driverUUID.
+// Task 3A.3 / 4A.3: VulkanDevice negotiation for VK_EXT_descriptor_buffer
+// (PanVK v9+ only after Refuted Fence #17 blocked Turnip) &
+// VK_KHR_external_memory_fd + deviceUUID/driverUUID.
 // -----------------------------------------------------------------------------
 void TestDescriptorBufferPolicyAndDeviceNegotiation(const fs::path& xenia_src) {
   namespace vkq = xe::gpu::vulkan;
@@ -304,9 +306,9 @@ void TestDescriptorBufferPolicyAndDeviceNegotiation(const fs::path& xenia_src) {
   auto make_valid_input = []() {
     vkq::DescriptorBufferPolicyInput in;
     in.cvar_enabled = true;
-    in.driver_id = vkq::kVkDriverIdMesaTurnip;
-    in.is_panvk = false;
-    in.is_panvk_v9_or_newer = false;
+    in.driver_id = vkq::kVkDriverIdMesaPanvk;
+    in.is_panvk = true;
+    in.is_panvk_v9_or_newer = true;
     in.ext_enabled = true;
     in.feature_descriptor_buffer = true;
     in.feature_buffer_device_address = true;
@@ -328,17 +330,19 @@ void TestDescriptorBufferPolicyAndDeviceNegotiation(const fs::path& xenia_src) {
     return in;
   };
 
-  // 2. Turnip + all caps + cvar=true -> enabled.
-  W7_3A_CHECK(vkq::EvaluateDescriptorBufferPolicy(make_valid_input()).enabled);
-
-  // 3. PanVK v9+ (e.g. Mali-G615/G710/G720) -> enabled.
+  // 2. Refuted Fence #17: Mesa Turnip (18) MUST be rejected!
   {
     auto in = make_valid_input();
-    in.driver_id = vkq::kVkDriverIdMesaPanvk;
-    in.is_panvk = true;
-    in.is_panvk_v9_or_newer = true;
-    W7_3A_CHECK(vkq::EvaluateDescriptorBufferPolicy(in).enabled);
+    in.driver_id = vkq::kVkDriverIdMesaTurnip;
+    in.is_panvk = false;
+    in.is_panvk_v9_or_newer = false;
+    const auto res = vkq::EvaluateDescriptorBufferPolicy(in);
+    W7_3A_CHECK(!res.enabled);
+    W7_3A_CHECK(std::strcmp(res.reason, "driver_not_allowed") == 0);
   }
+
+  // 3. PanVK v9+ (e.g. Mali-G615/G710/G720) -> enabled.
+  W7_3A_CHECK(vkq::EvaluateDescriptorBufferPolicy(make_valid_input()).enabled);
   // PanVK wrapper with driverID==0 (malisx2/kbase) on v9+ -> enabled.
   {
     auto in = make_valid_input();

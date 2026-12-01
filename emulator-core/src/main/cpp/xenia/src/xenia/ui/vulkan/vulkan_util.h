@@ -25,11 +25,9 @@
 
 #include "xenia/base/cvar.h"
 #include "xenia/base/math.h"
-#include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
 #include "xenia/ui/vulkan/vulkan_device.h"
 
 DECLARE_bool(vulkan_rebar);
-DECLARE_bool(vulkan_upload_rings_host_cached);
 
 namespace xe {
 namespace ui {
@@ -81,17 +79,6 @@ inline uint32_t ChooseHostMemoryType(
     const bool is_readback) {
   supported_types &= memory_types.host_visible;
   uint32_t memory_type;
-  // Opt-in KGSL/UMA HOST_VISIBLE | HOST_COHERENT | HOST_CACHED upload rings
-  // (armsx2-turnip bde44711c). Strictly rejects non-coherent HOST_CACHED types
-  // so no per-write flushes or Mali DC CIVAC hazards are introduced.
-  if (!is_readback && cvars::vulkan_upload_rings_host_cached) {
-    memory_type = xe::gpu::vulkan::SelectHostCachedCoherentUploadType(
-        supported_types, memory_types.device_local, memory_types.host_visible,
-        memory_types.host_coherent, memory_types.host_cached);
-    if (memory_type != UINT32_MAX) {
-      return memory_type;
-    }
-  }
   // For upload, prefer HOST_VISIBLE | DEVICE_LOCAL (ReBAR/SAM) if available
   // and enabled. This places staging buffers in GPU VRAM, making copies
   // GPU-internal.

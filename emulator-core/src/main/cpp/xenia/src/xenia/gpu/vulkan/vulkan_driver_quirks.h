@@ -250,11 +250,13 @@ inline bool IsNonTurnipMobileTiler(uint32_t driver_id, uint32_t vendor_id) {
          (driver_id == 0 && vendor_id == kVendorIdSamsung);
 }
 
-// Selects a Vulkan memory type for CPU-written upload/UBO/descriptor rings
-// when opt-in HOST_CACHED rings are requested (e.g. KGSL/Adreno UMA I/O
-// coherent cached types).
+// Selects a Vulkan memory type for CPU-written descriptor buffers when
+// HOST_CACHED | HOST_COHERENT memory is preferred (active caller:
+// VulkanCommandProcessor::InitializeDescriptorBuffers). Upload/UBO rings no
+// longer use this path after Wave 7 Onda 3 ABBA refuted
+// vulkan_upload_rings_host_cached (-5.14% FPS on Adreno 825 Turnip; Fence #18).
 //
-// SAFETY RULE (Review Focus #2): Strictly requires ALL THREE of
+// SAFETY RULE: Strictly requires ALL THREE of
 // HOST_VISIBLE | HOST_COHERENT | HOST_CACHED. Never selects non-coherent
 // HOST_CACHED memory (which would cause stale GPU reads without explicit
 // per-request flushes or Mali DC CIVAC corruption). Prefers the DEVICE_LOCAL
@@ -334,6 +336,73 @@ inline bool ContainsArchVersionAtLeast(const char* text, uint32_t min_version) {
   return false;
 }
 
+enum class VulkanDriverFamily : uint8_t {
+  kUnknown = 0,
+  kQualcommKgsl = 1,
+  kArmMali = 2,
+  kMesaPanvk = 3,
+  kSamsungXclipse = 4,
+};
+
+inline VulkanDriverFamily ClassifyGpuTelemetryFamily(uint32_t vendor_id,
+                                                     uint32_t driver_id,
+                                                     bool is_panvk) {
+  if (is_panvk || driver_id == kVkDriverIdMesaPanvk) {
+    return VulkanDriverFamily::kMesaPanvk;
+  }
+  if (driver_id == kVkDriverIdMesaTurnip ||
+      driver_id == kVkDriverIdQualcommProprietary ||
+      vendor_id == kVendorIdQualcomm) {
+    return VulkanDriverFamily::kQualcommKgsl;
+  }
+  if (driver_id == kVkDriverIdArmProprietary || vendor_id == kVendorIdArm) {
+    return VulkanDriverFamily::kArmMali;
+  }
+  if (driver_id == kVkDriverIdSamsungProprietary ||
+      vendor_id == kVendorIdSamsung) {
+    return VulkanDriverFamily::kSamsungXclipse;
+  }
+  return VulkanDriverFamily::kUnknown;
+}
+
+struct GpuBusySysfsCandidateList {
+  static constexpr size_t kMaxCandidates = 4;
+  const char* paths[kMaxCandidates] = {};
+  size_t count = 0;
+  bool allow_directory_scan = false;
+};
+
+// Returns SELinux-safe GPU busy sysfs candidates in priority order.
+// Always prioritizes Android GKI's /sys/kernel/gpu/gpu_busy first. On Android
+// untrusted_app (API 30+), forbids opendir() directory scans over
+// /sys/devices/platform* or /sys/class/devfreq (which trigger avc: denied spam)
+// and NEVER opens /dev/mali0 ioctls.
+inline GpuBusySysfsCandidateList SelectGpuBusySysfsCandidates(
+    VulkanDriverFamily family, bool android_untrusted_app) {
+  GpuBusySysfsCandidateList list;
+  list.allow_directory_scan = !android_untrusted_app;
+  auto push = [&list](const char* path) {
+    if (list.count < GpuBusySysfsCandidateList::kMaxCandidates) {
+      list.paths[list.count++] = path;
+    }
+  };
+  push("/sys/kernel/gpu/gpu_busy");
+  switch (family) {
+    case VulkanDriverFamily::kQualcommKgsl:
+      push("/sys/class/kgsl/kgsl-3d0/gpubusy");
+      push("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
+      break;
+    case VulkanDriverFamily::kArmMali:
+    case VulkanDriverFamily::kMesaPanvk:
+      push("/sys/class/misc/mali0/device/utilization");
+      break;
+    case VulkanDriverFamily::kSamsungXclipse:
+    case VulkanDriverFamily::kUnknown:
+      break;
+  }
+  return list;
+}
+
 // Identifies Mali Valhall v9+ / 5th-Gen GPUs running Mesa PanVK (CSF/v9+),
 // explicitly rejecting Bifrost / pre-v9 GPUs (v6/v7: G31..G78) and failing
 // closed on unknown hardware strings.
@@ -349,7 +418,7 @@ inline bool IsPanvkV9OrNewer(const char* device_name, const char* driver_info) {
     }
   }
   static constexpr const char* kV9PlusTokens[] = {
-      "immortalis", "g310", "g510", "g610", "g615", "g620",
+      "immortalis", "csf",  "g310", "g510", "g610", "g615", "g620",
       "g625",       "g710", "g715", "g720", "g725", "g925",
   };
   for (const char* tok : kV9PlusTokens) {
@@ -362,10 +431,16 @@ inline bool IsPanvkV9OrNewer(const char* device_name, const char* driver_info) {
          ContainsArchVersionAtLeast(driver_info, 9u);
 }
 
+// Restricts VK_EXT_descriptor_buffer to Mesa PanVK v9+ (Valhall/5th-Gen).
+// Explicitly blocks Mesa Turnip (Refuted Fence #17: Wave 7 Onda 3 ABBA showed
+// -1.04% FPS, +77.6% cp_exec, +575% replay from per-draw vkGetDescriptorEXT),
+// proprietary Qualcomm/Arm/Samsung blobs, RADV, and Bifrost PanVK.
 inline bool IsDriverEligibleForDescriptorBufferDeviceCreation(
     uint32_t driver_id, bool is_panvk, bool is_panvk_v9_or_newer) {
-  return driver_id == kVkDriverIdMesaTurnip ||
-         (is_panvk && is_panvk_v9_or_newer);
+  if (driver_id == kVkDriverIdMesaTurnip) {
+    return false;
+  }
+  return is_panvk && is_panvk_v9_or_newer;
 }
 
 inline constexpr uint32_t kDescriptorBufferMinBindings = 2u;
@@ -406,8 +481,9 @@ struct DescriptorBufferPolicyResult {
 };
 
 // Pure capability & allowlist gate for opt-in VK_EXT_descriptor_buffer.
-// Allows ONLY Mesa Turnip and Mesa PanVK v9+ (Valhall/5th-Gen); explicitly
-// rejects Qualcomm/Arm/Samsung proprietary blobs, RADV, and Bifrost PanVK.
+// Allows ONLY Mesa PanVK v9+ (Valhall/5th-Gen); explicitly rejects Mesa Turnip
+// (Refuted Fence #17), Qualcomm/Arm/Samsung proprietary blobs, RADV, and
+// Bifrost PanVK.
 inline DescriptorBufferPolicyResult EvaluateDescriptorBufferPolicy(
     const DescriptorBufferPolicyInput& in) {
   if (!in.cvar_enabled) {

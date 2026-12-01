@@ -31,10 +31,52 @@ namespace vulkan {
 
 inline constexpr size_t kD24S8ProbeValueCount = 8;
 
+// Computes |double(float(v) / 16777215.0f) * 16777215.0 - double(v)| in 24-bit
+// UNORM ULPs. Per Khronos Vulkan Spec §3.9.1.4 (Float-to-UNORM), any integer u
+// within +-0.6 ULP of the exact scaled float is conformant. A probe value is
+// therefore unambiguous for bit-exact readback iff its round-trip error is
+// strictly < 0.4 ULP, placing every neighbor v +- 1 strictly > 0.6 ULP away.
+inline constexpr double D24S8ProbeRoundTripErrorUlp(uint32_t value) {
+  const uint32_t v = value & 0x00FFFFFFu;
+  const float f = static_cast<float>(v) / 16777215.0f;
+  const double scaled = static_cast<double>(f) * 16777215.0;
+  const double diff = scaled - static_cast<double>(v);
+  return diff < 0.0 ? -diff : diff;
+}
+
+inline constexpr double D24S8ProbeMismatchUlpDelta(uint32_t expected_24bit,
+                                                   uint32_t actual_24bit) {
+  const uint32_t exp_v = expected_24bit & 0x00FFFFFFu;
+  const uint32_t act_v = actual_24bit & 0x00FFFFFFu;
+  const float f = static_cast<float>(exp_v) / 16777215.0f;
+  const double exact_scaled = static_cast<double>(f) * 16777215.0;
+  return static_cast<double>(act_v) - exact_scaled;
+}
+
+inline constexpr bool IsD24S8ProbeValueUnambiguous(uint32_t value) {
+  return value <= 0x00FFFFFFu && D24S8ProbeRoundTripErrorUlp(value) < 0.4;
+}
+
+// Mathematically unambiguous 24-bit UNORM probe values (max eps = 0.03125 ULP
+// < 0.4; every neighbor >= 0.96875 ULP > 0.6 Vulkan §3.9.1.4 tolerance).
+// Replaces 0x800000 (+0.500000 ULP half-ULP tie) with 0xF80001 and 0x000100
+// with 0x000101 (257) while strictly rejecting D16, FP20, and 23-bit UNORM.
 inline constexpr uint32_t kD24S8ProbeValues[kD24S8ProbeValueCount] = {
-    0x000001u, 0x000002u, 0x000100u, 0x3FFFFFu,
-    0x7FFFFFu, 0x800000u, 0xFFFFFDu, 0xFFFFFEu,
+    0x000001u, 0x000002u, 0x000101u, 0x3FFFFFu,
+    0x7FFFFFu, 0xF80001u, 0xFFFFFDu, 0xFFFFFEu,
 };
+
+static_assert(!IsD24S8ProbeValueUnambiguous(0x800000u),
+              "0x800000 is a +-0.5 ULP tie under Vulkan §3.9.1.4");
+static_assert(IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[0]) &&
+                  IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[1]) &&
+                  IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[2]) &&
+                  IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[3]) &&
+                  IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[4]) &&
+                  IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[5]) &&
+                  IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[6]) &&
+                  IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[7]),
+              "All D24S8 probe samples must be unambiguous (< 0.4 ULP)");
 
 inline constexpr float D24S8ProbeFloatForIndex(size_t i) {
   return i < kD24S8ProbeValueCount

@@ -23,6 +23,7 @@
 #include <deque>
 #include <errno.h>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -37,6 +38,7 @@
 #include "xenia/base/profiling.h"
 #include "xenia/config.h"
 #include "xenia/emulator.h"
+#include "third_party/xxhash/xxhash.h"
 #include "xenia/patcher/patcher.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
@@ -1318,6 +1320,96 @@ namespace ae{
         window_height = height;
         // Size is re-queried from the live ANativeWindow on swapchain recreate,
         // so no separate resize marshal is needed here.
+    }
+
+    // Serializes live XSAV file/undo operations across JNI worker threads.
+    static std::mutex xsav_op_mutex;
+
+    bool xsav_read_metadata(const std::string& path, XsavInfoResult* out) {
+        if (!out) return false;
+        *out = XsavInfoResult{};
+        if (path.empty()) return false;
+
+        std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+        if (!in.good()) return false;
+
+        std::array<uint8_t, sizeof(xe::XsavEnvelopeHeader)> hdr_bytes{};
+        in.read(reinterpret_cast<char*>(hdr_bytes.data()),
+                static_cast<std::streamsize>(hdr_bytes.size()));
+        if (in.gcount() != static_cast<std::streamsize>(hdr_bytes.size())) {
+            return false;
+        }
+
+        xe::XsavMetadata meta{};
+        auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
+            return XXH3_64bits(data, len);
+        };
+        if (xe::ReadXsavMetadataFromBuffer(hdr_bytes.data(), hdr_bytes.size(),
+                                           xxh3_hash, &meta) !=
+            xe::XsavValidationStatus::kOk) {
+            return false;
+        }
+
+        out->format_version = meta.format_version;
+        out->has_title_id = meta.has_title_id;
+        out->title_id = meta.title_id;
+        out->saved_timestamp_unix = meta.saved_timestamp_unix;
+        out->total_size = meta.total_size;
+        out->relocatable =
+            (!meta.has_session_jit_stacks) || meta.has_relocatable_jit_stacks;
+        out->build_tag = std::move(meta.build_tag);
+        return true;
+    }
+
+    bool xsav_save_file(const std::string& path) {
+        if (path.empty()) return false;
+        std::lock_guard<std::mutex> lk(xsav_op_mutex);
+        if (!subsystems_ready.load(std::memory_order_acquire) ||
+            !g_windowed_app_ref || !g_windowed_app_ref->emu) {
+            return false;
+        }
+        xe::Emulator* emu = g_windowed_app_ref->emu.get();
+        if (!emu || !emu->is_title_open()) return false;
+        return emu->SaveToFile(std::filesystem::u8path(path));
+    }
+
+    bool xsav_restore_file(const std::string& path) {
+        if (path.empty()) return false;
+        // Fast 128-byte header pre-check before taking undo snapshot or mutating state.
+        XsavInfoResult probe{};
+        if (!xsav_read_metadata(path, &probe)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(xsav_op_mutex);
+        if (!subsystems_ready.load(std::memory_order_acquire) ||
+            !g_windowed_app_ref || !g_windowed_app_ref->emu) {
+            return false;
+        }
+        xe::Emulator* emu = g_windowed_app_ref->emu.get();
+        if (!emu || !emu->is_title_open()) return false;
+        emu->SaveUndoSnapshot();
+        return emu->RestoreFromFile(std::filesystem::u8path(path));
+    }
+
+    bool xsav_undo_restore() {
+        std::lock_guard<std::mutex> lk(xsav_op_mutex);
+        if (!subsystems_ready.load(std::memory_order_acquire) ||
+            !g_windowed_app_ref || !g_windowed_app_ref->emu) {
+            return false;
+        }
+        xe::Emulator* emu = g_windowed_app_ref->emu.get();
+        if (!emu || !emu->is_title_open() || !emu->has_undo_save()) return false;
+        return emu->UndoLastRestore();
+    }
+
+    bool xsav_has_undo() {
+        std::lock_guard<std::mutex> lk(xsav_op_mutex);
+        if (!subsystems_ready.load(std::memory_order_acquire) ||
+            !g_windowed_app_ref || !g_windowed_app_ref->emu) {
+            return false;
+        }
+        xe::Emulator* emu = g_windowed_app_ref->emu.get();
+        return emu && emu->is_title_open() && emu->has_undo_save();
     }
 
 }

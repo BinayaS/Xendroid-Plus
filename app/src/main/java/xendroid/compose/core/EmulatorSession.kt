@@ -284,4 +284,31 @@ fun fpsLimit(): Int {
     fun discSetKnown(labels: List<String>, paths: List<String>) {
         core.disc_set_known(labels.toTypedArray(), paths.toTypedArray())
     }
+
+    // ---- XSAV v3 save states (blocking I/O & checkpoint pause/restore: MUST run off the main thread, e.g. Dispatchers.IO) ----
+
+    /** Atomically saves the active guest state to [path]. Call off the main thread (Dispatchers.IO). */
+    fun saveStateToFile(path: String): Boolean =
+        booted && path.isNotBlank() && core.xsav_save_file(path)
+
+    /** Restores guest state from [path], capturing an in-memory undo snapshot first. Call off the main thread (Dispatchers.IO). */
+    fun restoreStateFromFile(path: String): Boolean =
+        booted && path.isNotBlank() && core.xsav_restore_file(path)
+
+    /** Reverts the last save-state restore if an undo snapshot is available. Call off the main thread (Dispatchers.IO). */
+    fun undoLastStateRestore(): Boolean =
+        booted && core.xsav_undo_restore()
+
+    /** True when an in-memory undo snapshot is available for [undoLastStateRestore]. */
+    fun hasUndoState(): Boolean =
+        booted && core.xsav_has_undo()
+
+    /**
+     * Header-only 128-byte XSAV v3 metadata probe; works before [bootOnce] (requires only
+     * `EmulatorRuntime.ensureLoaded()`). Call off the main thread (Dispatchers.IO).
+     */
+    fun readSaveStateMetadata(path: String): Emulator.XsavInfo? {
+        if (path.isBlank()) return null
+        return EmulatorRuntime.emulator?.xsav_read_metadata(path)
+    }
 }

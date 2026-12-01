@@ -59,5 +59,21 @@ namespace ae{
     // "graphics" (Vulkan didn't start), "setup XXXXXXXX" or
     // "subsystems XXXXXXXX" (the failing X_STATUS).
     extern std::string boot_failure();
+
+    // XSAV v3 save-state JNI bridge (blocking ops serialized off the UI thread).
+    struct XsavInfoResult {
+        uint32_t format_version = 0;
+        bool has_title_id = false;
+        uint32_t title_id = 0;
+        uint64_t saved_timestamp_unix = 0;
+        uint64_t total_size = 0;
+        bool relocatable = false;
+        std::string build_tag;
+    };
+    extern bool xsav_save_file(const std::string& path);
+    extern bool xsav_restore_file(const std::string& path);
+    extern bool xsav_undo_restore();
+    extern bool xsav_has_undo();
+    extern bool xsav_read_metadata(const std::string& path, XsavInfoResult* out);
 }
 #endif //APS3E_EMULATOR_H

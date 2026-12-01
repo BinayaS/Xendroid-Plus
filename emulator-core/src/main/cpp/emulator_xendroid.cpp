@@ -2433,6 +2433,120 @@ Java_xendroid_compose_driver_DriverProbeActivity_nativeProbeVulkanDriver(
     return env->NewStringUTF(reply.c_str());
 }
 
+static jboolean j_xsav_save_file(JNIEnv* env, jobject self, jstring path) {
+    (void)self;
+    if (!path) return JNI_FALSE;
+    const char* raw = env->GetStringUTFChars(path, nullptr);
+    if (!raw || env->ExceptionCheck()) {
+        if (raw) env->ReleaseStringUTFChars(path, raw);
+        env->ExceptionClear();
+        return JNI_FALSE;
+    }
+    std::string p(raw);
+    env->ReleaseStringUTFChars(path, raw);
+    return ae::xsav_save_file(p) ? JNI_TRUE : JNI_FALSE;
+}
+
+static jboolean j_xsav_restore_file(JNIEnv* env, jobject self, jstring path) {
+    (void)self;
+    if (!path) return JNI_FALSE;
+    const char* raw = env->GetStringUTFChars(path, nullptr);
+    if (!raw || env->ExceptionCheck()) {
+        if (raw) env->ReleaseStringUTFChars(path, raw);
+        env->ExceptionClear();
+        return JNI_FALSE;
+    }
+    std::string p(raw);
+    env->ReleaseStringUTFChars(path, raw);
+    return ae::xsav_restore_file(p) ? JNI_TRUE : JNI_FALSE;
+}
+
+static jboolean j_xsav_undo_restore(JNIEnv* env, jobject self) {
+    (void)env;
+    (void)self;
+    return ae::xsav_undo_restore() ? JNI_TRUE : JNI_FALSE;
+}
+
+static jboolean j_xsav_has_undo(JNIEnv* env, jobject self) {
+    (void)env;
+    (void)self;
+    return ae::xsav_has_undo() ? JNI_TRUE : JNI_FALSE;
+}
+
+static jobject j_xsav_read_metadata(JNIEnv* env, jobject self, jstring path) {
+    (void)self;
+    if (!path) return nullptr;
+    const char* raw = env->GetStringUTFChars(path, nullptr);
+    if (!raw || env->ExceptionCheck()) {
+        if (raw) env->ReleaseStringUTFChars(path, raw);
+        env->ExceptionClear();
+        return nullptr;
+    }
+    std::string p(raw);
+    env->ReleaseStringUTFChars(path, raw);
+
+    ae::XsavInfoResult info{};
+    if (!ae::xsav_read_metadata(p, &info)) return nullptr;
+
+    jclass cls = env->FindClass("xendroid/compose/Emulator$XsavInfo");
+    if (!cls || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
+    if (!ctor || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+    jobject obj = env->NewObject(cls, ctor);
+    if (!obj || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+
+    jfieldID fid_version = env->GetFieldID(cls, "formatVersion", "I");
+    jfieldID fid_title = env->GetFieldID(cls, "titleId", "Ljava/lang/String;");
+    jfieldID fid_ts = env->GetFieldID(cls, "savedTimestampUnix", "J");
+    jfieldID fid_size = env->GetFieldID(cls, "totalSize", "J");
+    jfieldID fid_reloc = env->GetFieldID(cls, "relocatable", "Z");
+    jfieldID fid_tag = env->GetFieldID(cls, "buildTag", "Ljava/lang/String;");
+    if (!fid_version || !fid_title || !fid_ts || !fid_size || !fid_reloc || !fid_tag ||
+        env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(obj);
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+
+    env->SetIntField(obj, fid_version, static_cast<jint>(info.format_version));
+    std::string title_str = info.has_title_id ? fmt::format("{:08X}", info.title_id) : "";
+    jstring j_title = env->NewStringUTF(title_str.c_str());
+    if (j_title) {
+        env->SetObjectField(obj, fid_title, j_title);
+        env->DeleteLocalRef(j_title);
+    }
+    env->SetLongField(obj, fid_ts, static_cast<jlong>(info.saved_timestamp_unix));
+    env->SetLongField(obj, fid_size, static_cast<jlong>(info.total_size));
+    env->SetBooleanField(obj, fid_reloc, info.relocatable ? JNI_TRUE : JNI_FALSE);
+    std::string safe_tag = is_well_formed_utf8(info.build_tag) ? info.build_tag : "";
+    jstring j_tag = env->NewStringUTF(safe_tag.c_str());
+    if (j_tag) {
+        env->SetObjectField(obj, fid_tag, j_tag);
+        env->DeleteLocalRef(j_tag);
+    }
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(obj);
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+    env->DeleteLocalRef(cls);
+    return obj;
+}
+
 int register_xendroid_Emulator(JNIEnv* env){
     xe::vfs::saf::ScopedJniEnv::SetJavaVmFromEnv(env);
 
@@ -2511,6 +2625,11 @@ int register_xendroid_Emulator(JNIEnv* env){
             ,{"disc_submit", "(JZLjava/lang/String;)V", (void *) j_disc_submit}
             ,{"disc_cancel_all", "()V", (void *) j_disc_cancel_all}
             ,{"disc_set_known", "([Ljava/lang/String;[Ljava/lang/String;)V", (void *) j_disc_set_known}
+            ,{"xsav_save_file", "(Ljava/lang/String;)Z", (void *) j_xsav_save_file}
+            ,{"xsav_restore_file", "(Ljava/lang/String;)Z", (void *) j_xsav_restore_file}
+            ,{"xsav_undo_restore", "()Z", (void *) j_xsav_undo_restore}
+            ,{"xsav_has_undo", "()Z", (void *) j_xsav_has_undo}
+            ,{"xsav_read_metadata", "(Ljava/lang/String;)Lxendroid/compose/Emulator$XsavInfo;", (void *) j_xsav_read_metadata}
     };
     return env->RegisterNatives(g_class_Emulator,methods, sizeof(methods)/sizeof(methods[0]));
 }

@@ -111,6 +111,7 @@ import xendroid.compose.settings.InGameConfigRepository
 import xendroid.compose.settings.InGameChanges
 import xendroid.compose.settings.InGameChangesStore
 import xendroid.compose.settings.InGamePrefs
+import xendroid.compose.settings.ProfileBootGuard
 
 /**
  * The :emu emulator host (separate process; see manifest). Reads game_uri from the Intent,
@@ -204,6 +205,12 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var lastThermalStatus = -1
     /** 15j: warns before the phone throttles for heat (advisory: it never changes a setting). */
     private val thermalWatch = xendroid.compose.core.ThermalWatch()
+    /** Per-game boot guard that automatically rolls back broken overrides after a failed boot. */
+    private val profileBootGuard by lazy {
+        ProfileBootGuard(java.io.File(Application.get_internal_data_dir(), ProfileBootGuard.FILE_NAME))
+    }
+    @Volatile private var bootGuardTitleId: String? = null
+    private var bootGuardRollbackNotice: String? = null
     /** Android 16 (API 36+) SystemHealthManager CPU/GPU headroom reader (no-op below API 36). */
     private val systemHeadroomReader by lazy {
         xendroid.compose.core.SystemHeadroomReader.forContext(applicationContext)
@@ -841,6 +848,14 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     .onFailure { Log.w(TAG, "Fatal report path unavailable", it) }
             }
 
+            // Auto-rollback broken per-game overrides if the previous launch died before healthy frames.
+            bootGuardRollbackNotice = withContext(Dispatchers.IO) {
+                evaluateProfileBootGuardBeforeLaunch(gameUri)
+            }
+            bootGuardRollbackNotice?.let { notice ->
+                recordEvent("boot guard", notice, flush = true)
+            }
+
             prepareNativeRealPath(gameUri)
 
             // Re-apply the saved display setting immediately before the
@@ -853,6 +868,10 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
             if (bootCancelled) return@launch
             installSurfaceView()
+            bootGuardRollbackNotice?.let { notice ->
+                hostToast.show(notice)
+                bootGuardRollbackNotice = null
+            }
         }
     }
 
@@ -912,6 +931,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     /** U09: the player gave up waiting for the game to start. */
     private fun cancelBoot() {
         bootCancelled = true
+        bootGuardTitleId?.let { tid ->
+            runCatching { profileBootGuard.clearPending(tid) }
+        }
         runId?.let { id -> runCatching { xendroid.compose.sessions.SessionRuns.store().ending(id, "cancelled while starting") } }
         recordEvent("exit", "cancelled while starting", flush = true)
         leave()
@@ -1363,6 +1385,86 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 it
             )
         }.isSuccess
+
+    private fun resolveBootTitleId(gamePath: String): String? = runCatching {
+        val file = java.io.File(gamePath)
+        if (!file.isFile) return@runCatching null
+        val meta = xendroid.compose.core.GameMetadataSource()
+        val lower = file.name.lowercase(java.util.Locale.ROOT)
+        val raw = when {
+            lower.endsWith(".iso") -> meta.readTitleIdPath(gamePath, xendroid.compose.data.GameFormat.ISO)
+            lower.endsWith(".zar") -> meta.readTitleIdPath(gamePath, xendroid.compose.data.GameFormat.ZAR)
+            lower.endsWith(".xex") -> meta.readTitleIdPath(gamePath, xendroid.compose.data.GameFormat.XEX_FOLDER)
+            !file.name.contains('.') -> meta.readGodPath(gamePath)?.titleId
+            else -> null
+        }
+        ProfileBootGuard.normalizeTitleId(raw)
+    }.getOrNull()
+
+    private fun readRecentEmuExitReason(): Int? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return runCatching {
+            val am = getSystemService(android.app.ActivityManager::class.java) ?: return@runCatching null
+            am.getHistoricalProcessExitReasons(null, 0, 8)
+                .firstOrNull { it.processName.endsWith(":emu") }
+                ?.reason
+        }.getOrNull()
+    }
+
+    private fun readGameOverridesForGuard(store: ConfigStore, titleId: String): Map<String, String> {
+        val handle = store.openGameConfig(titleId)
+        return try {
+            buildMap {
+                xendroid.compose.settings.SettingsSchema.allSettings.forEach { s ->
+                    handle.getString(s.section, s.name)?.let { put(s.key, it) }
+                }
+            }
+        } finally {
+            handle.closeDiscard()
+        }
+    }
+
+    private fun applyGameOverridesForGuard(
+        store: ConfigStore,
+        titleId: String,
+        targetOverrides: Map<String, String>,
+    ) {
+        store.editGameConfig(titleId) { handle ->
+            xendroid.compose.settings.SettingsSchema.allSettings.forEach { s ->
+                val target = targetOverrides[s.key]
+                if (target == null) handle.remove(s.section, s.name)
+                else handle.putSetting(s, target)
+            }
+        }
+    }
+
+    private fun evaluateProfileBootGuardBeforeLaunch(gamePath: String): String? = runCatching {
+        val titleId = resolveBootTitleId(gamePath) ?: return@runCatching null
+        bootGuardTitleId = titleId
+        val store = ConfigStore(applicationContext)
+        val currentOverrides = readGameOverridesForGuard(store, titleId)
+        val decision = profileBootGuard.evaluateBeforeLaunch(
+            titleId = titleId,
+            currentOverrides = currentOverrides,
+            recentExitReason = readRecentEmuExitReason(),
+        )
+        when (decision) {
+            is ProfileBootGuard.RollbackDecision.RollbackTo -> {
+                applyGameOverridesForGuard(store, titleId, decision.targetOverrides)
+                profileBootGuard.markBootPending(titleId, decision.targetOverrides)
+                Log.w(TAG, "ProfileBootGuard rolled back $titleId (${decision.reason})")
+                if (decision.targetOverrides.isEmpty()) {
+                    "Last launch failed; reverted game settings to defaults."
+                } else {
+                    "Last launch failed; reverted game settings to last known good profile."
+                }
+            }
+            ProfileBootGuard.RollbackDecision.NoRollback -> {
+                profileBootGuard.markBootPending(titleId, currentOverrides)
+                null
+            }
+        }
+    }.onFailure { Log.w(TAG, "ProfileBootGuard pre-boot check failed", it) }.getOrNull()
 
     private fun prepareNativeRealPath(
         absPath: String
@@ -1909,6 +2011,25 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                         it.verdict != xendroid.compose.core.FrameGenerationGovernor.Verdict.OFF
                                     }?.let { "Budget (advisory, never acts): ${it.text}" }
                                     notePresentation(fgNow, runningNow, guestFrames ?: session.hostPresentSubmissionCount())
+                                    if (profileBootGuard.hasActivePending) {
+                                        val confirmed = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                profileBootGuard.onFrameSample(
+                                                    isRunning = runningNow,
+                                                    guestFrameMs = session.lastFrameTimeMs(),
+                                                    averageFps = session.averageFps(),
+                                                    hostSubmissions = session.hostPresentSubmissionCount(),
+                                                )
+                                            }.onFailure { Log.w(TAG, "ProfileBootGuard sample failed", it) }
+                                                .getOrDefault(false)
+                                        }
+                                        if (confirmed) {
+                                            recordEvent(
+                                                "boot guard",
+                                                "healthy boot confirmed (${bootGuardTitleId ?: activeTitle ?: "unknown"})",
+                                            )
+                                        }
+                                    }
                                     if (runningNow) watchThermalHeadroom()
                                     val compileStats = session.shaderCompileStats()
                                     if (bootStatus.value != null) {

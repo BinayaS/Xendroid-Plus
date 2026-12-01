@@ -100,10 +100,11 @@ DEFINE_bool(
     "a64");
 
 DEFINE_bool(
-    a64_tail_branch_no_stackpoint, false,
+    a64_tail_branch_no_stackpoint, true,
     "Omit stackpoint push/pop in functions whose only calls are tail branches "
-    "when dynamic code is disabled. Opt-in pending on-device ABBA validation. "
-    "Overridable on Android via debug.xendroid.a64_tail_no_sp=0|1.",
+    "when dynamic code is disabled. Enabled by default after Wave 7 Onda 3 "
+    "deterministic XSAV ABBA validation. Overridable on Android via "
+    "debug.xendroid.a64_tail_no_sp=0|1.",
     "a64");
 
 namespace xe {

@@ -7,7 +7,8 @@
 //      a64_dynamic_return_site_helper=true), 24-byte cache entry stride,
 //      W^X dual-mapping safety, concurrent invalidation cbz(x9, slow) guard.
 //   2. xenios-jp/XeniOS@688d37047a: tail-branch-only functions without
-//      stackpoints (opt-in a64_tail_branch_no_stackpoint=false, disabled when
+//      stackpoints (default a64_tail_branch_no_stackpoint=true after Wave 7
+//      Onda 3 deterministic XSAV ABBA in GTA IV + RDR, disabled when
 //      dynamic_code_enabled()), tail_pops_stackpoint & possible_return guards.
 //   3. xenios-jp/XeniOS@628ecdd5bd: LoadScaledForConvert skipping Mul(*1.0f)
 //      when uimm==0 and IsVmxNanUnobserved skipping FixupVmxNan_V128 in MUL.
@@ -1089,7 +1090,7 @@ void TestSourceContracts(const fs::path& cpp_root) {
       ReadSourceText(xenia_src / "cpu" / "backend" / "a64" / "a64_emitter.cc");
   W7_2A_CHECK(emitter_cc.find("DEFINE_bool(\n    a64_dynamic_return_site_helper, true,") !=
               std::string::npos);
-  W7_2A_CHECK(emitter_cc.find("DEFINE_bool(\n    a64_tail_branch_no_stackpoint, false,") !=
+  W7_2A_CHECK(emitter_cc.find("DEFINE_bool(\n    a64_tail_branch_no_stackpoint, true,") !=
               std::string::npos);
   const std::string makes_call_body =
       ExtractFunctionBody(emitter_cc, "MakesCall(const hir::HIRBuilder*");

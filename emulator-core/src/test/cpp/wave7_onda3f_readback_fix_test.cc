@@ -7,8 +7,9 @@
 //   weather resolves without GPU stalls or in-flight races.
 // - Cross-track Stage 2 wiring: ShaderLoadWatchCache <-> Pm4IndirectBufferCache
 //   SharedPageWatchRefcount isolation + VulkanSharedMemory OPAQUE_FD UUID gate.
-// - Removal of refuted vulkan_cache_constant_descriptor_sets (#246) while
-//   keeping a64_tail_branch_no_stackpoint=false intact.
+// - Removal of refuted vulkan_cache_constant_descriptor_sets (#246) and
+//   promotion of a64_tail_branch_no_stackpoint=true after Wave 7 Onda 3
+//   deterministic XSAV ABBA validation.
 
 #include <algorithm>
 #include <array>
@@ -532,11 +533,12 @@ void TestSourceContracts(const fs::path& repo_root) {
   W7_3F_CHECK(vk_cp_cc.find("vulkan_cache_constant_descriptor_sets") ==
               std::string::npos);
 
-  // Keep a64_tail_branch_no_stackpoint=false untouched for deterministic retest.
+  // Promoted to a64_tail_branch_no_stackpoint=true after Wave 7 Onda 3
+  // deterministic XSAV ABBA validation in GTA IV + RDR.
   W7_3F_CHECK(
-      a64_emitter_cc.find("DEFINE_bool(\n    a64_tail_branch_no_stackpoint, false") !=
+      a64_emitter_cc.find("DEFINE_bool(\n    a64_tail_branch_no_stackpoint, true") !=
           std::string::npos ||
-      a64_emitter_cc.find("DEFINE_bool(a64_tail_branch_no_stackpoint, false") !=
+      a64_emitter_cc.find("DEFINE_bool(a64_tail_branch_no_stackpoint, true") !=
           std::string::npos);
 }
 

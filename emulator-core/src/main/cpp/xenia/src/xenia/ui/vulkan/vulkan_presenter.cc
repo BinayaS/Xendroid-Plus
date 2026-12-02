@@ -155,8 +155,8 @@ DEFINE_bool(
     "(scRGB HDR / wide gamut) when supported by the Vulkan surface.",
     "Vulkan");
 DEFINE_bool(
-    vulkan_postprocess_fp16, false,
-    "Opt-in: use RelaxedPrecision (mediump FP16 color math with highp "
+    vulkan_postprocess_fp16, true,
+    "Use RelaxedPrecision (mediump FP16 color math with highp "
     "coordinates/push constants) fragment shaders for CAS sharpen/resample "
     "and base SGSR presentation upscaling on both the primary presenter and "
     "ZeroFG. The CAS FP16 variant uses a green-channel-guided 5-tap adaptive "

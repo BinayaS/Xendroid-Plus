@@ -125,9 +125,10 @@ void TestZeroFgFp16AlignmentAndCas5TapDocs(const fs::path& xenia_src) {
   const std::string zerofg_inc = ReadSourceText(zerofg_inc_path);
   const std::string cas_glsli = ReadSourceText(cas_fp16_glsli_path);
 
-  // CVar default MUST stay false (opt-in) and document the 5-tap green-channel
-  // CAS FP16 approximation + ZeroFG applicability.
-  const size_t cvar_pos = presenter_cc.find("vulkan_postprocess_fp16, false");
+  // CVar default is promoted to true (Wave 7 Onda 5 Gate O5-3 N=8 PASS) while
+  // keeping boot prop override, ZERO UPDATE_from_*, and documenting the 5-tap
+  // green-channel CAS FP16 approximation + ZeroFG applicability.
+  const size_t cvar_pos = presenter_cc.find("vulkan_postprocess_fp16, true");
   W7_5B_CHECK(cvar_pos != std::string::npos);
   const size_t cvar_end = presenter_cc.find(");", cvar_pos);
   W7_5B_CHECK(cvar_end != std::string::npos);

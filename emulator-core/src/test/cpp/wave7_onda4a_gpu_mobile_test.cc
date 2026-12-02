@@ -238,12 +238,13 @@ void TestFp16PostprocessShaderAndPresenterContracts(const fs::path& xenia_src) {
                 entry.expect_dither);
   }
 
-  // Presenter CVar, boot prop, SPIR-V header includes, and Refuted Fence #21.
+  // Presenter CVar (promoted default=true after Wave 7 Onda 5 Gate O5-3 N=8
+  // PASS), boot prop, SPIR-V header includes, and Refuted Fence #21.
   const std::string presenter_cc =
       ReadSourceText(xenia_src / "ui" / "vulkan" / "vulkan_presenter.cc");
   const std::string presenter_h =
       ReadSourceText(xenia_src / "ui" / "vulkan" / "vulkan_presenter.h");
-  W7_4A_CHECK(presenter_cc.find("vulkan_postprocess_fp16, false") !=
+  W7_4A_CHECK(presenter_cc.find("vulkan_postprocess_fp16, true") !=
               std::string::npos);
   W7_4A_CHECK(presenter_cc.find("debug.xendroid.postprocess_fp16") !=
               std::string::npos);

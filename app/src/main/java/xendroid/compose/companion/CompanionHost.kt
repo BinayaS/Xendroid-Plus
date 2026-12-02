@@ -13,6 +13,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -158,10 +159,13 @@ class CompanionHost private constructor(
     private val pairLock = Any()
     private var wrongCodes = 0
     private val handshakes = AtomicInteger(0)
+    private val handshakeConns = ConcurrentHashMap.newKeySet<StreamConn>()
     private val rumbleSender = Executors.newSingleThreadExecutor { r -> Thread(r, "companion-rumble").apply { isDaemon = true } }
     private val handshakeWatchdog: ScheduledExecutorService =
-        Executors.newSingleThreadScheduledExecutor { r ->
+        ScheduledThreadPoolExecutor(1) { r ->
             Thread(r, "companion-handshake-watchdog").apply { isDaemon = true }
+        }.apply {
+            removeOnCancelPolicy = true
         }
     @Volatile private var inputHeld = false
     private val holdLock = Any()
@@ -235,6 +239,13 @@ class CompanionHost private constructor(
                     runCatching { conn.close() }
                     continue
                 }
+                handshakeConns.add(conn)
+                if (!running.get()) {
+                    handshakeConns.remove(conn)
+                    handshakes.decrementAndGet()
+                    runCatching { conn.close() }
+                    break
+                }
                 thread(name = "companion-client", isDaemon = true) { serve(conn) }
             }
         }
@@ -270,16 +281,23 @@ class CompanionHost private constructor(
         }
         fun handshakeDone() {
             cancelWatchdog()
+            handshakeConns.remove(conn)
             if (handshaking.compareAndSet(true, false)) {
                 handshakes.decrementAndGet()
             }
         }
         try {
+            handshakeConns.add(conn)
+            if (!running.get()) {
+                runCatching { conn.close() }
+                return
+            }
             conn.configureHandshakeTimeout(handshakeTimeoutMs)
             if (!conn.supportsNativeReadTimeout && handshakeTimeoutMs > 0) {
                 watchdogTask = runCatching {
                     handshakeWatchdog.schedule({
                         if (handshaking.compareAndSet(true, false)) {
+                            handshakeConns.remove(conn)
                             handshakes.decrementAndGet()
                             onEvent("phone controller refused: handshake timed out")
                             runCatching { conn.close() }
@@ -324,6 +342,7 @@ class CompanionHost private constructor(
                     return reject(CompanionProtocol.REJECT_CLOSED, "handshake timed out")
                 }
                 cancelWatchdog()
+                handshakeConns.remove(conn)
                 handshakes.decrementAndGet()
                 Client(key, name, slot, conn).also { clients[key] = it }
             }
@@ -358,11 +377,17 @@ class CompanionHost private constructor(
     }
 
     override fun close() {
+        val pendingHandshakes: List<StreamConn>
         synchronized(joinLock) {
             if (!running.compareAndSet(true, false)) return
             runCatching { streamServer.close() }
             clients.values.toList().forEach { it.close("companion mode off") }
+            pendingHandshakes = handshakeConns.toList()
+            handshakeConns.clear()
         }
+        // Close all active in-flight handshakes BEFORE cancelling the watchdog so
+        // Bluetooth RFCOMM streams without SO_RCVTIMEO unblock immediately.
+        pendingHandshakes.forEach { runCatching { it.close() } }
         rumbleSender.shutdown()
         handshakeWatchdog.shutdownNow()
     }

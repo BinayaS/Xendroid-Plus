@@ -61,6 +61,8 @@ class CompanionBluetoothTimeoutTest {
      */
     private class BlockingBluetoothConn : CompanionHost.StreamConn {
         override val supportsNativeReadTimeout: Boolean = false
+        val enteredReadLatch = CountDownLatch(1)
+        val exitedReadLatch = CountDownLatch(1)
         val closedLatch = CountDownLatch(1)
         val closed = AtomicBoolean(false)
         private val sink = ByteArrayOutputStream()
@@ -77,10 +79,13 @@ class CompanionBluetoothTimeoutTest {
             }
 
             private fun awaitClose() {
+                enteredReadLatch.countDown()
                 try {
                     closedLatch.await()
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
+                } finally {
+                    exitedReadLatch.countDown()
                 }
             }
         }
@@ -231,6 +236,46 @@ class CompanionBluetoothTimeoutTest {
         } finally {
             pair.closeClient()
             host.close()
+        }
+    }
+
+    @Test fun closingHostClosesActiveBluetoothHandshakesImmediatelyWithoutLeakingThread() {
+        val server = FakeStreamServer()
+        val slots = ControllerSlots()
+        val host = CompanionHost(
+            streamServer = server,
+            claimSlot = { key, _ -> slots.connectRemote(key) },
+            releaseSlot = { key, _ -> slots.disconnect(key) },
+            onInput = { _, _ -> },
+            timeoutMs = 5_000,
+            heartbeatMs = 200,
+            // Long timeout ensures the watchdog will NOT fire during this test:
+            // CompanionHost.close() itself must close all in-flight Bluetooth handshakes.
+            handshakeTimeoutMs = 60_000,
+        ).start()
+
+        val activeHandshakes = List(2) { BlockingBluetoothConn() }
+        try {
+            activeHandshakes.forEach { server.enqueue(it) }
+            activeHandshakes.forEachIndexed { idx, conn ->
+                assertTrue(
+                    "Handshake #$idx should enter blocking RFCOMM read()",
+                    conn.enteredReadLatch.await(1_000, TimeUnit.MILLISECONDS),
+                )
+            }
+        } finally {
+            host.close()
+        }
+
+        activeHandshakes.forEachIndexed { idx, conn ->
+            assertTrue(
+                "CompanionHost.close() must close in-flight Bluetooth handshake #$idx immediately",
+                conn.closedLatch.await(500, TimeUnit.MILLISECONDS),
+            )
+            assertTrue(
+                "Blocked companion-client thread #$idx must unblock and exit promptly",
+                conn.exitedReadLatch.await(500, TimeUnit.MILLISECONDS),
+            )
         }
     }
 }

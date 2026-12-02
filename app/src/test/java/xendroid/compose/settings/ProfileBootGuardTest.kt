@@ -4,6 +4,7 @@ import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -237,6 +238,114 @@ class ProfileBootGuardTest {
         assertEquals(
             ProfileBootGuard.RollbackDecision.NoRollback,
             ProfileBootGuard(file).evaluateBeforeLaunch("4D5309C9", custom),
+        )
+    }
+
+    @Test fun pidPersistsAndIsolatesCrossGameExitReasons() {
+        val file = storeFile()
+        var now = 10_000L
+        val customA = mapOf("GPU|render_target_path" to "rtv")
+        val guardA = ProfileBootGuard(file, clock = { now })
+        guardA.markBootPending("4D5309C9", customA, pid = 5001)
+
+        // Reload from disk: PID must persist in PendingBoot.
+        val reloaded = ProfileBootGuard(file, clock = { now })
+        val pendingA = reloaded.recordFor("4D5309C9")?.pending!!
+        assertEquals(5001, pendingA.pid)
+
+        // Game A (pid 5001) crashed natively at t=12_000, then Game B (pid 5002) was
+        // force-stopped by the user at t=20_000 (newest entry first, matching Android API).
+        val exitsWithBoth = listOf(
+            ExitInfoFormatter.ExitRecord(
+                reasonCode = ExitInfoFormatter.REASON_USER_REQUESTED,
+                processName = "xendroid.compose:emu",
+                pid = 5002,
+                timestampMs = 20_000L,
+            ),
+            ExitInfoFormatter.ExitRecord(
+                reasonCode = ExitInfoFormatter.REASON_CRASH_NATIVE,
+                processName = "xendroid.compose:emu",
+                pid = 5001,
+                timestampMs = 12_000L,
+            ),
+        )
+        assertEquals(
+            ExitInfoFormatter.REASON_CRASH_NATIVE,
+            ProfileBootGuard.selectMatchingEmuExitReason(exitsWithBoth, pendingA),
+        )
+
+        // Even if Game A's pid rotated out leaving only Game B's USER_REQUESTED,
+        // Game B must never cancel Game A's rollback.
+        val exitsOnlyGameB = listOf(exitsWithBoth.first())
+        assertNull(ProfileBootGuard.selectMatchingEmuExitReason(exitsOnlyGameB, pendingA))
+        val decision = reloaded.evaluateBeforeLaunch(
+            titleId = "4D5309C9",
+            currentOverrides = customA,
+            recentExitReason = ProfileBootGuard.selectMatchingEmuExitReason(exitsOnlyGameB, pendingA),
+        )
+        assertTrue(decision is ProfileBootGuard.RollbackDecision.RollbackTo)
+
+        // Legacy PendingBoot without PID (pid == 0): ignores exits older than startedAtMs.
+        val legacyPending = ProfileBootGuard.PendingBoot(
+            titleId = "545407F2",
+            configFingerprint = "fp",
+            startedAtMs = 15_000L,
+            hadCustomOverrides = true,
+            pid = 0,
+        )
+        assertNull(
+            ProfileBootGuard.selectMatchingEmuExitReason(
+                listOf(
+                    ExitInfoFormatter.ExitRecord(
+                        reasonCode = ExitInfoFormatter.REASON_USER_REQUESTED,
+                        processName = "xendroid.compose:emu",
+                        pid = 6001,
+                        timestampMs = 14_999L,
+                    ),
+                ),
+                legacyPending,
+            ),
+        )
+        assertEquals(
+            ExitInfoFormatter.REASON_CRASH_NATIVE,
+            ProfileBootGuard.selectMatchingEmuExitReason(
+                listOf(
+                    ExitInfoFormatter.ExitRecord(
+                        reasonCode = ExitInfoFormatter.REASON_CRASH_NATIVE,
+                        processName = "xendroid.compose:emu",
+                        pid = 6002,
+                        timestampMs = 15_500L,
+                    ),
+                ),
+                legacyPending,
+            ),
+        )
+    }
+
+    @Test fun cleanQuitBeforeTenFramesClearsPendingSoSigkillNeverRollsBack() {
+        val file = storeFile()
+        var now = 50_000L
+        val custom = mapOf("GPU|framerate_limit" to "60", "CPU|a64_fast_vmx_estimates" to "true")
+        val guard = ProfileBootGuard(file, clock = { now })
+        guard.markBootPending("4D5309C9", custom, pid = 7001)
+        // Only 3 healthy samples observed before player selects Quit from in-game menu.
+        for (i in 1..3) {
+            now += 1_000L
+            assertFalse(guard.onFrameSample(true, 16.6, 60.0, i.toLong()))
+        }
+        assertTrue(guard.hasActivePending)
+        guard.clearPending("4D5309C9")
+        assertFalse(guard.hasActivePending)
+
+        // Process.killProcess(myPid()) records SIGNALED(2)/9; next launch must NOT roll back.
+        val next = ProfileBootGuard(file, clock = { now + 5_000L })
+        assertEquals(
+            ProfileBootGuard.RollbackDecision.NoRollback,
+            next.evaluateBeforeLaunch(
+                titleId = "4D5309C9",
+                currentOverrides = custom,
+                recentExitReason = ExitInfoFormatter.REASON_SIGNALED,
+            ),
         )
     }
 }

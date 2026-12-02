@@ -3,6 +3,7 @@ package xendroid.compose
 import android.content.Intent
 import android.content.ClipData
 import android.annotation.SuppressLint
+import androidx.annotation.RequiresApi
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -228,7 +229,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val bootStatus = mutableStateOf<xendroid.compose.ui.ingame.BootStatus?>(
         xendroid.compose.ui.ingame.BootStatus(xendroid.compose.ui.ingame.BootStatus.Stage.EMULATOR))
     /** U09: Cancel was pressed on the label; the start sequence stops at its next step. */
-    private var bootCancelled = false
+    @Volatile private var bootCancelled = false
     /** 15e: the loading screen's picture and name (from the library, or the title's cover once known). */
     private val loadingArt = mutableStateOf<java.io.File?>(null)
     private var loadingName: String? = null
@@ -852,6 +853,14 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             bootGuardRollbackNotice = withContext(Dispatchers.IO) {
                 evaluateProfileBootGuardBeforeLaunch(gameUri)
             }
+            if (bootCancelled) {
+                bootGuardTitleId?.let { tid ->
+                    withContext(Dispatchers.IO) {
+                        runCatching { profileBootGuard.clearPending(tid) }
+                    }
+                }
+                return@launch
+            }
             bootGuardRollbackNotice?.let { notice ->
                 recordEvent("boot guard", notice, flush = true)
             }
@@ -866,7 +875,14 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 )
             }
 
-            if (bootCancelled) return@launch
+            if (bootCancelled) {
+                bootGuardTitleId?.let { tid ->
+                    withContext(Dispatchers.IO) {
+                        runCatching { profileBootGuard.clearPending(tid) }
+                    }
+                }
+                return@launch
+            }
             installSurfaceView()
             bootGuardRollbackNotice?.let { notice ->
                 hostToast.show(notice)
@@ -932,7 +948,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun cancelBoot() {
         bootCancelled = true
         bootGuardTitleId?.let { tid ->
-            runCatching { profileBootGuard.clearPending(tid) }
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { profileBootGuard.clearPending(tid) }
+            }
         }
         runId?.let { id -> runCatching { xendroid.compose.sessions.SessionRuns.store().ending(id, "cancelled while starting") } }
         recordEvent("exit", "cancelled while starting", flush = true)
@@ -1401,13 +1419,35 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         ProfileBootGuard.normalizeTitleId(raw)
     }.getOrNull()
 
-    private fun readRecentEmuExitReason(): Int? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+    /** Isolated API 30+ helper so ART on API 29 never soft-verifies ApplicationExitInfo references. */
+    @RequiresApi(Build.VERSION_CODES.R)
+    private object Api30ExitInfo {
+        fun recentEmuExitRecords(
+            context: android.content.Context,
+        ): List<xendroid.compose.core.ExitInfoFormatter.ExitRecord> {
+            val am = context.getSystemService(android.app.ActivityManager::class.java)
+                ?: return emptyList()
+            return am.getHistoricalProcessExitReasons(null, 0, 16)
+                .filter { it.processName.orEmpty().endsWith(":emu") }
+                .map { info ->
+                    xendroid.compose.core.ExitInfoFormatter.ExitRecord(
+                        reasonCode = info.reason,
+                        processName = info.processName.orEmpty(),
+                        pid = info.pid,
+                        timestampMs = info.timestamp,
+                        status = info.status,
+                    )
+                }
+        }
+    }
+
+    private fun readRecentEmuExitReason(pending: ProfileBootGuard.PendingBoot?): Int? {
+        if (pending == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return runCatching {
-            val am = getSystemService(android.app.ActivityManager::class.java) ?: return@runCatching null
-            am.getHistoricalProcessExitReasons(null, 0, 8)
-                .firstOrNull { it.processName.endsWith(":emu") }
-                ?.reason
+            ProfileBootGuard.selectMatchingEmuExitReason(
+                Api30ExitInfo.recentEmuExitRecords(this),
+                pending,
+            )
         }.getOrNull()
     }
 
@@ -1439,19 +1479,24 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun evaluateProfileBootGuardBeforeLaunch(gamePath: String): String? = runCatching {
+        if (bootCancelled) return@runCatching null
         val titleId = resolveBootTitleId(gamePath) ?: return@runCatching null
         bootGuardTitleId = titleId
+        if (bootCancelled) return@runCatching null
         val store = ConfigStore(applicationContext)
         val currentOverrides = readGameOverridesForGuard(store, titleId)
+        val previousPending = profileBootGuard.recordFor(titleId)?.pending
         val decision = profileBootGuard.evaluateBeforeLaunch(
             titleId = titleId,
             currentOverrides = currentOverrides,
-            recentExitReason = readRecentEmuExitReason(),
+            recentExitReason = readRecentEmuExitReason(previousPending),
         )
-        when (decision) {
+        val notice = when (decision) {
             is ProfileBootGuard.RollbackDecision.RollbackTo -> {
+                if (bootCancelled) return@runCatching null
                 applyGameOverridesForGuard(store, titleId, decision.targetOverrides)
-                profileBootGuard.markBootPending(titleId, decision.targetOverrides)
+                if (bootCancelled) return@runCatching null
+                profileBootGuard.markBootPending(titleId, decision.targetOverrides, pid = Process.myPid())
                 Log.w(TAG, "ProfileBootGuard rolled back $titleId (${decision.reason})")
                 if (decision.targetOverrides.isEmpty()) {
                     "Last launch failed; reverted game settings to defaults."
@@ -1460,10 +1505,16 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
             }
             ProfileBootGuard.RollbackDecision.NoRollback -> {
-                profileBootGuard.markBootPending(titleId, currentOverrides)
+                if (bootCancelled) return@runCatching null
+                profileBootGuard.markBootPending(titleId, currentOverrides, pid = Process.myPid())
                 null
             }
         }
+        if (bootCancelled) {
+            profileBootGuard.clearPending(titleId)
+            return@runCatching null
+        }
+        notice
     }.onFailure { Log.w(TAG, "ProfileBootGuard pre-boot check failed", it) }.getOrNull()
 
     private fun prepareNativeRealPath(
@@ -2657,6 +2708,16 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             }.onFailure { Log.w(TAG, "Finishing the session run record failed", it) }
         }
 
+        // Clean exit before 10 healthy samples: clear PENDING_BOOT before SIGKILL so
+        // Process.killProcess (SIGNALED/9) never triggers a false settings rollback.
+        if (isFinishing && launchFailure == null &&
+            (profileBootGuard.hasActivePending || bootCancelled)
+        ) {
+            bootGuardTitleId?.let { tid ->
+                runCatching { profileBootGuard.clearPending(tid) }
+            }
+        }
+
         Process.killProcess(
             Process.myPid()
         )
@@ -3321,6 +3382,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (quit && fpsConfig.value.saving) {
             Toast.makeText(this, getString(R.string.host_wait_config_save), Toast.LENGTH_SHORT).show()
         } else if (quit) {
+            bootGuardTitleId?.let { tid ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching { profileBootGuard.clearPending(tid) }
+                }
+            }
             runId?.let { id -> runCatching { xendroid.compose.sessions.SessionRuns.store().ending(id, "user exit") } }
             recordEvent("exit", "user exit")
             leave()

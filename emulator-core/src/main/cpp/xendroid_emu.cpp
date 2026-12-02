@@ -64,6 +64,7 @@
 #include "xendroid_emu.h"
 #include "xe_changed_settings_cvars.h"
 #include "xe_pad_script.h"
+#include "xe_xsav_jni_guard.h"
 //#include "nlohmann/json.hpp"
 
 #define LOG_TAG "xendroid_native"
@@ -148,6 +149,22 @@ namespace ae{
     // system has no worker to signal its pause fence, and the graphics system may have no
     // command processor: pause() and resume() wait for it.
     static std::atomic<bool> subsystems_ready{false};
+    static std::atomic<bool> shutting_down{false};
+    // Serializes lifecycle Pause/Resume, XSAV file/undo JNI ops, and ae::shutdown()
+    // strictly before Emulator::state_transition_mutex_ to prevent P0-2 races.
+    static std::mutex xsav_op_mutex;
+    static std::mutex xsav_storage_root_mutex;
+    static std::filesystem::path g_xsav_storage_root;
+
+    static void set_xsav_storage_root(const std::filesystem::path& root) {
+        std::lock_guard<std::mutex> lk(xsav_storage_root_mutex);
+        g_xsav_storage_root = root;
+    }
+
+    static std::filesystem::path get_xsav_storage_root() {
+        std::lock_guard<std::mutex> lk(xsav_storage_root_mutex);
+        return g_xsav_storage_root;
+    }
     static void set_boot_failure(std::string reason){
         std::lock_guard<std::mutex> lock(boot_failure_mutex);
         boot_failure_reason=std::move(reason);
@@ -266,10 +283,16 @@ namespace ae{
                     cmd = queue_.front();
                     queue_.pop_front();
                 }
-                if (cmd.pause) {
-                    cmd.emu->Pause();
-                } else {
-                    cmd.emu->Resume();
+                {
+                    std::lock_guard<std::mutex> op_lk(xsav_op_mutex);
+                    if (!shutting_down.load(std::memory_order_acquire) &&
+                        subsystems_ready.load(std::memory_order_acquire)) {
+                        if (cmd.pause) {
+                            cmd.emu->Pause();
+                        } else {
+                            cmd.emu->Resume();
+                        }
+                    }
                 }
                 {
                     std::lock_guard<std::mutex> lk(mutex_);
@@ -558,6 +581,7 @@ bool EmulatorApp::OnInitialize() {
     std::filesystem::path storage_root=cvars::storage_root;
 
     storage_root = std::filesystem::absolute(storage_root);
+    ae::set_xsav_storage_root(storage_root);
     XELOGI("Storage root: {}", storage_root.c_str());
 
     config::SetupConfig(storage_root);
@@ -872,6 +896,9 @@ void EmulatorApp::emu_thr_main() {
         // Shutdown() (emulator.cc:212), so the EVENT_PAINT pump cannot paint
         // through a dangling pointer. Must be synchronous: it has to complete
         // before Shutdown() proceeds past on_before_shutdown() (emulator.cc:192).
+        // Mark subsystems unavailable lock-free (Emulator::Shutdown already holds
+        // state_transition_mutex_, so do not acquire xsav_op_mutex here).
+        ae::subsystems_ready.store(false, std::memory_order_release);
         XELOGI("on_before_shutdown[android]: tearing down presenter painting");
         app_context().CallInUIThreadSynchronous(
                 [this]() { emu_window->ShutdownGraphicsSystemPresenterPainting(); });
@@ -880,6 +907,7 @@ void EmulatorApp::emu_thr_main() {
     emu->on_launch.AddListener([&](auto title_id, const auto& game_title) {
         XELOGI("on_launch {}",
                game_title.empty() ? "Unknown Title" : std::string(game_title));
+        ae::subsystems_ready.store(true, std::memory_order_release);
         // Mirror desktop xenia_main.cc:722-731 — re-bind the presenter to the
         // persistent ANativeWindow after a new graphics system is built (first
         // boot OR in-process relaunch). Async mirrors the boot path (:448-449);
@@ -984,6 +1012,7 @@ void EmulatorApp::emu_thr_main() {
 
     XELOGI("QUIT");
     xendroid::PadScriptShutdown();
+    ae::shutdown();
     app_context().QuitFromUIThread();
 }
 
@@ -1194,9 +1223,10 @@ namespace ae{
         // Serialized off-UI-thread pause with a bounded ANR-safe timeout
         // (kLifecyclePauseTimeoutMs). The dedicated worker is never the audio
         // worker, GPU worker, or a guest XThread, and executes Pause/Resume in
-        // strict FIFO order so an async pause that outlives the UI-thread
-        // budget can never race with a subsequent Resume().
+        // strict FIFO order serialized with xsav_op_mutex so an async pause
+        // can never race with Resume(), XSAV save/restore, or ae::shutdown().
         if(g_windowed_app_ref && g_windowed_app_ref->emu &&
+           !shutting_down.load(std::memory_order_acquire) &&
            subsystems_ready.load(std::memory_order_acquire)) {
             LifecyclePauseController::Instance().Request(
                 g_windowed_app_ref->emu.get(), true, kLifecyclePauseTimeoutMs);
@@ -1204,12 +1234,22 @@ namespace ae{
     }
     void resume(){
         if(g_windowed_app_ref && g_windowed_app_ref->emu &&
+           !shutting_down.load(std::memory_order_acquire) &&
            subsystems_ready.load(std::memory_order_acquire)) {
             LifecyclePauseController::Instance().Request(
                 g_windowed_app_ref->emu.get(), false, kLifecyclePauseTimeoutMs);
         }
     }
+    void shutdown(){
+        const bool already = shutting_down.exchange(true, std::memory_order_acq_rel);
+        subsystems_ready.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(xsav_op_mutex);
+        if (!already && g_windowed_app_ref && g_windowed_app_ref->emu) {
+            g_windowed_app_ref->emu->Shutdown();
+        }
+    }
     void quit(){
+        shutdown();
     }
 
     void init(){
@@ -1322,21 +1362,25 @@ namespace ae{
         // so no separate resize marshal is needed here.
     }
 
-    // Serializes live XSAV file/undo operations across JNI worker threads.
-    static std::mutex xsav_op_mutex;
-
     bool xsav_read_metadata(const std::string& path, XsavInfoResult* out) {
         if (!out) return false;
         *out = XsavInfoResult{};
         if (path.empty()) return false;
 
-        std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
-        if (!in.good()) return false;
+        // Pre-boot safe: when storage_root is initialized, enforce containment
+        // under <storage_root>/(savestates|xsav); before boot, still require an
+        // absolute regular non-symlink non-FIFO .xsav file and open O_NONBLOCK.
+        const std::filesystem::path storage_root = get_xsav_storage_root();
+        std::filesystem::path safe_path;
+        if (!xendroid::ValidateXsavJniPath(path, storage_root,
+                                           /*require_root=*/!storage_root.empty(),
+                                           /*for_read=*/true, &safe_path)) {
+            return false;
+        }
 
         std::array<uint8_t, sizeof(xe::XsavEnvelopeHeader)> hdr_bytes{};
-        in.read(reinterpret_cast<char*>(hdr_bytes.data()),
-                static_cast<std::streamsize>(hdr_bytes.size()));
-        if (in.gcount() != static_cast<std::streamsize>(hdr_bytes.size())) {
+        if (!xendroid::ReadXsavHeaderBytesSafe(safe_path, hdr_bytes.data(),
+                                               hdr_bytes.size())) {
             return false;
         }
 
@@ -1361,50 +1405,100 @@ namespace ae{
         return true;
     }
 
-    bool xsav_save_file(const std::string& path) {
-        if (path.empty()) return false;
+    int32_t xsav_can_save_state() {
         std::lock_guard<std::mutex> lk(xsav_op_mutex);
-        if (!subsystems_ready.load(std::memory_order_acquire) ||
+        if (shutting_down.load(std::memory_order_acquire) ||
+            !subsystems_ready.load(std::memory_order_acquire) ||
             !g_windowed_app_ref || !g_windowed_app_ref->emu) {
-            return false;
+            return XSAV_NOT_READY;
         }
         xe::Emulator* emu = g_windowed_app_ref->emu.get();
-        if (!emu || !emu->is_title_open()) return false;
-        return emu->SaveToFile(std::filesystem::u8path(path));
+        if (!emu || !emu->is_title_open()) return XSAV_NOT_READY;
+        return static_cast<int32_t>(emu->CanSaveOrRestoreStateStatus());
     }
 
-    bool xsav_restore_file(const std::string& path) {
-        if (path.empty()) return false;
-        // Fast 128-byte header pre-check before taking undo snapshot or mutating state.
-        XsavInfoResult probe{};
-        if (!xsav_read_metadata(path, &probe)) {
-            return false;
-        }
+    int32_t xsav_save_file(const std::string& path) {
+        if (path.empty()) return XSAV_INVALID_PATH;
         std::lock_guard<std::mutex> lk(xsav_op_mutex);
-        if (!subsystems_ready.load(std::memory_order_acquire) ||
+        if (shutting_down.load(std::memory_order_acquire) ||
+            !subsystems_ready.load(std::memory_order_acquire) ||
             !g_windowed_app_ref || !g_windowed_app_ref->emu) {
-            return false;
+            return XSAV_NOT_READY;
         }
         xe::Emulator* emu = g_windowed_app_ref->emu.get();
-        if (!emu || !emu->is_title_open()) return false;
-        emu->SaveUndoSnapshot();
-        return emu->RestoreFromFile(std::filesystem::u8path(path));
+        if (!emu || !emu->is_title_open()) return XSAV_NOT_READY;
+        std::filesystem::path safe_path;
+        if (!xendroid::ValidateXsavJniPath(path, emu->storage_root(),
+                                           /*require_root=*/true,
+                                           /*for_read=*/false, &safe_path)) {
+            return XSAV_INVALID_PATH;
+        }
+        return static_cast<int32_t>(emu->SaveToFileWithStatus(safe_path));
     }
 
-    bool xsav_undo_restore() {
+    int32_t xsav_restore_file(const std::string& path) {
+        if (path.empty()) return XSAV_INVALID_PATH;
         std::lock_guard<std::mutex> lk(xsav_op_mutex);
-        if (!subsystems_ready.load(std::memory_order_acquire) ||
+        if (shutting_down.load(std::memory_order_acquire) ||
+            !subsystems_ready.load(std::memory_order_acquire) ||
             !g_windowed_app_ref || !g_windowed_app_ref->emu) {
-            return false;
+            return XSAV_NOT_READY;
         }
         xe::Emulator* emu = g_windowed_app_ref->emu.get();
-        if (!emu || !emu->is_title_open() || !emu->has_undo_save()) return false;
-        return emu->UndoLastRestore();
+        if (!emu || !emu->is_title_open()) return XSAV_NOT_READY;
+        std::filesystem::path safe_path;
+        if (!xendroid::ValidateXsavJniPath(path, emu->storage_root(),
+                                           /*require_root=*/true,
+                                           /*for_read=*/true, &safe_path)) {
+            return XSAV_INVALID_PATH;
+        }
+        const int32_t can_status =
+            static_cast<int32_t>(emu->CanSaveOrRestoreStateStatus());
+        if (can_status != XSAV_OK) {
+            return can_status;
+        }
+        // Fast non-blocking 128-byte header validation before touching undo/state.
+        std::array<uint8_t, sizeof(xe::XsavEnvelopeHeader)> hdr_bytes{};
+        if (!xendroid::ReadXsavHeaderBytesSafe(safe_path, hdr_bytes.data(),
+                                               hdr_bytes.size())) {
+            return XSAV_CORRUPT_OR_TRUNCATED;
+        }
+        xe::XsavMetadata meta{};
+        auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
+            return XXH3_64bits(data, len);
+        };
+        if (xe::ReadXsavMetadataFromBuffer(hdr_bytes.data(), hdr_bytes.size(),
+                                           xxh3_hash, &meta) !=
+            xe::XsavValidationStatus::kOk) {
+            return XSAV_CORRUPT_OR_TRUNCATED;
+        }
+        if (meta.has_title_id && meta.title_id != emu->title_id()) {
+            return XSAV_TITLE_MISMATCH;
+        }
+        // Single pause window with full XXH3 + compatibility pre-validation
+        // before capturing Undo and restoring.
+        return static_cast<int32_t>(
+            emu->RestoreFromFileWithUndo(safe_path, true));
+    }
+
+    int32_t xsav_undo_restore() {
+        std::lock_guard<std::mutex> lk(xsav_op_mutex);
+        if (shutting_down.load(std::memory_order_acquire) ||
+            !subsystems_ready.load(std::memory_order_acquire) ||
+            !g_windowed_app_ref || !g_windowed_app_ref->emu) {
+            return XSAV_NOT_READY;
+        }
+        xe::Emulator* emu = g_windowed_app_ref->emu.get();
+        if (!emu || !emu->is_title_open() || !emu->has_undo_save()) {
+            return XSAV_NOT_READY;
+        }
+        return static_cast<int32_t>(emu->UndoLastRestoreWithStatus());
     }
 
     bool xsav_has_undo() {
         std::lock_guard<std::mutex> lk(xsav_op_mutex);
-        if (!subsystems_ready.load(std::memory_order_acquire) ||
+        if (shutting_down.load(std::memory_order_acquire) ||
+            !subsystems_ready.load(std::memory_order_acquire) ||
             !g_windowed_app_ref || !g_windowed_app_ref->emu) {
             return false;
         }

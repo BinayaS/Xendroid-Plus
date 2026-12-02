@@ -293,4 +293,59 @@ class ExitInfoFormatterTest {
         assertTrue(joined.contains("SIGSEGV (SEGV_MAPERR)"))
         assertTrue(joined.contains("reason=CRASH_NATIVE(5)"))
     }
+
+    @Test fun redactsHexAddressesInCauseAndAbortAndDataAppPaths() {
+        val tombstone = Proto()
+            .int(1, 3)
+            .int(5, 5100)
+            .int(6, 5101)
+            .str(9, "xendroid.compose:emu")
+            .msg(
+                10,
+                Proto()
+                    .int(1, 11)
+                    .str(2, "SIGSEGV")
+                    .int(3, 1)
+                    .str(4, "SEGV_MAPERR")
+                    .int(8, 1)
+                    .int(9, 0x7f8a123456L),
+            )
+            .str(
+                14,
+                "Check failed ptr=0xdeadbeefcafebabe reading /data/data/xendroid.compose/files/state.bin",
+            )
+            .msg(
+                15,
+                Proto().str(
+                    1,
+                    "Use-after-free at 0x7f8a11223344 (alloc=0x0000007f8a110000) in /data/app/~~Rand123==/xendroid.compose-XyZ==/lib/arm64/libe.so",
+                ),
+            )
+            .toBytes()
+
+        val summary = ExitInfoFormatter.formatTombstoneSummary(tombstone, abi = "arm64-v8a")!!
+        for (secret in listOf(
+            "7f8a123456",
+            "7f8a11223344",
+            "7f8a110000",
+            "deadbeefcafebabe",
+            "/data/data/xendroid.compose",
+            "/data/app/~~Rand123==",
+        )) {
+            assertFalse("Leaked $secret in:\n$summary", summary.contains(secret))
+        }
+        assertTrue(summary.contains("at [addr]"))
+        assertTrue(summary.contains("ptr=[addr]"))
+        assertTrue(summary.contains("[storage-path]"))
+
+        // LogRedactor directly redacts /data/data/ and /data/app/ paths while keeping Xbox 360 PCs.
+        val redactedAnr = LogRedactor.redact(
+            "Opening /data/data/xendroid.compose/cache/x and /data/app/~~SecretHash==/xendroid.compose-Ab3d==/base.apk PC 0x82583D1C",
+        )
+        assertFalse(redactedAnr.contains("/data/data/"))
+        assertFalse(redactedAnr.contains("/data/app/"))
+        assertFalse(redactedAnr.contains("SecretHash"))
+        assertTrue(redactedAnr.contains("[storage-path]"))
+        assertTrue(redactedAnr.contains("0x82583D1C"))
+    }
 }

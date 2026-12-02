@@ -98,4 +98,51 @@ class ThermalWatchHardeningTest {
         assertNull(watch.lastGpuHeadroom)
         assertEquals(Level.NEAR_LIMIT, watch.level)
     }
+
+    @Test fun rateLimitedNanHeadroomPreservesNearLimitWithinWindowAndExpiresCleanly() {
+        var nowMs = 1_000L
+        val watch = ThermalWatch(
+            enterAt = 0.85f,
+            leaveBelow = 0.70f,
+            headroomCacheMs = 20_000L,
+            clockMs = { nowMs },
+        )
+
+        // Valid reading enters NEAR_LIMIT while thermal status is still LIGHT (1).
+        assertEquals(Level.NEAR_LIMIT, watch.sample(0.90f, 1))
+
+        // Polling every 2s triggers Android rate-limit NaN while status remains LIGHT (1):
+        // must hold NEAR_LIMIT throughout the 20s cache window without flapping to OK.
+        for (tick in 1..10) {
+            nowMs += 2_000L
+            assertNull(
+                "Rate-limited NaN at +${tick * 2}s must not flap NEAR_LIMIT -> OK",
+                watch.sample(Float.NaN, 1),
+            )
+            assertEquals(Level.NEAR_LIMIT, watch.level)
+        }
+
+        // Once the 20s cache window expires without a fresh valid headroom, recover cleanly to OK.
+        nowMs += 1L
+        assertEquals(Level.OK, watch.sample(Float.NaN, 1))
+        assertEquals(Level.OK, watch.level)
+
+        // Fresh cool headroom recovers immediately without waiting for cache expiration.
+        nowMs += 1_000L
+        assertEquals(Level.NEAR_LIMIT, watch.sample(0.88f, 1))
+        nowMs += 2_000L
+        assertNull(watch.sample(Float.NaN, 1))
+        nowMs += 2_000L
+        assertEquals(Level.OK, watch.sample(0.65f, 1))
+
+        // Escalation to THROTTLING via status=SEVERE while headroom is NaN must not falsely
+        // downgrade when both sensors later return invalid (NaN, -1).
+        nowMs += 2_000L
+        assertEquals(Level.NEAR_LIMIT, watch.sample(0.86f, 0))
+        nowMs += 2_000L
+        assertEquals(Level.THROTTLING, watch.sample(Float.NaN, 3))
+        nowMs += 2_000L
+        assertNull(watch.sample(Float.NaN, -1))
+        assertEquals(Level.THROTTLING, watch.level)
+    }
 }

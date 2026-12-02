@@ -491,6 +491,13 @@ static const Quirk kQuirks[] = {
     // quantization in the pixel shader to avoid transparent/missing ground.
     {0x4D5307F1, "depth_float24_convert_in_pixel_shader", true,
      "float24 depth quantization prevents transparent terrain"},
+    // Fable II: fast resolve readback combined with clearing stale GPU memory
+    // page state eliminates upper-half neon-blue sky/horizon corruption in
+    // Bowerstone (neither CVar fixes it alone; 28-arm POCO F7 bisect, 2026-12-02).
+    {0x4D5307F1, "readback_resolve", "fast",
+     "fast resolve readback with page state clear fixes upper-half neon-blue sky corruption"},
+    {0x4D5307F1, "clear_memory_page_state", true,
+     "clear stale GPU memory page state with readback_resolve=fast to fix neon-blue sky corruption"},
     // Spider-Man titles: screen-space / post-FX quads outside [0, 1] clip Z
     // require depth clamping rather than near/far clipping.
     {0x4156081C, "vulkan_depth_clamp_without_depth", true,

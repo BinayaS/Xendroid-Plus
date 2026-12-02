@@ -158,8 +158,11 @@ DEFINE_bool(
     vulkan_postprocess_fp16, false,
     "Opt-in: use RelaxedPrecision (mediump FP16 color math with highp "
     "coordinates/push constants) fragment shaders for CAS sharpen/resample "
-    "and base SGSR presentation upscaling. Overridable at boot via "
-    "debug.xendroid.postprocess_fp16.",
+    "and base SGSR presentation upscaling on both the primary presenter and "
+    "ZeroFG. The CAS FP16 variant uses a green-channel-guided 5-tap adaptive "
+    "approximation (vs 9-tap per-channel RGB in ffx_cas.h), lowering mobile "
+    "cp_swap cost with slightly higher meand (~0.06-0.15 vs ~0.02-0.03 on "
+    "SGSR FP16). Overridable at boot via debug.xendroid.postprocess_fp16.",
     "Vulkan");
 DEFINE_int32(
     vulkan_android_present_divisor, 0,
@@ -397,6 +400,126 @@ namespace shaders {
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_fsr_rcas_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_triangle_strip_rect_vs.h"
 }  // namespace shaders
+
+namespace {
+
+bool GetGuestOutputFragmentSpirv(PostprocessEffectSlot effect,
+                                 bool use_fp16_postprocess,
+                                 const uint32_t** out_code,
+                                 size_t* out_size) {
+  if (!out_code || !out_size) {
+    return false;
+  }
+  const bool use_fp16_variant =
+      SelectPostprocessShaderVariant(effect, use_fp16_postprocess) ==
+      PostprocessShaderVariant::kFp16Relaxed;
+  switch (effect) {
+    case PostprocessEffectSlot::kBilinear:
+      *out_code = shaders::guest_output_bilinear_ps;
+      *out_size = sizeof(shaders::guest_output_bilinear_ps);
+      return true;
+    case PostprocessEffectSlot::kBilinearDither:
+      *out_code = shaders::guest_output_bilinear_dither_ps;
+      *out_size = sizeof(shaders::guest_output_bilinear_dither_ps);
+      return true;
+    case PostprocessEffectSlot::kCasSharpen:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_ffx_cas_sharpen_fp16_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_sharpen_fp16_ps);
+      } else {
+        *out_code = shaders::guest_output_ffx_cas_sharpen_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_sharpen_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kCasSharpenDither:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_ffx_cas_sharpen_fp16_dither_ps;
+        *out_size =
+            sizeof(shaders::guest_output_ffx_cas_sharpen_fp16_dither_ps);
+      } else {
+        *out_code = shaders::guest_output_ffx_cas_sharpen_dither_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_sharpen_dither_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kCasResample:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_ffx_cas_resample_fp16_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_resample_fp16_ps);
+      } else {
+        *out_code = shaders::guest_output_ffx_cas_resample_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_resample_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kCasResampleDither:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_ffx_cas_resample_fp16_dither_ps;
+        *out_size =
+            sizeof(shaders::guest_output_ffx_cas_resample_fp16_dither_ps);
+      } else {
+        *out_code = shaders::guest_output_ffx_cas_resample_dither_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_resample_dither_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kFsrEasu:
+      *out_code = shaders::guest_output_ffx_fsr_easu_ps;
+      *out_size = sizeof(shaders::guest_output_ffx_fsr_easu_ps);
+      return true;
+    case PostprocessEffectSlot::kFsrRcas:
+      *out_code = shaders::guest_output_ffx_fsr_rcas_ps;
+      *out_size = sizeof(shaders::guest_output_ffx_fsr_rcas_ps);
+      return true;
+    case PostprocessEffectSlot::kFsrRcasDither:
+      *out_code = shaders::guest_output_ffx_fsr_rcas_dither_ps;
+      *out_size = sizeof(shaders::guest_output_ffx_fsr_rcas_dither_ps);
+      return true;
+    case PostprocessEffectSlot::kSgsr:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_sgsr_fp16_ps;
+        *out_size = sizeof(shaders::guest_output_sgsr_fp16_ps);
+      } else {
+        *out_code = shaders::guest_output_sgsr_ps;
+        *out_size = sizeof(shaders::guest_output_sgsr_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kSgsrDither:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_sgsr_fp16_dither_ps;
+        *out_size = sizeof(shaders::guest_output_sgsr_fp16_dither_ps);
+      } else {
+        *out_code = shaders::guest_output_sgsr_dither_ps;
+        *out_size = sizeof(shaders::guest_output_sgsr_dither_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kSgsrEdgeDirection:
+      *out_code = shaders::guest_output_sgsr_edge_direction_ps;
+      *out_size = sizeof(shaders::guest_output_sgsr_edge_direction_ps);
+      return true;
+    case PostprocessEffectSlot::kSgsrEdgeDirectionDither:
+      *out_code = shaders::guest_output_sgsr_edge_direction_dither_ps;
+      *out_size = sizeof(shaders::guest_output_sgsr_edge_direction_dither_ps);
+      return true;
+    case PostprocessEffectSlot::kLanczos:
+      *out_code = shaders::guest_output_lanczos_ps;
+      *out_size = sizeof(shaders::guest_output_lanczos_ps);
+      return true;
+    case PostprocessEffectSlot::kLanczosDither:
+      *out_code = shaders::guest_output_lanczos_dither_ps;
+      *out_size = sizeof(shaders::guest_output_lanczos_dither_ps);
+      return true;
+    case PostprocessEffectSlot::kCrt:
+      *out_code = shaders::guest_output_crt_ps;
+      *out_size = sizeof(shaders::guest_output_crt_ps);
+      return true;
+    case PostprocessEffectSlot::kCrtDither:
+      *out_code = shaders::guest_output_crt_dither_ps;
+      *out_size = sizeof(shaders::guest_output_crt_dither_ps);
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
 
 VulkanPresenter::VulkanPresenter(HostGpuLossCallback host_gpu_loss_callback,
                                  VulkanDevice* vulkan_device,
@@ -4215,153 +4338,18 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
         "mediump color + highp coords for CAS and SGSR)");
   }
   for (size_t i = 0; i < size_t(GuestOutputPaintEffect::kCount); ++i) {
-    GuestOutputPaintEffect guest_output_paint_effect =
+    const GuestOutputPaintEffect guest_output_paint_effect =
         GuestOutputPaintEffect(i);
-    const bool use_fp16_variant =
-        SelectPostprocessShaderVariant(guest_output_paint_effect,
-                                       use_fp16_postprocess) ==
-        PostprocessShaderVariant::kFp16Relaxed;
-    switch (guest_output_paint_effect) {
-      case GuestOutputPaintEffect::kBilinear:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_bilinear_ps);
-        shader_module_create_info.pCode = shaders::guest_output_bilinear_ps;
-        break;
-      case GuestOutputPaintEffect::kBilinearDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_bilinear_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_bilinear_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kCasSharpen:
-        if (use_fp16_variant) {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_ffx_cas_sharpen_fp16_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_ffx_cas_sharpen_fp16_ps;
-        } else {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_ffx_cas_sharpen_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_ffx_cas_sharpen_ps;
-        }
-        break;
-      case GuestOutputPaintEffect::kCasSharpenDither:
-        if (use_fp16_variant) {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_ffx_cas_sharpen_fp16_dither_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_ffx_cas_sharpen_fp16_dither_ps;
-        } else {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_ffx_cas_sharpen_dither_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_ffx_cas_sharpen_dither_ps;
-        }
-        break;
-      case GuestOutputPaintEffect::kCasResample:
-        if (use_fp16_variant) {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_ffx_cas_resample_fp16_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_ffx_cas_resample_fp16_ps;
-        } else {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_ffx_cas_resample_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_ffx_cas_resample_ps;
-        }
-        break;
-      case GuestOutputPaintEffect::kCasResampleDither:
-        if (use_fp16_variant) {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_ffx_cas_resample_fp16_dither_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_ffx_cas_resample_fp16_dither_ps;
-        } else {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_ffx_cas_resample_dither_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_ffx_cas_resample_dither_ps;
-        }
-        break;
-      case GuestOutputPaintEffect::kFsrEasu:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_fsr_easu_ps);
-        shader_module_create_info.pCode = shaders::guest_output_ffx_fsr_easu_ps;
-        break;
-      case GuestOutputPaintEffect::kFsrRcas:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_fsr_rcas_ps);
-        shader_module_create_info.pCode = shaders::guest_output_ffx_fsr_rcas_ps;
-        break;
-      case GuestOutputPaintEffect::kFsrRcasDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_fsr_rcas_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_fsr_rcas_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsr:
-        if (use_fp16_variant) {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_sgsr_fp16_ps);
-          shader_module_create_info.pCode = shaders::guest_output_sgsr_fp16_ps;
-        } else {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_sgsr_ps);
-          shader_module_create_info.pCode = shaders::guest_output_sgsr_ps;
-        }
-        break;
-      case GuestOutputPaintEffect::kSgsrDither:
-        if (use_fp16_variant) {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_sgsr_fp16_dither_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_sgsr_fp16_dither_ps;
-        } else {
-          shader_module_create_info.codeSize =
-              sizeof(shaders::guest_output_sgsr_dither_ps);
-          shader_module_create_info.pCode =
-              shaders::guest_output_sgsr_dither_ps;
-        }
-        break;
-      case GuestOutputPaintEffect::kSgsrEdgeDirection:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_edge_direction_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_sgsr_edge_direction_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsrEdgeDirectionDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_edge_direction_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_sgsr_edge_direction_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kLanczos:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_lanczos_ps);
-        shader_module_create_info.pCode = shaders::guest_output_lanczos_ps;
-        break;
-      case GuestOutputPaintEffect::kLanczosDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_lanczos_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_lanczos_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kCrt:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_crt_ps);
-        shader_module_create_info.pCode = shaders::guest_output_crt_ps;
-        break;
-      case GuestOutputPaintEffect::kCrtDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_crt_dither_ps);
-        shader_module_create_info.pCode = shaders::guest_output_crt_dither_ps;
-        break;
-      default:
-        // Not supported by this implementation.
-        continue;
+    const uint32_t* fragment_spirv_code = nullptr;
+    size_t fragment_spirv_size = 0;
+    if (!GetGuestOutputFragmentSpirv(
+            static_cast<PostprocessEffectSlot>(guest_output_paint_effect),
+            use_fp16_postprocess, &fragment_spirv_code, &fragment_spirv_size)) {
+      // Not supported by this implementation.
+      continue;
     }
+    shader_module_create_info.codeSize = fragment_spirv_size;
+    shader_module_create_info.pCode = fragment_spirv_code;
     if (dfn.vkCreateShaderModule(device, &shader_module_create_info, nullptr,
                                  &guest_output_paint_fs_[i]) != VK_SUCCESS) {
       XELOGE(

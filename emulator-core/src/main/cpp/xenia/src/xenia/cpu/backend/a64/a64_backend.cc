@@ -3257,6 +3257,14 @@ uint32_t A64Backend::HostToGuestNestDepth(void* ctx) const {
   return bctx->host_to_guest_nest_depth;
 }
 
+namespace {
+A64CodegenFingerprint CurrentA64CodegenFingerprint() {
+  return MakeA64CodegenFingerprint(
+      cvars::a64_dynamic_return_site_helper, cvars::a64_direct_calls,
+      cvars::a64_indirect_call_pic, cvars::a64_tail_branch_no_stackpoint);
+}
+}  // namespace
+
 bool A64Backend::CapturePureJitStack(
     void* ctx, std::vector<uint8_t>& out_stack, uint32_t& out_g2h_kind,
     uint64_t& out_old_h2g_sp, std::vector<uint8_t>* out_reloc_blob) const {
@@ -3383,7 +3391,8 @@ bool A64Backend::CapturePureJitStack(
       }
 
       if (all_ok) {
-        SerializeA64JitRelocBlob(relocs, *out_reloc_blob);
+        SerializeA64JitRelocBlob(relocs, *out_reloc_blob,
+                                 CurrentA64CodegenFingerprint());
       } else {
         XELOGW(
             "A64Backend::CapturePureJitStack: unable to classify frame at "
@@ -3407,13 +3416,26 @@ bool A64Backend::RelocatePureJitStack(std::vector<uint8_t>& jit_stack,
     return false;
   }
   std::vector<A64JitStackFrameReloc> relocs;
-  if (!DeserializeA64JitRelocBlob(reloc_blob.data(), reloc_blob.size(),
-                                  relocs)) {
+  uint32_t saved_codegen_fp = kA64CodegenBitNone;
+  bool has_saved_codegen_fp = false;
+  if (!DeserializeA64JitRelocBlob(reloc_blob.data(), reloc_blob.size(), relocs,
+                                  &saved_codegen_fp, &has_saved_codegen_fp)) {
     XELOGE(
         "A64Backend::RelocatePureJitStack: missing or corrupt relocation "
         "table (blob_size={})",
         reloc_blob.size());
     return false;
+  }
+  const uint32_t current_codegen_fp = CurrentA64CodegenFingerprint();
+  const bool codegen_fp_mismatch =
+      has_saved_codegen_fp && saved_codegen_fp != current_codegen_fp;
+  if (codegen_fp_mismatch) {
+    XELOGW(
+        "A64Backend::RelocatePureJitStack: A64 codegen config changed since "
+        "snapshot (saved=0x{:X}, current=0x{:X}, changed=[{}]); attempting "
+        "fail-closed return-site relocation",
+        saved_codegen_fp, current_codegen_fp,
+        FormatA64CodegenFingerprintDiff(saved_codegen_fp, current_codegen_fp));
   }
 
   std::vector<A64SourceMapViewEntry> sm_view;
@@ -3471,7 +3493,17 @@ bool A64Backend::RelocatePureJitStack(std::vector<uint8_t>& jit_stack,
         return true;
       });
   if (!ok) {
-    XELOGE("A64Backend::RelocatePureJitStack: stack relocation failed");
+    if (codegen_fp_mismatch) {
+      XELOGE(
+          "A64Backend::RelocatePureJitStack: cold-start relocation failed "
+          "after A64 codegen config change (saved=0x{:X}, current=0x{:X}, "
+          "changed=[{}])",
+          saved_codegen_fp, current_codegen_fp,
+          FormatA64CodegenFingerprintDiff(saved_codegen_fp,
+                                          current_codegen_fp));
+    } else {
+      XELOGE("A64Backend::RelocatePureJitStack: stack relocation failed");
+    }
   }
   return ok;
 }

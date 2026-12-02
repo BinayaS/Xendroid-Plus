@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -105,8 +106,92 @@ class StackLayout {
 constexpr uint32_t kA64JitRelocMagic =
     (uint32_t('A') << 24) | (uint32_t('R') << 16) | (uint32_t('L') << 8) |
     uint32_t('C');
-constexpr uint32_t kA64JitRelocVersion = 1u;
+constexpr uint32_t kA64JitRelocVersionV1 = 1u;  // 12B header (legacy)
+constexpr uint32_t kA64JitRelocVersionV2 = 2u;  // 16B header (+ fingerprint)
+constexpr uint32_t kA64JitRelocVersion = kA64JitRelocVersionV2;
+constexpr size_t kA64JitRelocHeaderSizeV1 = 12u;
+constexpr size_t kA64JitRelocHeaderSizeV2 = 16u;
 constexpr uint32_t kA64MaxJitRelocFrames = 4096u;
+
+using A64CodegenFingerprint = uint32_t;
+
+enum A64JitCodegenFingerprintBits : uint32_t {
+  kA64CodegenBitNone = 0u,
+  kA64CodegenBitDynamicReturnSiteHelper = 1u << 0,
+  kA64CodegenBitDirectCalls = 1u << 1,
+  kA64CodegenBitIndirectCallPic = 1u << 2,
+  kA64CodegenBitTailBranchNoStackpoint = 1u << 3,
+  kA64CodegenKnownBitsMask = kA64CodegenBitDynamicReturnSiteHelper |
+                             kA64CodegenBitDirectCalls |
+                             kA64CodegenBitIndirectCallPic |
+                             kA64CodegenBitTailBranchNoStackpoint,
+};
+
+inline constexpr A64CodegenFingerprint MakeA64CodegenFingerprint(
+    bool dynamic_return_site_helper, bool direct_calls, bool indirect_call_pic,
+    bool tail_branch_no_stackpoint = true) {
+  A64CodegenFingerprint fp = kA64CodegenBitNone;
+  if (dynamic_return_site_helper) {
+    fp |= kA64CodegenBitDynamicReturnSiteHelper;
+  }
+  if (direct_calls) {
+    fp |= kA64CodegenBitDirectCalls;
+  }
+  if (indirect_call_pic) {
+    fp |= kA64CodegenBitIndirectCallPic;
+  }
+  if (tail_branch_no_stackpoint) {
+    fp |= kA64CodegenBitTailBranchNoStackpoint;
+  }
+  return fp;
+}
+
+inline std::string FormatA64CodegenFingerprintDiff(uint32_t saved_fp,
+                                                   uint32_t current_fp) {
+  const uint32_t diff = saved_fp ^ current_fp;
+  if (diff == 0u) {
+    return "none";
+  }
+  struct FlagEntry {
+    uint32_t bit;
+    const char* name;
+  };
+  static constexpr FlagEntry kFlags[] = {
+      {kA64CodegenBitDynamicReturnSiteHelper, "a64_dynamic_return_site_helper"},
+      {kA64CodegenBitDirectCalls, "a64_direct_calls"},
+      {kA64CodegenBitIndirectCallPic, "a64_indirect_call_pic"},
+      {kA64CodegenBitTailBranchNoStackpoint, "a64_tail_branch_no_stackpoint"},
+  };
+  std::string out;
+  for (const FlagEntry& f : kFlags) {
+    if ((diff & f.bit) == 0u) {
+      continue;
+    }
+    if (!out.empty()) {
+      out += ", ";
+    }
+    out += f.name;
+    out += ((saved_fp & f.bit) != 0u) ? "(1->0)" : "(0->1)";
+  }
+  const uint32_t unknown_diff = diff & ~kA64CodegenKnownBitsMask;
+  if (unknown_diff != 0u) {
+    if (!out.empty()) {
+      out += ", ";
+    }
+    out += "unknown_bits(0x";
+    static constexpr char kHexDigits[] = "0123456789ABCDEF";
+    bool started = false;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+      const uint32_t nibble = (unknown_diff >> shift) & 0xFu;
+      if (nibble != 0u || started || shift == 0) {
+        out.push_back(kHexDigits[nibble]);
+        started = true;
+      }
+    }
+    out.push_back(')');
+  }
+  return out;
+}
 
 enum class A64JitFrameRelocKind : uint8_t {
   kNone = 0,
@@ -518,25 +603,37 @@ inline bool ResolveA64RelocatedReturnOffset(
 
 inline void SerializeA64JitRelocBlob(
     const std::vector<A64JitStackFrameReloc>& relocs,
-    std::vector<uint8_t>& out_blob) {
+    std::vector<uint8_t>& out_blob,
+    uint32_t codegen_fingerprint = kA64CodegenBitNone) {
   out_blob.clear();
   if (relocs.empty() || relocs.size() > kA64MaxJitRelocFrames) {
     return;
   }
   const uint32_t count = static_cast<uint32_t>(relocs.size());
-  out_blob.resize(12u + size_t(count) * sizeof(A64JitStackFrameReloc));
+  const uint32_t version = kA64JitRelocVersionV2;
+  const size_t payload_bytes = size_t(count) * sizeof(A64JitStackFrameReloc);
+  out_blob.resize(kA64JitRelocHeaderSizeV2 + payload_bytes);
   std::memcpy(out_blob.data() + 0u, &kA64JitRelocMagic, 4u);
-  std::memcpy(out_blob.data() + 4u, &kA64JitRelocVersion, 4u);
+  std::memcpy(out_blob.data() + 4u, &version, 4u);
   std::memcpy(out_blob.data() + 8u, &count, 4u);
-  std::memcpy(out_blob.data() + 12u, relocs.data(),
-              size_t(count) * sizeof(A64JitStackFrameReloc));
+  std::memcpy(out_blob.data() + 12u, &codegen_fingerprint, 4u);
+  std::memcpy(out_blob.data() + kA64JitRelocHeaderSizeV2, relocs.data(),
+              payload_bytes);
 }
 
 inline bool DeserializeA64JitRelocBlob(
     const uint8_t* data, size_t size,
-    std::vector<A64JitStackFrameReloc>& out_relocs) {
+    std::vector<A64JitStackFrameReloc>& out_relocs,
+    uint32_t* out_codegen_fingerprint = nullptr,
+    bool* out_has_fingerprint = nullptr) {
   out_relocs.clear();
-  if (!data || size < 12u) {
+  if (out_codegen_fingerprint) {
+    *out_codegen_fingerprint = kA64CodegenBitNone;
+  }
+  if (out_has_fingerprint) {
+    *out_has_fingerprint = false;
+  }
+  if (!data || size < kA64JitRelocHeaderSizeV1) {
     return false;
   }
   uint32_t magic = 0;
@@ -545,18 +642,37 @@ inline bool DeserializeA64JitRelocBlob(
   std::memcpy(&magic, data + 0u, 4u);
   std::memcpy(&version, data + 4u, 4u);
   std::memcpy(&count, data + 8u, 4u);
-  if (magic != kA64JitRelocMagic || version != kA64JitRelocVersion ||
-      count == 0u || count > kA64MaxJitRelocFrames) {
+  if (magic != kA64JitRelocMagic || count == 0u ||
+      count > kA64MaxJitRelocFrames) {
     return false;
   }
-  const size_t expected_size =
-      12u + size_t(count) * sizeof(A64JitStackFrameReloc);
-  if (size != expected_size) {
+  size_t header_size = 0;
+  uint32_t fingerprint = kA64CodegenBitNone;
+  bool has_fingerprint = false;
+  if (version == kA64JitRelocVersionV1) {
+    header_size = kA64JitRelocHeaderSizeV1;
+  } else if (version == kA64JitRelocVersionV2) {
+    if (size < kA64JitRelocHeaderSizeV2) {
+      return false;
+    }
+    header_size = kA64JitRelocHeaderSizeV2;
+    std::memcpy(&fingerprint, data + 12u, 4u);
+    has_fingerprint = true;
+  } else {
+    return false;
+  }
+  const size_t payload_bytes = size_t(count) * sizeof(A64JitStackFrameReloc);
+  if (size < header_size || size - header_size != payload_bytes) {
     return false;
   }
   out_relocs.resize(count);
-  std::memcpy(out_relocs.data(), data + 12u,
-              size_t(count) * sizeof(A64JitStackFrameReloc));
+  std::memcpy(out_relocs.data(), data + header_size, payload_bytes);
+  if (out_codegen_fingerprint) {
+    *out_codegen_fingerprint = fingerprint;
+  }
+  if (out_has_fingerprint) {
+    *out_has_fingerprint = has_fingerprint;
+  }
   return true;
 }
 

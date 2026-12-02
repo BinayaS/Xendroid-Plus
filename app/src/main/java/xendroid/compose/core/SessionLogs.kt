@@ -5,6 +5,7 @@ import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
 import xendroid.compose.Application
 import xendroid.compose.Utils
 import xendroid.compose.sessions.Tombstones
@@ -223,11 +224,31 @@ object SessionLogs {
     ): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return runCatching {
-            val am = context.getSystemService(ActivityManager::class.java) ?: return@runCatching null
+            Api30ExitInfo.collectLiveExitInfoSummary(context, maxRecords, primaryAbi())
+        }.onFailure { Log.w(TAG, "Collecting live ApplicationExitInfo failed", it) }.getOrNull()
+    }
+
+    /** Exit reasons newer than the last shelve (crash/ANR/OOM/...), API 30+,
+     *  with structured redacted summaries and platform traces for crashes and ANRs. */
+    private fun writeExitInfo(context: Context, logsDir: File, zip: ZipOutputStream) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            Api30ExitInfo.writeExitInfo(context, logsDir, zip, primaryAbi())
+        }
+    }
+
+    /** Isolated API 30+ helper so ART on API 29 never soft-verifies ApplicationExitInfo references. */
+    @RequiresApi(Build.VERSION_CODES.R)
+    private object Api30ExitInfo {
+        fun collectLiveExitInfoSummary(
+            context: Context,
+            maxRecords: Int,
+            abi: String?,
+        ): String? {
+            val am = context.getSystemService(ActivityManager::class.java) ?: return null
             val limit = maxRecords.coerceIn(1, 16)
             val infos = am.getHistoricalProcessExitReasons(null, 0, limit)
-            if (infos.isEmpty()) return@runCatching null
-            val abi = primaryAbi()
+            if (infos.isEmpty()) return null
             val records = infos.take(limit).map { info ->
                 var nativeSummary: String? = null
                 var anrSummary: String? = null
@@ -261,15 +282,15 @@ object SessionLogs {
                     anrTraceSummary = anrSummary,
                 )
             }
-            ExitInfoFormatter.formatRecords(records, maxRecords = limit).takeIf { it.isNotBlank() }
-        }.onFailure { Log.w(TAG, "Collecting live ApplicationExitInfo failed", it) }.getOrNull()
-    }
+            return ExitInfoFormatter.formatRecords(records, maxRecords = limit).takeIf { it.isNotBlank() }
+        }
 
-    /** Exit reasons newer than the last shelve (crash/ANR/OOM/...), API 30+,
-     *  with structured redacted summaries and platform traces for crashes and ANRs. */
-    private fun writeExitInfo(context: Context, logsDir: File, zip: ZipOutputStream) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        runCatching {
+        fun writeExitInfo(
+            context: Context,
+            logsDir: File,
+            zip: ZipOutputStream,
+            abi: String?,
+        ) {
             val marker = File(logsDir, EXIT_TS_MARKER)
             val lastSeen = marker.takeIf { it.isFile }?.readText()?.toLongOrNull() ?: 0L
             val am = context.getSystemService(ActivityManager::class.java) ?: return
@@ -277,7 +298,6 @@ object SessionLogs {
                 .filter { it.timestamp > lastSeen }
                 .take(ExitInfoFormatter.DEFAULT_MAX_RECORDS)
             if (infos.isEmpty()) return
-            val abi = primaryAbi()
             val records = infos.map { info ->
                 ExitInfoFormatter.ExitRecord(
                     reasonCode = info.reason,

@@ -36,6 +36,7 @@ object ExitInfoFormatter {
     private const val MAX_DESCRIPTION_CHARS = 512
 
     private val FAULT_ADDR_REGEX = Regex("(?i)\\bat\\s+0x[0-9a-f]+")
+    private val HEX_ADDR_REGEX = Regex("(?i)\\b0x[0-9a-f]{8,}\\b")
 
     /**
      * Decoupled representation of an Android `ApplicationExitInfo` entry so formatting,
@@ -83,6 +84,9 @@ object ExitInfoFormatter {
     fun redactFaultAddress(signal: String): String =
         FAULT_ADDR_REGEX.replace(signal, "at [addr]")
 
+    fun redactHexAddresses(text: String): String =
+        HEX_ADDR_REGEX.replace(redactFaultAddress(text), "[addr]")
+
     fun redactMultiline(text: String): String =
         text.lineSequence().joinToString("\n") { LogRedactor.redact(it) }
 
@@ -122,9 +126,9 @@ object ExitInfoFormatter {
         val rawSummary = buildString {
             abi?.trim()?.takeIf { it.isNotEmpty() }?.let { appendLine("abi: $it") }
             crash.thread?.let { appendLine("thread: $it") }
-            crash.signal?.let { appendLine("signal: ${redactFaultAddress(it)}") }
-            crash.cause?.let { appendLine("cause: $it") }
-            crash.abortMessage?.let { appendLine("abort: $it") }
+            crash.signal?.let { appendLine("signal: ${redactHexAddresses(it)}") }
+            crash.cause?.let { appendLine("cause: ${redactHexAddresses(it)}") }
+            crash.abortMessage?.let { appendLine("abort: ${redactHexAddresses(it)}") }
             if (crash.frames.isNotEmpty()) {
                 appendLine("backtrace:")
                 crash.frames.forEach { frame ->

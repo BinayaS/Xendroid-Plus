@@ -14,7 +14,7 @@ object LogRedactor {
 
     /** Applied in order: specific Xenia log formats first, then generic key/value forms. */
     private val rules: List<Pair<Regex, String>> = listOf(
-        Regex("(?i)/(?:storage/(?:emulated/\\d+|[\\w.-]+)|sdcard|data/user/\\d+)/[^\\s\"'<>]+") to "[storage-path]",
+        Regex("(?i)/(?:storage/(?:emulated/\\d+|[\\w.-]+)|sdcard|data/(?:user/\\d+|data|app))/[^\\s\"'<>]+") to "[storage-path]",
         Regex("(?i)[A-Z]:\\\\Users\\\\[^\\s\"']+") to "[user-path]",
         Regex("""(?i)["']?\b(?:access[_-]?token|refresh[_-]?token|auth[_-]?token|password|authorization|api[_-]?key)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)""") to "[credential]",
         Regex("(?i)\\bBearer\\s+[A-Za-z0-9._~-]{8,}") to "[credential]",

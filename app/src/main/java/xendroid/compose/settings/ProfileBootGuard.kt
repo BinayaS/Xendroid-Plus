@@ -43,6 +43,7 @@ class ProfileBootGuard(
         val configFingerprint: String,
         val startedAtMs: Long,
         val hadCustomOverrides: Boolean,
+        val pid: Int = 0,
     )
 
     @Serializable
@@ -194,6 +195,7 @@ class ProfileBootGuard(
         titleId: String,
         currentOverrides: Map<String, String>,
         currentFingerprint: String = computeFingerprint(currentOverrides),
+        pid: Int = 0,
     ) {
         val tid = normalizeTitleId(titleId) ?: return
         val now = clock()
@@ -206,6 +208,7 @@ class ProfileBootGuard(
                 configFingerprint = currentFingerprint,
                 startedAtMs = now,
                 hadCustomOverrides = currentOverrides.isNotEmpty(),
+                pid = pid,
             ),
             updatedAtMs = now,
         )
@@ -358,6 +361,29 @@ class ProfileBootGuard(
             val upper = raw?.trim()?.uppercase(Locale.ROOT) ?: return null
             if (!TITLE_ID_REGEX.matches(upper) || upper == "00000000") return null
             return upper
+        }
+
+        /**
+         * Matches the `:emu` exit record belonging to [pending], preventing cross-game
+         * contamination when another title ran and exited cleanly/was force-stopped later.
+         *
+         * When [pending.pid] is positive, only an exit with the exact same PID matches
+         * (preferring `timestampMs >= startedAtMs`). For legacy records without a PID
+         * (`pid <= 0`), falls back to the newest `:emu` exit with `timestampMs >= startedAtMs`.
+         */
+        fun selectMatchingEmuExitReason(
+            exits: List<ExitInfoFormatter.ExitRecord>,
+            pending: PendingBoot?,
+        ): Int? {
+            if (pending == null) return null
+            val emuExits = exits.filter { it.processName.endsWith(":emu") }
+            if (emuExits.isEmpty()) return null
+            if (pending.pid > 0) {
+                emuExits.firstOrNull { it.pid == pending.pid && it.timestampMs >= pending.startedAtMs }
+                    ?.let { return it.reasonCode }
+                return emuExits.firstOrNull { it.pid == pending.pid }?.reasonCode
+            }
+            return emuExits.firstOrNull { it.timestampMs >= pending.startedAtMs }?.reasonCode
         }
 
         /** Canonical SHA-256 fingerprint of a per-game override map (independent of iteration order). */

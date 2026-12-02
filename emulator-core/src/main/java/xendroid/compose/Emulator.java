@@ -170,10 +170,22 @@ public class Emulator extends xendroid.emulator.Emulator{
     /** Discs the host offers for this title; set before boot. */
     public native void disc_set_known(String[] labels, String[] paths);
 
+    // ---- XSAV v3 save-state status codes (must match xe::Emulator::XsavOpStatus).
+    public static final int XSAV_OK = 0;
+    public static final int XSAV_NOT_READY = 1;
+    public static final int XSAV_INVALID_PATH = 2;
+    public static final int XSAV_UNSUPPORTED_RESOLUTION_SCALE = 3;
+    public static final int XSAV_TITLE_MISMATCH = 4;
+    public static final int XSAV_CORRUPT_OR_TRUNCATED = 5;
+    public static final int XSAV_UNRELOCATABLE_COLD_START = 6;
+    public static final int XSAV_AUDIO_PAUSE_TIMEOUT = 7;
+    public static final int XSAV_IO_OR_INTERNAL_ERROR = 8;
+
     // ---- XSAV v3 save-state JNI bridge (blocking I/O & checkpoint pause/restore; call off main thread).
-    public native boolean xsav_save_file(String path);
-    public native boolean xsav_restore_file(String path);
-    public native boolean xsav_undo_restore();
+    public native int xsav_can_save_state();
+    public native int xsav_save_file(String path);
+    public native int xsav_restore_file(String path);
+    public native int xsav_undo_restore();
     public native boolean xsav_has_undo();
     public native XsavInfo xsav_read_metadata(String path);
 

@@ -47,15 +47,11 @@ class DriverPackageInstaller(private val root: File) {
                 val meta = File(stage, "meta.json").takeIf { it.isFile }
                     ?: extracted.singleOrNull { it.name == "meta.json" }
                 val library = if (meta != null) {
-                    require(meta.length() <= 64 * 1024) { "Driver metadata too large" }
-                    val rawLibrary = json.parseToJsonElement(meta.readText()).jsonObject["libraryName"]?.jsonPrimitive?.contentOrNull
-                        ?.let { ArchiveFiles.relative(it) }
-                        ?: error("Missing libraryName in meta.json")
-                    val metaDir = meta.parentFile?.relativeTo(stage)?.invariantSeparatorsPath
-                        ?.takeIf { it.isNotEmpty() && it != "." }
-                    if (metaDir == null) rawLibrary else "$metaDir/$rawLibrary"
+                    resolveLibraryFromMetadata(stage, meta, extracted)
                 } else {
-                    extracted.filter { it.extension == "so" }.singleOrNull()?.relativeTo(stage)?.invariantSeparatorsPath
+                    val stageCanonical = stage.canonicalFile
+                    extracted.filter { it.extension == "so" }.singleOrNull()
+                        ?.canonicalFile?.relativeTo(stageCanonical)?.invariantSeparatorsPath
                         ?: error("A driver without metadata must contain exactly one library")
                 }
                 val selected = ArchiveFiles.resolve(stage, library)
@@ -72,6 +68,34 @@ class DriverPackageInstaller(private val root: File) {
                 return InstalledDriver(ArchiveFiles.resolve(destination, library), hash, !expectedSha256.isNullOrEmpty())
             } finally { ArchiveFiles.deleteTree(stage) }
         }
+    }
+
+    private fun resolveLibraryFromMetadata(stage: File, meta: File, extracted: List<File>): String {
+        require(meta.length() <= 64 * 1024) { "Driver metadata too large" }
+        val metaObj = json.parseToJsonElement(meta.readText()).jsonObject
+        val rawName = metaObj["libraryName"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val stageCanonical = stage.canonicalFile
+        val metaParentCanonical = meta.parentFile?.canonicalFile ?: stageCanonical
+        if (rawName != null) {
+            val rawLibrary = ArchiveFiles.relative(rawName)
+            val metaDir = metaParentCanonical.relativeTo(stageCanonical).invariantSeparatorsPath
+                .takeIf { it.isNotEmpty() && it != "." }
+            return if (metaDir == null) rawLibrary else "$metaDir/$rawLibrary"
+        }
+        val allSos = extracted.filter { it.extension == "so" }
+        val inMetaDir = allSos.filter { it.canonicalFile.toPath().startsWith(metaParentCanonical.toPath()) }
+        val fallback = when {
+            inMetaDir.size == 1 -> inMetaDir.single()
+            inMetaDir.size > 1 -> error(
+                "Missing libraryName in meta.json and found ${inMetaDir.size} ambiguous .so libraries",
+            )
+            allSos.size == 1 -> allSos.single()
+            allSos.isEmpty() -> error("Missing libraryName in meta.json and no .so library found in package")
+            else -> error(
+                "Missing libraryName in meta.json and found ${allSos.size} ambiguous .so libraries",
+            )
+        }
+        return fallback.canonicalFile.relativeTo(stageCanonical).invariantSeparatorsPath
     }
 
     private fun verifiedInstallation(dir: File, hash: String): File {

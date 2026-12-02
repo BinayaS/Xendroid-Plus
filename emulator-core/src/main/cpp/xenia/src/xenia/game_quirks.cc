@@ -557,6 +557,12 @@ static const Quirk kQuirks[] = {
     // with an online XUID and Live user flags/privileges (#132).
     {0x45410915, "live_signin", true,
      "DLCs require an Xbox Live-signed-in profile"},
+    // Resonance of Fate: disabling software round-toward-zero and non-finite
+    // safe fmul eliminates white triangle artifacts across scenes (#149).
+    {0x53450839, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x53450839, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
 };
 
 // Same path/priority as a per-game config file.

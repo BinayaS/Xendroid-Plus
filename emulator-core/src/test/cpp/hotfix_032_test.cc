@@ -103,6 +103,12 @@ void TestGameQuirksFixes(const std::filesystem::path& cpp_dir) {
                std::string::npos);
   HOTFIX_CHECK(content.find("{0x555307E5, \"park_memory_poll_loops\", false,") !=
                std::string::npos);
+  // #149: Resonance of Fate white triangle artifacts fix (bool cvars).
+  HOTFIX_CHECK(content.find("{0x53450839, \"alu_round_toward_zero\", false,") !=
+               std::string::npos);
+  HOTFIX_CHECK(
+      content.find("{0x53450839, \"spirv_nonfinite_safe_fmul\", false,") !=
+      std::string::npos);
 }
 
 }  // namespace

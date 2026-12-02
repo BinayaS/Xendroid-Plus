@@ -134,6 +134,9 @@ done
 "$build/wave7_onda4b_ram_pause_fix_test" "$root"
 "${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda4c_xsav_jni_contract_test.cc" -o "$build/wave7_onda4c_xsav_jni_contract_test"
 "$build/wave7_onda4c_xsav_jni_contract_test" "$root"
+# Wave 7 Onda 5 (5B ZeroFG FP16 parity + CAS 5-tap docs + ARLC V2 A64 codegen fingerprint).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda5b_engine_p2_test.cc" -o "$build/wave7_onda5b_engine_p2_test"
+"$build/wave7_onda5b_engine_p2_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

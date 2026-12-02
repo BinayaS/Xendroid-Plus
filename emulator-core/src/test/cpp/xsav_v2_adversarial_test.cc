@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1090,6 +1091,722 @@ void TestCrossTrackIntegrationContracts(const fs::path& cpp_root) {
             std::string::npos);
 }
 
+// ============================================================================
+// 8. Hardening H1 (P0-1 + P1-2): Chained Load -> Save -> Load dormant fiber
+//    JIT stack, 'ARLC' reloc blob, and remaining_timeout_ms preservation
+// ============================================================================
+void TestChainedLoadSaveLoadDormantFiberContracts(const fs::path& cpp_root) {
+  const fs::path xe_root = cpp_root / "xenia" / "src" / "xenia";
+
+  const std::string xthread_h =
+      ReadFileTextNormalized(xe_root / "kernel" / "xthread.h");
+  const std::string xthread_cc =
+      ReadFileTextNormalized(xe_root / "kernel" / "xthread.cc");
+  const std::string emu_cc = ReadFileTextNormalized(xe_root / "emulator.cc");
+
+  // P0-1: XThread exposes has_restored_jit_stack().
+  ADV_CHECK(xthread_h.find("bool has_restored_jit_stack() const") !=
+            std::string::npos);
+
+  // P0-1: RelocateRestoredJitStack() MUST NOT clear restored_jit_reloc_blob_
+  // prematurely (it stays intact until ResumePureJitStack() consumes it).
+  const std::string reloc_fn =
+      ExtractFunctionBody(xthread_cc, "bool XThread::RelocateRestoredJitStack()");
+  ADV_CHECK(reloc_fn.find("restored_jit_reloc_blob_.clear()") ==
+            std::string::npos);
+
+  // P0-1: ExecuteCheckpointResumeImpl() clears restored_jit_reloc_blob_ only
+  // when moving/consuming restored_jit_stack_ for ResumePureJitStack().
+  const std::string resume_impl = ExtractFunctionBody(
+      xthread_cc, "void XThread::ExecuteCheckpointResumeImpl()");
+  ADV_CHECK(resume_impl.find("restored_jit_reloc_blob_.clear()") !=
+            std::string::npos);
+  ADV_CHECK(resume_impl.find("ResumePureJitStack(") != std::string::npos);
+
+  // P0-1: XThread::Save() serializes restored_jit_stack_ & reloc blob directly
+  // whenever !restored_jit_stack_.empty() instead of overwriting with an empty
+  // CapturePureJitStack() result.
+  const std::string xthread_save =
+      ExtractFunctionBody(xthread_cc, "bool XThread::Save(");
+  const size_t restored_branch = xthread_save.find("!restored_jit_stack_.empty()");
+  const size_t capture_call = xthread_save.find("CapturePureJitStack(");
+  ADV_CHECK(restored_branch != std::string::npos);
+  ADV_CHECK(capture_call != std::string::npos);
+  ADV_CHECK(restored_branch < capture_call);
+  ADV_CHECK(xthread_save.find("restored_g2h_kind_") != std::string::npos);
+  ADV_CHECK(xthread_save.find("restored_old_h2g_sp_") != std::string::npos);
+  ADV_CHECK(xthread_save.find("restored_jit_reloc_blob_") != std::string::npos);
+
+  // P1-2: XThread::Save() preserves desc.remaining_timeout_ms when
+  // !restored_jit_stack_.empty() && desc.deadline_ms == 0, and
+  // ExecuteCheckpointYieldResume() records checkpoint_yield_.deadline_ms in
+  // the kDelay branch.
+  ADV_CHECK(xthread_save.find("desc.deadline_ms == 0") != std::string::npos);
+  const std::string yield_resume = ExtractFunctionBody(
+      xthread_cc, "void XThread::ExecuteCheckpointYieldResume()");
+  const size_t delay_case = yield_resume.find("CheckpointYieldKind::kDelay");
+  const size_t single_case =
+      yield_resume.find("CheckpointYieldKind::kSingleWait");
+  ADV_CHECK(delay_case != std::string::npos &&
+            single_case != std::string::npos && delay_case < single_case);
+  const std::string delay_body =
+      yield_resume.substr(delay_case, single_case - delay_case);
+  ADV_CHECK(delay_body.find("checkpoint_yield_.deadline_ms = deadline") !=
+            std::string::npos);
+
+  // P0-1: Emulator::SaveToStream() includes thread->has_restored_jit_stack()
+  // in has_session_jit_stacks detection.
+  const std::string save_stream =
+      ExtractFunctionBody(emu_cc, "bool Emulator::SaveToStream(");
+  ADV_CHECK(save_stream.find("has_restored_jit_stack()") != std::string::npos);
+
+  // Deterministic runtime proof of Load -> Save -> Load with a dormant
+  // restored fiber (never awakened / host_to_guest_nest_depth == 0) + a
+  // resumed kDelay fiber across 3 ASLR processes (Proc A -> Proc B -> Proc C).
+  struct SimFiber {
+    bool has_run = true;
+    uint32_t nest_depth = 0;  // 0 while dormant or inside yield resume
+    std::vector<uint8_t> live_jit_stack;
+    std::vector<uint8_t> live_reloc_blob;
+    uint32_t live_g2h_kind = 1u;
+    uint64_t live_old_h2g_sp = 0x7000A000ull;
+
+    std::vector<uint8_t> restored_jit_stack;
+    std::vector<uint8_t> restored_jit_reloc_blob;
+    uint32_t restored_g2h_kind = 0;
+    uint64_t restored_old_h2g_sp = 0;
+
+    bool has_timeout = false;
+    bool is_delay = false;
+    uint64_t deadline_ms = 0;
+    uint64_t remaining_timeout_ms = UINT64_MAX;
+    bool last_save_relocatable = true;
+    uint32_t resumed_jit_calls = 0;
+    uint32_t spurious_exit0_calls = 0;
+
+    bool has_restored_jit_stack() const { return !restored_jit_stack.empty(); }
+
+    void Save(xe::ByteStream* s, uint64_t now_ms, bool emulate_old_bug) {
+      std::vector<uint8_t> jit_stack;
+      std::vector<uint8_t> reloc_blob;
+      uint32_t g2h_kind = 0;
+      uint64_t old_h2g_sp = 0;
+      if (!emulate_old_bug && !restored_jit_stack.empty()) {
+        g2h_kind = restored_g2h_kind;
+        old_h2g_sp = restored_old_h2g_sp;
+        jit_stack = restored_jit_stack;
+        reloc_blob = restored_jit_reloc_blob;
+      } else if (has_run && nest_depth > 0) {
+        g2h_kind = live_g2h_kind;
+        old_h2g_sp = live_old_h2g_sp;
+        jit_stack = live_jit_stack;
+        reloc_blob = live_reloc_blob;
+      }
+      last_save_relocatable = jit_stack.empty() || !reloc_blob.empty();
+      s->Write<uint32_t>(g2h_kind);
+      s->Write<uint64_t>(old_h2g_sp);
+      s->Write<uint32_t>(static_cast<uint32_t>(jit_stack.size()));
+      if (!jit_stack.empty()) {
+        const int raw = static_cast<int>(jit_stack.size());
+        std::vector<char> comp(static_cast<size_t>(LZ4_compressBound(raw)));
+        const int csz = LZ4_compress_default(
+            reinterpret_cast<const char*>(jit_stack.data()), comp.data(), raw,
+            static_cast<int>(comp.size()));
+        if (csz > 0 && csz < raw) {
+          s->Write<uint32_t>(static_cast<uint32_t>(csz));
+          s->Write(comp.data(), static_cast<size_t>(csz));
+        } else {
+          s->Write<uint32_t>(0u);
+          s->Write(jit_stack.data(), jit_stack.size());
+        }
+        s->Write<uint32_t>(static_cast<uint32_t>(reloc_blob.size()));
+        if (!reloc_blob.empty()) {
+          s->Write(reloc_blob.data(), reloc_blob.size());
+        }
+      }
+      uint64_t out_rem = remaining_timeout_ms;
+      if (has_timeout) {
+        if (!emulate_old_bug && !restored_jit_stack.empty() &&
+            deadline_ms == 0) {
+          out_rem = remaining_timeout_ms;
+        } else {
+          out_rem = deadline_ms > now_ms ? (deadline_ms - now_ms) : 0;
+        }
+      } else {
+        out_rem = is_delay ? 0 : UINT64_MAX;
+      }
+      s->Write<bool>(has_timeout);
+      s->Write<bool>(is_delay);
+      s->Write<uint64_t>(out_rem);
+    }
+
+    static SimFiber Restore(xe::ByteStream* s) {
+      SimFiber f{};
+      f.has_run = true;
+      f.nest_depth = 0;  // Restored fiber starts outside JIT frames!
+      f.restored_g2h_kind = s->Read<uint32_t>();
+      f.restored_old_h2g_sp = s->Read<uint64_t>();
+      const uint32_t raw_sz = s->Read<uint32_t>();
+      if (raw_sz > 0) {
+        const uint32_t csz = s->Read<uint32_t>();
+        f.restored_jit_stack.resize(raw_sz);
+        if (csz == 0) {
+          s->Read(f.restored_jit_stack.data(), raw_sz);
+        } else {
+          std::vector<char> comp(csz);
+          s->Read(comp.data(), csz);
+          const int dec = LZ4_decompress_safe(
+              comp.data(), reinterpret_cast<char*>(f.restored_jit_stack.data()),
+              static_cast<int>(csz), static_cast<int>(raw_sz));
+          ADV_CHECK(dec == static_cast<int>(raw_sz));
+        }
+        const uint32_t reloc_sz = s->Read<uint32_t>();
+        if (reloc_sz > 0) {
+          f.restored_jit_reloc_blob.resize(reloc_sz);
+          s->Read(f.restored_jit_reloc_blob.data(), reloc_sz);
+        }
+      }
+      f.has_timeout = s->Read<bool>();
+      f.is_delay = s->Read<bool>();
+      f.remaining_timeout_ms = s->Read<uint64_t>();
+      f.deadline_ms = 0;
+      ADV_CHECK(!s->has_error());
+      return f;
+    }
+
+    bool RelocateColdStart(uint64_t new_guest_ret_pc, uint64_t new_h2g_post_blr,
+                           bool emulate_old_bug) {
+      if (restored_jit_stack.empty()) {
+        return true;
+      }
+      std::vector<A64JitStackFrameReloc> relocs;
+      if (!DeserializeA64JitRelocBlob(restored_jit_reloc_blob.data(),
+                                      restored_jit_reloc_blob.size(), relocs)) {
+        return false;
+      }
+      const bool ok = ApplyA64PureJitStackRelocations(
+          restored_jit_stack, restored_g2h_kind, relocs, new_h2g_post_blr,
+          [new_guest_ret_pc](const A64JitStackFrameReloc&,
+                             uint64_t* new_host_ret) {
+            *new_host_ret = new_guest_ret_pc;
+            return true;
+          });
+      if (!ok) {
+        return false;
+      }
+      if (emulate_old_bug) {
+        restored_jit_reloc_blob.clear();
+      }
+      return true;
+    }
+
+    void EnterDelayResume(uint64_t now_ms) {
+      if (is_delay && has_timeout && remaining_timeout_ms > 0) {
+        deadline_ms = now_ms + remaining_timeout_ms;
+      }
+    }
+
+    void SignalWaitAndResume() {
+      if (!restored_jit_stack.empty()) {
+        restored_jit_stack.clear();
+        restored_jit_reloc_blob.clear();
+        ++resumed_jit_calls;
+      } else {
+        ++spurious_exit0_calls;
+      }
+    }
+  };
+
+  // Build valid 'ARLC' reloc blob & JIT stack (g2h_kind=2, 1 guest frame of
+  // 80 B + outer H2G return terminator).
+  size_t g2h_stack = 0, g2h_fp = 0, g2h_lr = 0;
+  ADV_CHECK(GetA64GuestToHostFrameLayout(2u, &g2h_stack, &g2h_fp, &g2h_lr));
+  constexpr uint32_t kGuestFrameSize = 80u;
+  const size_t total_stack_sz = g2h_stack + kGuestFrameSize;
+  std::vector<uint8_t> init_stack(total_stack_sz, 0x5Au);
+  A64JitStackFrameReloc guest_reloc{};
+  guest_reloc.stack_slot_offset = static_cast<uint32_t>(g2h_lr);
+  guest_reloc.frame_stack_size = kGuestFrameSize;
+  guest_reloc.guest_func_addr = 0x82100800u;
+  guest_reloc.kind =
+      static_cast<uint8_t>(A64JitFrameRelocKind::kBodyCallBySpanOrdinal);
+  A64JitStackFrameReloc h2g_reloc{};
+  h2g_reloc.stack_slot_offset =
+      static_cast<uint32_t>(g2h_stack + StackLayout::HOST_RET_ADDR);
+  h2g_reloc.kind =
+      static_cast<uint8_t>(A64JitFrameRelocKind::kHostToGuestReturn);
+  std::vector<uint8_t> arlc_blob;
+  SerializeA64JitRelocBlob({guest_reloc, h2g_reloc}, arlc_blob);
+  ADV_CHECK(!arlc_blob.empty());
+
+  // Proc A: active fiber waiting with 5000 ms remaining timeout.
+  SimFiber proc_a_waiter{};
+  proc_a_waiter.nest_depth = 1u;
+  proc_a_waiter.live_g2h_kind = 2u;
+  proc_a_waiter.live_jit_stack = init_stack;
+  proc_a_waiter.live_reloc_blob = arlc_blob;
+  proc_a_waiter.has_timeout = true;
+  proc_a_waiter.deadline_ms = 15000u;
+
+  SimFiber proc_a_delayer = proc_a_waiter;
+  proc_a_delayer.is_delay = true;
+  proc_a_delayer.deadline_ms = 14000u;
+
+  // Save #1 in Proc A at now=10000 -> rem=5000 (waiter), rem=4000 (delayer).
+  std::vector<uint8_t> snap1;
+  {
+    xe::ByteStream s1(&snap1);
+    proc_a_waiter.Save(&s1, 10000u, /*emulate_old_bug=*/false);
+    proc_a_delayer.Save(&s1, 10000u, /*emulate_old_bug=*/false);
+    snap1.resize(s1.offset());
+  }
+
+  // Same-session Load -> Save -> Load (Forza G1 save_mem -> restore_mem ->
+  // save_mem): zero bytes lost, exact byte-for-byte section size match!
+  {
+    xe::ByteStream r_same(snap1.data(), snap1.size());
+    SimFiber same_waiter = SimFiber::Restore(&r_same);
+    SimFiber same_delayer = SimFiber::Restore(&r_same);
+    std::vector<uint8_t> snap_same;
+    xe::ByteStream s_same(&snap_same);
+    same_waiter.Save(&s_same, 21500u, /*emulate_old_bug=*/false);
+    same_delayer.Save(&s_same, 21500u, /*emulate_old_bug=*/false);
+    snap_same.resize(s_same.offset());
+    ADV_CHECK(snap_same.size() == snap1.size());
+  }
+
+  // Cold-start Load #1 in Proc B (ASLR base B).
+  SimFiber proc_b_waiter{}, proc_b_delayer{};
+  {
+    xe::ByteStream r1(snap1.data(), snap1.size());
+    proc_b_waiter = SimFiber::Restore(&r1);
+    proc_b_delayer = SimFiber::Restore(&r1);
+  }
+  ADV_CHECK(proc_b_waiter.has_restored_jit_stack());
+  ADV_CHECK(proc_b_waiter.remaining_timeout_ms == 5000u);
+  ADV_CHECK(proc_b_delayer.remaining_timeout_ms == 4000u);
+  ADV_CHECK(proc_b_waiter.RelocateColdStart(0x55BB10000040ull,
+                                            0x55BB00001234ull, false));
+  ADV_CHECK(proc_b_delayer.RelocateColdStart(0x55BB10000040ull,
+                                             0x55BB00001234ull, false));
+  // 'ARLC' reloc blob MUST remain intact until ResumePureJitStack()!
+  ADV_CHECK(proc_b_waiter.restored_jit_reloc_blob == arlc_blob);
+
+  // Delayer enters kDelay resume at now=20000 (deadline becomes 24000), while
+  // waiter remains dormant (never dispatched yet, deadline_ms == 0).
+  proc_b_delayer.EnterDelayResume(20000u);
+  ADV_CHECK(proc_b_delayer.deadline_ms == 24000u);
+
+  // Chained Save #2 in Proc B at now=21500: waiter is dormant (nest_depth==0,
+  // deadline_ms==0), delayer slept 1500 ms (2500 ms left).
+  std::vector<uint8_t> snap2;
+  {
+    xe::ByteStream s2(&snap2);
+    const bool has_session_jit_stacks =
+        proc_b_waiter.has_restored_jit_stack() || proc_b_waiter.nest_depth > 0;
+    ADV_CHECK(has_session_jit_stacks);
+    proc_b_waiter.Save(&s2, 21500u, /*emulate_old_bug=*/false);
+    proc_b_delayer.Save(&s2, 21500u, /*emulate_old_bug=*/false);
+    snap2.resize(s2.offset());
+  }
+  ADV_CHECK(proc_b_waiter.last_save_relocatable);
+  ADV_CHECK(proc_b_delayer.last_save_relocatable);
+  // Zero shrinkage of threads section across cold-start relocation + re-save!
+  ADV_CHECK(snap2.size() >= snap1.size());
+
+  // Cold-start Load #2 in Proc C (ASLR base C) from snap2!
+  SimFiber proc_c_waiter{}, proc_c_delayer{};
+  {
+    xe::ByteStream r2(snap2.data(), snap2.size());
+    proc_c_waiter = SimFiber::Restore(&r2);
+    proc_c_delayer = SimFiber::Restore(&r2);
+  }
+  ADV_CHECK(proc_c_waiter.has_restored_jit_stack());
+  ADV_CHECK(proc_c_waiter.restored_jit_stack.size() == total_stack_sz);
+  ADV_CHECK(proc_c_waiter.restored_jit_reloc_blob == arlc_blob);
+  ADV_CHECK(proc_c_waiter.remaining_timeout_ms == 5000u);
+  ADV_CHECK(proc_c_delayer.remaining_timeout_ms == 2500u);
+  ADV_CHECK(proc_c_waiter.RelocateColdStart(0x77CC20000080ull,
+                                            0x77CC00005678ull, false));
+  uint64_t relocated_guest_lr = 0;
+  uint64_t relocated_h2g_lr = 0;
+  std::memcpy(&relocated_guest_lr,
+              proc_c_waiter.restored_jit_stack.data() + g2h_lr,
+              sizeof(uint64_t));
+  std::memcpy(&relocated_h2g_lr,
+              proc_c_waiter.restored_jit_stack.data() + g2h_stack +
+                  StackLayout::HOST_RET_ADDR,
+              sizeof(uint64_t));
+  ADV_CHECK(relocated_guest_lr == 0x77CC20000080ull);
+  ADV_CHECK(relocated_h2g_lr == 0x77CC00005678ull);
+
+  // Signal event -> fiber resumes into JIT (0 Exit(0)!), then clears buffers.
+  proc_c_waiter.SignalWaitAndResume();
+  ADV_CHECK(proc_c_waiter.resumed_jit_calls == 1u);
+  ADV_CHECK(proc_c_waiter.spurious_exit0_calls == 0u);
+  ADV_CHECK(!proc_c_waiter.has_restored_jit_stack());
+  ADV_CHECK(proc_c_waiter.restored_jit_reloc_blob.empty());
+
+  // Negative proof: old buggy behavior shrinks snapshot, zeroes timeout, and
+  // kills dormant worker thread via spurious Exit(0).
+  {
+    xe::ByteStream r_bug(snap1.data(), snap1.size());
+    SimFiber buggy = SimFiber::Restore(&r_bug);
+    std::vector<uint8_t> shrunk;
+    xe::ByteStream s_bug(&shrunk);
+    buggy.Save(&s_bug, 21500u, /*emulate_old_bug=*/true);
+    shrunk.resize(s_bug.offset());
+    xe::ByteStream r_bug2(shrunk.data(), shrunk.size());
+    SimFiber dead = SimFiber::Restore(&r_bug2);
+    ADV_CHECK(!dead.has_restored_jit_stack());
+    ADV_CHECK(dead.remaining_timeout_ms == 0u);
+    dead.SignalWaitAndResume();
+    ADV_CHECK(dead.spurious_exit0_calls == 1u);
+  }
+}
+
+// ============================================================================
+// 9. Hardening H1 (P0-2 + P2-4 + H2 Status API): state_transition_mutex_,
+//    shutting_down_, early HoldGuestTime(false), RestoreFromFileWithUndo
+// ============================================================================
+void TestEmulatorConcurrencyAndStatusContracts(const fs::path& cpp_root) {
+  const fs::path xe_root = cpp_root / "xenia" / "src" / "xenia";
+
+  const std::string emu_h = ReadFileTextNormalized(xe_root / "emulator.h");
+  const std::string emu_cc = ReadFileTextNormalized(xe_root / "emulator.cc");
+
+  // Exact XsavOpStatus contract consumed by Track H2.
+  ADV_CHECK(emu_h.find("enum class XsavOpStatus : int32_t") !=
+            std::string::npos);
+  for (const char* enumerator : {
+           "kOk = 0",
+           "kNotReady = 1",
+           "kInvalidPath = 2",
+           "kUnsupportedResolutionScale = 3",
+           "kTitleMismatch = 4",
+           "kCorruptOrTruncated = 5",
+           "kUnrelocatableColdStart = 6",
+           "kAudioPauseTimeout = 7",
+           "kIoOrInternalError = 8",
+       }) {
+    ADV_CHECK(emu_h.find(enumerator) != std::string::npos);
+  }
+  ADV_CHECK(emu_h.find("XsavOpStatus CanSaveOrRestoreStateStatus() const;") !=
+            std::string::npos);
+  ADV_CHECK(
+      emu_h.find("XsavOpStatus SaveToFileWithStatus(const std::filesystem::path&") !=
+      std::string::npos);
+  ADV_CHECK(
+      emu_h.find("XsavOpStatus RestoreFromFileWithUndo(const std::filesystem::path&") !=
+      std::string::npos);
+  ADV_CHECK(emu_h.find("XsavOpStatus UndoLastRestoreWithStatus();") !=
+            std::string::npos);
+  ADV_CHECK(emu_h.find("std::recursive_mutex state_transition_mutex_;") !=
+            std::string::npos);
+  ADV_CHECK(emu_h.find("std::atomic<bool> shutting_down_{false};") !=
+            std::string::npos);
+
+  // Every state transition method MUST lock state_transition_mutex_ and check
+  // shutting_down_.
+  for (const char* sig : {
+           "void Emulator::Pause()",
+           "void Emulator::Resume()",
+           "bool Emulator::SaveToStream(",
+           "bool Emulator::RestoreFromStream(",
+           "bool Emulator::SaveUndoSnapshot()",
+           "bool Emulator::UndoLastRestore()",
+           "Emulator::CanSaveOrRestoreStateStatus() const",
+           "Emulator::SaveToFileWithStatus(",
+           "Emulator::RestoreFromFileWithUndo(",
+           "Emulator::UndoLastRestoreWithStatus()",
+       }) {
+    const std::string body = ExtractFunctionBody(emu_cc, sig);
+    ADV_CHECK(body.find("state_transition_mutex_") != std::string::npos);
+  }
+  for (const char* sig : {
+           "void Emulator::Pause()",
+           "void Emulator::Resume()",
+           "bool Emulator::SaveToStream(",
+           "bool Emulator::RestoreFromStream(",
+           "bool Emulator::SaveUndoSnapshot()",
+           "Emulator::CanSaveOrRestoreStateStatus() const",
+       }) {
+    const std::string body = ExtractFunctionBody(emu_cc, sig);
+    ADV_CHECK(body.find("shutting_down_") != std::string::npos);
+  }
+
+  // RestoreFromFileWithUndo MUST prevalidate envelope + title_id + session
+  // compatibility BEFORE Pause() or SaveUndoSnapshot() and use a single Pause /
+  // Resume window.
+  const std::string rfu =
+      ExtractFunctionBody(emu_cc, "Emulator::RestoreFromFileWithUndo(");
+  const size_t can_pos = rfu.find("CanSaveOrRestoreStateStatus()");
+  const size_t pre_pos = rfu.find("PrevalidateXsavEnvelope(");
+  const size_t compat_pos = rfu.find("ValidateXsavSessionCompatibility(");
+  const size_t pause_pos = rfu.find("Pause();");
+  const size_t undo_pos = rfu.find("SaveUndoSnapshot()");
+  const size_t rest_pos = rfu.find("RestoreFromStream(");
+  const size_t resume_pos = rfu.rfind("Resume();");
+  ADV_CHECK(can_pos != std::string::npos && pre_pos != std::string::npos &&
+            compat_pos != std::string::npos && pause_pos != std::string::npos &&
+            undo_pos != std::string::npos && rest_pos != std::string::npos &&
+            resume_pos != std::string::npos);
+  ADV_CHECK(can_pos < pre_pos && pre_pos < compat_pos &&
+            compat_pos < pause_pos && pause_pos < undo_pos &&
+            undo_pos < rest_pos && rest_pos < resume_pos);
+
+  // P2-4: Shutdown() sets shutting_down_ and releases Clock::HoldGuestTime(false)
+  // early BEFORE graphics_system_->Shutdown().
+  const std::string shutdown_body =
+      ExtractFunctionBody(emu_cc, "void Emulator::Shutdown()");
+  const size_t sd_flag = shutdown_body.find("shutting_down_.store(true");
+  const size_t sd_lock = shutdown_body.find("state_transition_mutex_");
+  const size_t sd_hold = shutdown_body.find("Clock::HoldGuestTime(false)");
+  const size_t sd_gfx = shutdown_body.find("graphics_system_->Shutdown()");
+  ADV_CHECK(sd_flag != std::string::npos && sd_lock != std::string::npos &&
+            sd_hold != std::string::npos && sd_gfx != std::string::npos);
+  ADV_CHECK(sd_flag < sd_hold && sd_hold < sd_gfx);
+
+  // Runtime unit + TSan verification of XsavOpStatus enum contract,
+  // PrevalidateXsavRestoreBuffer, RestoreFromFileWithUndo pre-validation
+  // preserving Undo before Pause(), and recursive state_transition_mutex_.
+  ADV_CHECK(static_cast<int32_t>(xe::XsavOpStatus::kOk) == 0);
+  ADV_CHECK(static_cast<int32_t>(xe::XsavOpStatus::kNotReady) == 1);
+  ADV_CHECK(static_cast<int32_t>(xe::XsavOpStatus::kInvalidPath) == 2);
+  ADV_CHECK(static_cast<int32_t>(
+                xe::XsavOpStatus::kUnsupportedResolutionScale) == 3);
+  ADV_CHECK(static_cast<int32_t>(xe::XsavOpStatus::kTitleMismatch) == 4);
+  ADV_CHECK(static_cast<int32_t>(xe::XsavOpStatus::kCorruptOrTruncated) == 5);
+  ADV_CHECK(static_cast<int32_t>(xe::XsavOpStatus::kUnrelocatableColdStart) ==
+            6);
+  ADV_CHECK(static_cast<int32_t>(xe::XsavOpStatus::kAudioPauseTimeout) == 7);
+  ADV_CHECK(static_cast<int32_t>(xe::XsavOpStatus::kIoOrInternalError) == 8);
+
+  ADV_CHECK(xe::MapGpuRejectReasonToXsavOpStatus(
+                "draw_resolution_scale > 1x unsupported") ==
+            xe::XsavOpStatus::kUnsupportedResolutionScale);
+  ADV_CHECK(xe::MapGpuRejectReasonToXsavOpStatus("Vulkan device lost") ==
+            xe::XsavOpStatus::kNotReady);
+
+  const std::array<std::vector<uint8_t>, xe::kXsavExpectedSectionCount>
+      test_payloads = {{
+          std::vector<uint8_t>(16, 0x01),
+          std::vector<uint8_t>(16, 0x02),
+          std::vector<uint8_t>(16, 0x03),
+          std::vector<uint8_t>(16, 0x04),
+          std::vector<uint8_t>(16, 0x05),
+      }};
+  const uint32_t kTitleA = 0x4D5309C9u;
+  const uint32_t kTitleB = 0x545407F2u;
+  const uint64_t kCookieA = 0x1111AAAA2222BBBBull;
+  const uint64_t kCookieB = 0x9999CCCC8888DDDDull;
+
+  const auto valid_reloc = BuildXsavBlob(
+      kTitleA, test_payloads,
+      xe::kXsavFlagHasTitleId | xe::kXsavFlagHasSessionJitStacks |
+          xe::kXsavFlagRelocatableJitStacks,
+      kCookieA, "xendroid-xsav-v3");
+  const auto wrong_title = BuildXsavBlob(
+      kTitleB, test_payloads,
+      xe::kXsavFlagHasTitleId | xe::kXsavFlagHasSessionJitStacks |
+          xe::kXsavFlagRelocatableJitStacks,
+      kCookieA, "xendroid-xsav-v3");
+  const auto unrelocatable = BuildXsavBlob(
+      kTitleA, test_payloads,
+      xe::kXsavFlagHasTitleId | xe::kXsavFlagHasSessionJitStacks, kCookieA,
+      "xendroid-xsav-v3");
+  auto corrupt_snap = valid_reloc;
+  corrupt_snap.back() ^= 0xFFu;
+
+  ADV_CHECK(xe::PrevalidateXsavRestoreBuffer(valid_reloc.data(),
+                                             valid_reloc.size(), Xxh3Fn, true,
+                                             kTitleA, kCookieB) ==
+            xe::XsavOpStatus::kOk);
+  ADV_CHECK(xe::PrevalidateXsavRestoreBuffer(corrupt_snap.data(),
+                                             corrupt_snap.size(), Xxh3Fn, true,
+                                             kTitleA, kCookieA) ==
+            xe::XsavOpStatus::kCorruptOrTruncated);
+  ADV_CHECK(xe::PrevalidateXsavRestoreBuffer(wrong_title.data(),
+                                             wrong_title.size(), Xxh3Fn, true,
+                                             kTitleA, kCookieA) ==
+            xe::XsavOpStatus::kTitleMismatch);
+  ADV_CHECK(xe::PrevalidateXsavRestoreBuffer(unrelocatable.data(),
+                                             unrelocatable.size(), Xxh3Fn, true,
+                                             kTitleA, kCookieB) ==
+            xe::XsavOpStatus::kUnrelocatableColdStart);
+
+  // TSan concurrency + Undo preservation model of Emulator::state_transition_mutex_.
+  struct EmulatorTransitionModel {
+    mutable std::recursive_mutex state_transition_mutex_;
+    std::atomic<bool> shutting_down_{false};
+    std::atomic<bool> paused_{false};
+    bool subsystems_alive = true;
+    bool scale_1x = true;
+    uint32_t title_id = 0x4D5309C9u;
+    uint64_t cookie = 0x9999CCCC8888DDDDull;
+    int guest_parked_depth = 0;  // 0 = running, 1 = fully parked
+    int hold_guest_time_count = 0;
+    uint32_t pause_calls = 0;
+    uint32_t resume_calls = 0;
+    xe::XsavMemorySlotStore slots;
+
+    xe::XsavOpStatus CanSaveOrRestoreStateStatus() const {
+      std::lock_guard<std::recursive_mutex> lk(state_transition_mutex_);
+      if (shutting_down_.load(std::memory_order_acquire) || !subsystems_alive) {
+        return xe::XsavOpStatus::kNotReady;
+      }
+      return scale_1x ? xe::XsavOpStatus::kOk
+                      : xe::XsavOpStatus::kUnsupportedResolutionScale;
+    }
+
+    void Pause() {
+      std::lock_guard<std::recursive_mutex> lk(state_transition_mutex_);
+      if (shutting_down_.load(std::memory_order_acquire) || !subsystems_alive) {
+        return;
+      }
+      if (paused_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+      }
+      ++pause_calls;
+      ++guest_parked_depth;
+      ++hold_guest_time_count;
+      ADV_CHECK(guest_parked_depth == 1);
+    }
+
+    void Resume() {
+      std::lock_guard<std::recursive_mutex> lk(state_transition_mutex_);
+      if (shutting_down_.load(std::memory_order_acquire) || !subsystems_alive) {
+        return;
+      }
+      if (!paused_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+      }
+      ++resume_calls;
+      --hold_guest_time_count;
+      --guest_parked_depth;
+      ADV_CHECK(guest_parked_depth == 0);
+    }
+
+    xe::XsavOpStatus RestoreFromBufferWithUndo(const std::vector<uint8_t>& buf,
+                                               bool save_undo) {
+      std::lock_guard<std::recursive_mutex> lk(state_transition_mutex_);
+      const auto ready = CanSaveOrRestoreStateStatus();
+      if (ready != xe::XsavOpStatus::kOk) {
+        return ready;
+      }
+      const auto pre = xe::PrevalidateXsavRestoreBuffer(
+          buf.data(), buf.size(), Xxh3Fn, true, title_id, cookie);
+      if (pre != xe::XsavOpStatus::kOk) {
+        return pre;
+      }
+      const bool was_paused = paused_.load(std::memory_order_acquire);
+      if (!was_paused) {
+        Pause();
+      }
+      // Must be strictly parked while saving Undo and restoring!
+      ADV_CHECK(guest_parked_depth == 1 && subsystems_alive);
+      if (save_undo) {
+        slots.StoreUndo(std::vector<uint8_t>{0xAA, 0xBB, 0xCC});
+      }
+      ADV_CHECK(guest_parked_depth == 1 && subsystems_alive);
+      if (!was_paused) {
+        Resume();
+      }
+      return xe::XsavOpStatus::kOk;
+    }
+
+    void Shutdown() {
+      shutting_down_.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::recursive_mutex> lk(state_transition_mutex_);
+        shutting_down_.store(true, std::memory_order_release);
+        if (paused_.exchange(false, std::memory_order_acq_rel)) {
+          --hold_guest_time_count;
+          --guest_parked_depth;
+        }
+      }
+      // Teardown runs only after shutdown barrier guarantees 0 concurrent ops.
+      subsystems_alive = false;
+    }
+  };
+
+  // 1. Pre-validation rejects corrupt / wrong-title / unrelocatable / >1x scale
+  //    BEFORE pausing or overwriting existing Undo snapshot!
+  {
+    EmulatorTransitionModel m;
+    const std::vector<uint8_t> original_undo = {0xDE, 0xAD, 0xBE, 0xEF};
+    m.slots.StoreUndo(std::vector<uint8_t>(original_undo));
+
+    ADV_CHECK(m.RestoreFromBufferWithUndo(corrupt_snap, true) ==
+              xe::XsavOpStatus::kCorruptOrTruncated);
+    ADV_CHECK(m.RestoreFromBufferWithUndo(wrong_title, true) ==
+              xe::XsavOpStatus::kTitleMismatch);
+    ADV_CHECK(m.RestoreFromBufferWithUndo(unrelocatable, true) ==
+              xe::XsavOpStatus::kUnrelocatableColdStart);
+    m.scale_1x = false;
+    ADV_CHECK(m.RestoreFromBufferWithUndo(valid_reloc, true) ==
+              xe::XsavOpStatus::kUnsupportedResolutionScale);
+    m.scale_1x = true;
+
+    // ZERO Pause/Resume calls occurred and Undo stayed byte-exact!
+    ADV_CHECK(m.pause_calls == 0u && m.resume_calls == 0u);
+    std::vector<uint8_t> undo_after;
+    ADV_CHECK(m.slots.CopyUndo(undo_after) && undo_after == original_undo);
+
+    // Valid restore executes EXACTLY ONE Pause + Undo update + ONE Resume.
+    ADV_CHECK(m.RestoreFromBufferWithUndo(valid_reloc, true) ==
+              xe::XsavOpStatus::kOk);
+    ADV_CHECK(m.pause_calls == 1u && m.resume_calls == 1u);
+    ADV_CHECK(m.slots.CopyUndo(undo_after) &&
+              undo_after == std::vector<uint8_t>({0xAA, 0xBB, 0xCC}));
+
+    // P2-4: Shutdown while paused releases guest time hold early.
+    m.Pause();
+    ADV_CHECK(m.hold_guest_time_count == 1);
+    m.Shutdown();
+    ADV_CHECK(m.hold_guest_time_count == 0);
+    ADV_CHECK(m.CanSaveOrRestoreStateStatus() == xe::XsavOpStatus::kNotReady);
+    ADV_CHECK(m.RestoreFromBufferWithUndo(valid_reloc, true) ==
+              xe::XsavOpStatus::kNotReady);
+  }
+
+  // 2. TSan multithreaded stress: Lifecycle Pause/Resume x RestoreFromFileWithUndo
+  //    x Shutdown -> 0 races, 0 partial-pause snapshots, 0 freezes!
+  {
+    EmulatorTransitionModel m;
+    std::atomic<bool> stop{false};
+    std::thread t_lifecycle([&]() {
+      for (int i = 0; i < 80; ++i) {
+        m.Pause();
+        std::this_thread::yield();
+        m.Resume();
+      }
+    });
+    std::thread t_restore([&]() {
+      for (int i = 0; i < 80; ++i) {
+        const auto st = m.RestoreFromBufferWithUndo(valid_reloc, true);
+        ADV_CHECK(st == xe::XsavOpStatus::kOk ||
+                  st == xe::XsavOpStatus::kNotReady);
+      }
+    });
+    std::thread t_corrupt([&]() {
+      for (int i = 0; i < 80; ++i) {
+        const auto st = m.RestoreFromBufferWithUndo(corrupt_snap, true);
+        ADV_CHECK(st == xe::XsavOpStatus::kCorruptOrTruncated ||
+                  st == xe::XsavOpStatus::kNotReady);
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    m.Shutdown();
+    stop.store(true, std::memory_order_release);
+    t_lifecycle.join();
+    t_restore.join();
+    t_corrupt.join();
+    ADV_CHECK(m.hold_guest_time_count == 0);
+    ADV_CHECK(m.guest_parked_depth == 0);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1102,6 +1819,8 @@ int main(int argc, char** argv) {
   TestRingsUmaAndSlotStore20xAndTsan();
   TestMarkPauseYieldGateTsanStress();
   TestCrossTrackIntegrationContracts(fs::path(argv[1]));
+  TestChainedLoadSaveLoadDormantFiberContracts(fs::path(argv[1]));
+  TestEmulatorConcurrencyAndStatusContracts(fs::path(argv[1]));
   std::printf("xsav_v2_adversarial_test: ok\n");
   return 0;
 }

@@ -731,14 +731,47 @@ bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy() {
   for (int bda_attempt = 0; bda_attempt < (device_has_bda ? 2 : 1);
        ++bda_attempt) {
     const bool try_bda = device_has_bda && (bda_attempt == 0);
+    const VkBufferUsageFlags attempt_usage =
+        base_buffer_usage |
+        (try_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
+
+    uint32_t ext_features = memory().external_physical_memory_features();
+    if (const ui::vulkan::VulkanInstance* const vk_inst =
+            vulkan_device->vulkan_instance()) {
+      if (vk_inst->functions().vkGetInstanceProcAddr &&
+          vk_inst->instance() != VK_NULL_HANDLE) {
+        auto get_ext_buf_props =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+                vk_inst->functions().vkGetInstanceProcAddr(
+                    vk_inst->instance(),
+                    "vkGetPhysicalDeviceExternalBufferProperties"));
+        if (get_ext_buf_props) {
+          VkPhysicalDeviceExternalBufferInfo ext_buf_info = {};
+          ext_buf_info.sType =
+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+          ext_buf_info.usage = attempt_usage;
+          ext_buf_info.handleType =
+              VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+          VkExternalBufferProperties ext_buf_props = {};
+          ext_buf_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+          get_ext_buf_props(vulkan_device->physical_device(), &ext_buf_info,
+                            &ext_buf_props);
+          ext_features = static_cast<uint32_t>(
+              ext_buf_props.externalMemoryProperties.externalMemoryFeatures);
+        }
+      }
+    }
+
+    const bool dedicated_only =
+        memory().external_physical_requires_dedicated() ||
+        ((ext_features & kOpaqueFdExtFeatureDedicatedOnlyBit) != 0u);
     VkBufferCreateInfo buffer_create_info = {};
     buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buffer_create_info.pNext = &external_buffer_info;
     buffer_create_info.size = buffer_size;
-    buffer_create_info.usage =
-        base_buffer_usage |
-        (try_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
-    if (transfer_family != UINT32_MAX) {
+    buffer_create_info.usage = attempt_usage;
+    if (ShouldUseOpaqueFdConcurrentSharing(transfer_family != UINT32_MAX,
+                                           dedicated_only)) {
       buffer_create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
       buffer_create_info.queueFamilyIndexCount = 2;
       buffer_create_info.pQueueFamilyIndices = concurrent_queue_families;
@@ -762,49 +795,51 @@ bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy() {
     VkMemoryRequirements mem_req = {};
     bool prefers_dedicated = false;
     bool requires_dedicated = false;
-    if (vulkan_device->extensions().ext_1_1_KHR_get_memory_requirements2 &&
-        dfn.vkGetBufferMemoryRequirements2) {
-      VkBufferMemoryRequirementsInfo2 req_info = {};
-      req_info.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
-      req_info.buffer = buffer;
-      VkMemoryDedicatedRequirements ded_req = {};
-      ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
-      VkMemoryRequirements2 mem_req2 = {};
-      mem_req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
-      mem_req2.pNext = &ded_req;
-      dfn.vkGetBufferMemoryRequirements2(device, &req_info, &mem_req2);
-      mem_req = mem_req2.memoryRequirements;
-      prefers_dedicated = ded_req.prefersDedicatedAllocation == VK_TRUE;
-      requires_dedicated = ded_req.requiresDedicatedAllocation == VK_TRUE;
-    } else {
-      dfn.vkGetBufferMemoryRequirements(device, buffer, &mem_req);
-    }
-
-    uint32_t ext_features = memory().external_physical_memory_features();
-    if (const ui::vulkan::VulkanInstance* const vk_inst =
-            vulkan_device->vulkan_instance()) {
-      if (vk_inst->functions().vkGetInstanceProcAddr &&
-          vk_inst->instance() != VK_NULL_HANDLE) {
-        auto get_ext_buf_props =
-            reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
-                vk_inst->functions().vkGetInstanceProcAddr(
-                    vk_inst->instance(),
-                    "vkGetPhysicalDeviceExternalBufferProperties"));
-        if (get_ext_buf_props) {
-          VkPhysicalDeviceExternalBufferInfo ext_buf_info = {};
-          ext_buf_info.sType =
-              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
-          ext_buf_info.usage = buffer_create_info.usage;
-          ext_buf_info.handleType =
-              VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-          VkExternalBufferProperties ext_buf_props = {};
-          ext_buf_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
-          get_ext_buf_props(vulkan_device->physical_device(), &ext_buf_info,
-                            &ext_buf_props);
-          ext_features = static_cast<uint32_t>(
-              ext_buf_props.externalMemoryProperties.externalMemoryFeatures);
-        }
+    auto query_mem_req = [&](VkBuffer target_buf) {
+      mem_req = {};
+      prefers_dedicated = false;
+      requires_dedicated = false;
+      if (vulkan_device->extensions().ext_1_1_KHR_get_memory_requirements2 &&
+          dfn.vkGetBufferMemoryRequirements2) {
+        VkBufferMemoryRequirementsInfo2 req_info = {};
+        req_info.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+        req_info.buffer = target_buf;
+        VkMemoryDedicatedRequirements ded_req = {};
+        ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+        VkMemoryRequirements2 mem_req2 = {};
+        mem_req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        mem_req2.pNext = &ded_req;
+        dfn.vkGetBufferMemoryRequirements2(device, &req_info, &mem_req2);
+        mem_req = mem_req2.memoryRequirements;
+        prefers_dedicated = ded_req.prefersDedicatedAllocation == VK_TRUE;
+        requires_dedicated = ded_req.requiresDedicatedAllocation == VK_TRUE;
+      } else {
+        dfn.vkGetBufferMemoryRequirements(device, target_buf, &mem_req);
       }
+    };
+    query_mem_req(buffer);
+
+    // If memory requirements unexpectedly request a dedicated allocation while
+    // we created a CONCURRENT buffer, recreate as EXCLUSIVE to match the
+    // exporter's sharingMode (VUID-vkBindBufferMemory-memory-01035).
+    if (buffer_create_info.sharingMode == VK_SHARING_MODE_CONCURRENT &&
+        (prefers_dedicated || requires_dedicated)) {
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      buffer = VK_NULL_HANDLE;
+      buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      buffer_create_info.queueFamilyIndexCount = 0;
+      buffer_create_info.pQueueFamilyIndices = nullptr;
+      if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer) !=
+          VK_SUCCESS) {
+        if (try_bda) {
+          continue;
+        }
+        XELOGW(
+            "Shared memory OPAQUE_FD import: EXCLUSIVE fallback "
+            "vkCreateBuffer failed");
+        return false;
+      }
+      query_mem_req(buffer);
     }
 
     if (exported_size != 0 && mem_req.size > exported_size) {

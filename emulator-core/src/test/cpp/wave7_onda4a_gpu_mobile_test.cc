@@ -545,6 +545,78 @@ void TestMaliPanvkTelemetryDescriptorBufferAndUploadRingRetirement(
               std::string::npos);
 }
 
+// ============================================================================
+// Hardening H1 (P2-1a/b + P2-2): D24S8 TRANSFER_SRC_BIT gate + api_error log
+// distinction & Processor::EnableDynamicCode() transition invalidation
+// ============================================================================
+void TestHardeningH1D24S8AndDynamicCodeContracts(const fs::path& xenia_src) {
+  // P2-1a/b: D24S8 precision probe checks VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+  // before probing and distinguishes api_error vs precision mismatch.
+  const std::string probe_h =
+      ReadSourceText(xenia_src / "gpu" / "vulkan" / "d24s8_precision_probe.h");
+  const std::string probe_cc =
+      ReadSourceText(xenia_src / "gpu" / "vulkan" / "d24s8_precision_probe.cc");
+  const std::string rtc_cc = ReadSourceText(
+      xenia_src / "gpu" / "vulkan" / "vulkan_render_target_cache.cc");
+
+  W7_4A_CHECK(probe_h.find("D24S8ProbeStatus") != std::string::npos);
+  W7_4A_CHECK(probe_h.find("D24S8PrecisionProbeResult") != std::string::npos);
+  W7_4A_CHECK(probe_cc.find("D24S8ProbeStatus::kApiError") !=
+              std::string::npos);
+  W7_4A_CHECK(probe_cc.find("D24S8ProbeStatus::kPrecisionMismatch") !=
+              std::string::npos);
+  const size_t xfer_pos = rtc_cc.find("VK_FORMAT_FEATURE_TRANSFER_SRC_BIT");
+  const size_t probe_call = rtc_cc.find("RunD24S8PrecisionProbe(");
+  W7_4A_CHECK(xfer_pos != std::string::npos &&
+              probe_call != std::string::npos && xfer_pos < probe_call);
+  W7_4A_CHECK(rtc_cc.find("is_precision_mismatch()") != std::string::npos);
+
+  // P2-2: Processor::EnableDynamicCode() invalidates compiled functions on the
+  // dynamic_code_enabled_: false -> true transition regardless of
+  // vscr_sat_observable_.
+  const std::string proc_cc =
+      ReadSourceText(xenia_src / "cpu" / "processor.cc");
+  const size_t edc_pos = proc_cc.find("void Processor::EnableDynamicCode()");
+  W7_4A_CHECK(edc_pos != std::string::npos);
+  const size_t edc_open = proc_cc.find('{', edc_pos);
+  int depth = 0;
+  std::string edc_body;
+  for (size_t i = edc_open; i < proc_cc.size(); ++i) {
+    if (proc_cc[i] == '{') ++depth;
+    else if (proc_cc[i] == '}') {
+      if (--depth == 0) {
+        edc_body = proc_cc.substr(edc_open, i - edc_open + 1);
+        break;
+      }
+    }
+  }
+  W7_4A_CHECK(edc_body.find("dynamic_code_enabled_.exchange(true") !=
+              std::string::npos);
+  W7_4A_CHECK(edc_body.find("InvalidateCompiledFunctionsForVscr()") !=
+              std::string::npos);
+
+  // Runtime check of D24S8PrecisionProbeResult status distinctions (P2-1b).
+  namespace vk = xe::gpu::vulkan;
+  vk::D24S8PrecisionProbeResult api_err{};
+  api_err.status = vk::D24S8ProbeStatus::kApiError;
+  api_err.error_stage = "vkWaitForFences";
+  W7_4A_CHECK(!api_err.passed() && api_err.is_api_error() &&
+              !api_err.is_precision_mismatch());
+
+  vk::D24S8PrecisionProbeResult mismatch_res{};
+  mismatch_res.status = vk::D24S8ProbeStatus::kPrecisionMismatch;
+  mismatch_res.first_mismatch_index = 2u;
+  mismatch_res.expected_word = vk::kD24S8ProbeValues[2];
+  mismatch_res.actual_word = 0x000100u;
+  W7_4A_CHECK(!mismatch_res.passed() && !mismatch_res.is_api_error() &&
+              mismatch_res.is_precision_mismatch());
+
+  vk::D24S8PrecisionProbeResult ok_res{};
+  ok_res.status = vk::D24S8ProbeStatus::kPassed;
+  W7_4A_CHECK(ok_res.passed() && !ok_res.is_api_error() &&
+              !ok_res.is_precision_mismatch());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -569,6 +641,7 @@ int main(int argc, char** argv) {
   TestFp16PostprocessShaderAndPresenterContracts(xenia_src);
   TestD24S8ProbeUnambiguousMathAndRejection(xenia_src);
   TestMaliPanvkTelemetryDescriptorBufferAndUploadRingRetirement(xenia_src);
+  TestHardeningH1D24S8AndDynamicCodeContracts(xenia_src);
 
   std::printf("wave7_onda4a_gpu_mobile_test: PASS\n");
   return 0;

@@ -107,8 +107,35 @@ inline bool EvaluateD24S8ProbeReadback(const uint32_t* words, size_t count,
   return true;
 }
 
+enum class D24S8ProbeStatus : uint8_t {
+  kPassed = 0,
+  kPrecisionMismatch = 1,
+  kApiError = 2,
+  kUnsupportedTransferSrc = 3,
+};
+
+struct D24S8PrecisionProbeResult {
+  D24S8ProbeStatus status = D24S8ProbeStatus::kApiError;
+  size_t first_mismatch_index = 0;
+  uint32_t expected_word = 0;
+  uint32_t actual_word = 0;
+  const char* error_stage = nullptr;
+
+  bool passed() const { return status == D24S8ProbeStatus::kPassed; }
+  bool is_precision_mismatch() const {
+    return status == D24S8ProbeStatus::kPrecisionMismatch;
+  }
+  bool is_api_error() const { return status == D24S8ProbeStatus::kApiError; }
+};
+
 // Executes the one-shot shader-less Vulkan 1.0 precision probe on the graphics
 // queue. Returns true iff all 8 24-bit UNORM values round-trip bit-exactly.
+// Populates |out_result| to distinguish Vulkan API/OOM/timeout errors from
+// actual 24-bit precision mismatches (P2-1b).
+bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
+                            D24S8PrecisionProbeResult* out_result);
+
+// Legacy convenience overload preserving call-site compatibility.
 bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
                             size_t* out_first_mismatch = nullptr,
                             uint32_t* out_actual_word = nullptr);

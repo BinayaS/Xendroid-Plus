@@ -615,6 +615,57 @@ class XsavMemorySlotStore {
   std::vector<uint8_t> undo_slot_;
 };
 
+// Structured XSAV operation status contract shared between xe::Emulator and
+// the Android JNI bridge (Track H2 / Wave 7 Onda 5 Save States UI).
+enum class XsavOpStatus : int32_t {
+  kOk = 0,
+  kNotReady = 1,
+  kInvalidPath = 2,
+  kUnsupportedResolutionScale = 3,
+  kTitleMismatch = 4,
+  kCorruptOrTruncated = 5,
+  kUnrelocatableColdStart = 6,
+  kAudioPauseTimeout = 7,
+  kIoOrInternalError = 8,
+};
+
+inline XsavOpStatus MapGpuRejectReasonToXsavOpStatus(
+    std::string_view reject_reason) {
+  if (reject_reason.find("draw_resolution_scale") != std::string_view::npos) {
+    return XsavOpStatus::kUnsupportedResolutionScale;
+  }
+  return XsavOpStatus::kNotReady;
+}
+
+template <typename HashFn>
+inline XsavOpStatus PrevalidateXsavRestoreBuffer(
+    const uint8_t* data, size_t size, HashFn&& hash_fn,
+    bool current_has_title_id, uint32_t current_title_id,
+    uint64_t current_session_cookie, XsavParsedEnvelope* out_parsed = nullptr,
+    XsavValidationStatus* out_validation = nullptr) {
+  XsavParsedEnvelope local{};
+  XsavParsedEnvelope& parsed = out_parsed ? *out_parsed : local;
+  const XsavValidationStatus validation =
+      PrevalidateXsavEnvelope(data, size, hash_fn, &parsed);
+  if (out_validation) {
+    *out_validation = validation;
+  }
+  if (validation != XsavValidationStatus::kOk) {
+    return XsavOpStatus::kCorruptOrTruncated;
+  }
+  const bool snap_has_title_id =
+      (parsed.header.flags & kXsavFlagHasTitleId) != 0u;
+  if (current_has_title_id != snap_has_title_id ||
+      (snap_has_title_id && parsed.header.title_id != current_title_id)) {
+    return XsavOpStatus::kTitleMismatch;
+  }
+  if (!ValidateXsavSessionCompatibility(parsed.header,
+                                        current_session_cookie)) {
+    return XsavOpStatus::kUnrelocatableColdStart;
+  }
+  return XsavOpStatus::kOk;
+}
+
 }  // namespace xe
 
 #ifndef XENIA_EMULATOR_PURE_LOGIC_ONLY
@@ -961,9 +1012,12 @@ class Emulator {
   };
 #endif
 
+  using XsavOpStatus = ::xe::XsavOpStatus;
+
   void Pause();
   void Resume();
   bool is_paused() const { return paused_; }
+  XsavOpStatus CanSaveOrRestoreStateStatus() const;
   bool SaveToStream(ByteStream* stream);
   bool RestoreFromStream(ByteStream* stream);
   bool SaveToMemory();
@@ -974,7 +1028,11 @@ class Emulator {
   bool has_in_memory_save() const { return xsav_slots_.HasPrimary(); }
   bool has_undo_save() const { return xsav_slots_.HasUndo(); }
   bool SaveToFile(const std::filesystem::path& path);
+  XsavOpStatus SaveToFileWithStatus(const std::filesystem::path& path);
   bool RestoreFromFile(const std::filesystem::path& path);
+  XsavOpStatus RestoreFromFileWithUndo(const std::filesystem::path& path,
+                                       bool save_undo_before_restore);
+  XsavOpStatus UndoLastRestoreWithStatus();
   bool ReadXsavFileMetadata(const std::filesystem::path& path,
                             XsavMetadata* out) const;
   uint64_t xsav_session_cookie() const { return xsav_session_cookie_; }
@@ -1141,6 +1199,9 @@ class Emulator {
   std::optional<uint32_t> title_id_;  // Currently running title ID
   std::unique_ptr<kernel::util::GameInfoDatabase> game_info_database_;
 
+  mutable std::recursive_mutex state_transition_mutex_;
+  std::atomic<bool> shutting_down_{false};
+  XsavOpStatus last_xsav_op_status_ = XsavOpStatus::kOk;
   std::atomic<bool> paused_;
   std::atomic<bool> restoring_{false};
   bool relaunching_ = false;

@@ -30,6 +30,8 @@
 
 #define XENIA_APU_AUDIO_SYSTEM_PURE_PAUSE_STATE_ONLY 1
 #include "xenia/apu/audio_system.h"
+#define XENIA_APU_XMA_DECODER_PURE_LOGIC_ONLY 1
+#include "xenia/apu/xma_decoder.h"
 #define XENIA_BASE_THREADING_PURE_FENCE_ONLY 1
 #include "xenia/base/threading.h"
 #define XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY 1
@@ -839,6 +841,165 @@ void TestTask4B3TextureHashRetirementContracts(const fs::path& repo_root) {
               std::string::npos);
 }
 
+// ============================================================================
+// Hardening H1 (P1-3a/b + P2-6): XmaDecoder pause startup race & bitmap_word_count
+// bounds check + OPAQUE_FD dedicated_only VK_SHARING_MODE_EXCLUSIVE alignment
+// ============================================================================
+void TestHardeningH1XmaAndOpaqueFdContracts(const fs::path& repo_root) {
+  const fs::path xe_root =
+      repo_root / "emulator-core/src/main/cpp/xenia/src/xenia";
+
+  // P1-3a: XmaDecoder uses mutex+CV pause coordinator initialized before
+  // worker_thread_->Create() (no stateless pause_fence_ / resume_fence_).
+  const std::string xma_h = ReadSourceText(xe_root / "apu/xma_decoder.h");
+  const std::string xma_cc = ReadSourceText(xe_root / "apu/xma_decoder.cc");
+  W7_4B_CHECK(xma_h.find("pause_fence_") == std::string::npos);
+  W7_4B_CHECK(xma_h.find("resume_fence_") == std::string::npos);
+  W7_4B_CHECK(xma_h.find("XmaPauseCoordinator") != std::string::npos);
+  const std::string xma_setup =
+      ExtractFunctionBody(xma_cc, "X_STATUS XmaDecoder::Setup(");
+  const size_t spawn_pos = xma_setup.find("OnWorkerSpawn(");
+  const size_t create_pos = xma_setup.find("worker_thread_->Create()");
+  W7_4B_CHECK(spawn_pos != std::string::npos &&
+              create_pos != std::string::npos && spawn_pos < create_pos);
+
+  // P1-3b: XmaDecoder::Restore rejects bitmap_word_count > (kContextCount + 63) / 64
+  // and checks stream->has_error() across blocks.
+  const std::string xma_restore =
+      ExtractFunctionBody(xma_cc, "bool XmaDecoder::Restore(");
+  W7_4B_CHECK(xma_restore.find("ValidateXmaRestoreBitmapWordCount(") !=
+              std::string::npos);
+  W7_4B_CHECK(xma_restore.find("stream->has_error()") != std::string::npos);
+  W7_4B_CHECK(xma_restore.find("stream->set_error()") != std::string::npos);
+
+  // P2-6: OPAQUE_FD import forces VK_SHARING_MODE_EXCLUSIVE under dedicated_only.
+  const std::string vsm_cc =
+      ReadSourceText(xe_root / "gpu/vulkan/vulkan_shared_memory.cc");
+  const std::string vsm_opaque = ExtractFunctionBody(
+      vsm_cc, "bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy()");
+  W7_4B_CHECK(vsm_opaque.find("ShouldUseOpaqueFdConcurrentSharing(") !=
+              std::string::npos);
+
+  // Runtime verification of P1-3b: ValidateXmaRestoreBitmapWordCount rejects
+  // integer overflow (0x04000000 * 64 == 0), OOB (> 5 words), and truncated
+  // streams, while accepting legitimate 320-context (5-word) bitmaps.
+  W7_4B_CHECK(xe::apu::kXmaContextCount == 320u);
+  W7_4B_CHECK(xe::apu::kXmaMaxBitmapWords == 5u);
+  W7_4B_CHECK(!xe::apu::ValidateXmaRestoreBitmapWordCount(
+      0x04000000u, 1024u * 1024u * 1024u));
+  W7_4B_CHECK(!xe::apu::ValidateXmaRestoreBitmapWordCount(
+      0xFFFFFFFFu, 1024u * 1024u * 1024u));
+  W7_4B_CHECK(!xe::apu::ValidateXmaRestoreBitmapWordCount(
+      xe::apu::kXmaMaxBitmapWords + 1u, 1024u));
+  W7_4B_CHECK(!xe::apu::ValidateXmaRestoreBitmapWordCount(
+      xe::apu::kXmaMaxBitmapWords,
+      xe::apu::kXmaMaxBitmapWords * sizeof(uint64_t) - 1u));
+  W7_4B_CHECK(xe::apu::ValidateXmaRestoreBitmapWordCount(
+      xe::apu::kXmaMaxBitmapWords,
+      xe::apu::kXmaMaxBitmapWords * sizeof(uint64_t)));
+  W7_4B_CHECK(xe::apu::ValidateXmaRestoreBitmapWordCount(0u, 0u));
+
+  // Runtime verification of P2-6: ShouldUseOpaqueFdConcurrentSharing forces
+  // VK_SHARING_MODE_EXCLUSIVE whenever dedicated_only is true.
+  W7_4B_CHECK(xe::ShouldUseOpaqueFdConcurrentSharing(true, false));
+  W7_4B_CHECK(!xe::ShouldUseOpaqueFdConcurrentSharing(true, true));
+  W7_4B_CHECK(!xe::ShouldUseOpaqueFdConcurrentSharing(false, false));
+  W7_4B_CHECK(!xe::ShouldUseOpaqueFdConcurrentSharing(false, true));
+}
+
+// TSan stress test for P1-3a: exercises XmaPauseCoordinator under the exact
+// early-startup race (Pause() firing before WorkerThreadMain enters its loop),
+// repeated Pause/Resume cycles verifying zero stale tokens, inline mode, and
+// concurrent Shutdown().
+void TestXmaPauseCoordinatorTsanStress() {
+  // 1. Inline mode (dedicated == false): Pause/Resume never block.
+  {
+    xe::apu::XmaPauseCoordinator coord;
+    std::atomic<bool> paused{false};
+    coord.OnWorkerSpawn(/*dedicated=*/false, paused);
+    W7_4B_CHECK(coord.Pause(paused, []() {}));
+    W7_4B_CHECK(paused.load(std::memory_order_acquire));
+    W7_4B_CHECK(coord.Resume(paused));
+    W7_4B_CHECK(!paused.load(std::memory_order_acquire));
+  }
+
+  // 2. Early-startup race + second Pause() stale-token proof (60 fresh spawns).
+  for (int iter = 0; iter < 60; ++iter) {
+    xe::apu::XmaPauseCoordinator coord;
+    std::atomic<bool> paused{false};
+    std::atomic<bool> running{true};
+    std::atomic<bool> worker_doing_work{false};
+    std::atomic<uint64_t> work_passes{0};
+    AutoResetEvent work_event;
+
+    // Armed BEFORE spawning worker thread (exact P1-3a fix!).
+    coord.OnWorkerSpawn(/*dedicated=*/true, paused);
+
+    std::thread worker([&, iter]() {
+      if ((iter & 1) == 0) {
+        // Deliberately delay worker entry so Pause() wins the startup race!
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+      while (running.load(std::memory_order_acquire)) {
+        coord.WorkerCheckpoint();
+        if (!running.load(std::memory_order_acquire)) {
+          break;
+        }
+        worker_doing_work.store(true, std::memory_order_release);
+        work_passes.fetch_add(1u, std::memory_order_release);
+        worker_doing_work.store(false, std::memory_order_release);
+        coord.WorkerCheckpoint();
+        if (!running.load(std::memory_order_acquire)) {
+          break;
+        }
+        if ((work_passes.load(std::memory_order_acquire) & 3u) == 0u) {
+          work_event.WaitFor(std::chrono::milliseconds(1));
+        }
+      }
+      coord.OnWorkerExit();
+    });
+
+    // Early Pause #1 right after thread spawn: MUST park worker cleanly.
+    W7_4B_CHECK(coord.Pause(paused, [&]() { work_event.Set(); }));
+    W7_4B_CHECK(coord.is_worker_parked());
+    W7_4B_CHECK(!worker_doing_work.load(std::memory_order_acquire));
+    const uint64_t passes_while_paused_1 =
+        work_passes.load(std::memory_order_acquire);
+    std::this_thread::yield();
+    W7_4B_CHECK(work_passes.load(std::memory_order_acquire) ==
+                passes_while_paused_1);
+
+    // Resume and let worker execute.
+    W7_4B_CHECK(coord.Resume(paused));
+    work_event.Set();
+    const uint64_t target = passes_while_paused_1 + 2u;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (work_passes.load(std::memory_order_acquire) < target) {
+      W7_4B_CHECK(std::chrono::steady_clock::now() < deadline);
+      work_event.Set();
+      std::this_thread::yield();
+    }
+
+    // Pause #2 MUST NOT return early on a residual fence token!
+    W7_4B_CHECK(coord.Pause(paused, [&]() { work_event.Set(); }));
+    W7_4B_CHECK(coord.is_worker_parked());
+    W7_4B_CHECK(!worker_doing_work.load(std::memory_order_acquire));
+    const uint64_t passes_while_paused_2 =
+        work_passes.load(std::memory_order_acquire);
+    std::this_thread::yield();
+    W7_4B_CHECK(work_passes.load(std::memory_order_acquire) ==
+                passes_while_paused_2);
+
+    // Shutdown directly from parked state MUST unblock worker cleanly.
+    running.store(false, std::memory_order_release);
+    coord.BeginShutdown(paused);
+    work_event.Set();
+    worker.join();
+    W7_4B_CHECK(!coord.is_worker_active());
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -849,6 +1010,8 @@ int main(int argc, char** argv) {
   TestOpaqueFdPhase2Policies();
   TestTask4B2SourceContracts(repo_root);
   TestTask4B3TextureHashRetirementContracts(repo_root);
+  TestHardeningH1XmaAndOpaqueFdContracts(repo_root);
+  TestXmaPauseCoordinatorTsanStress();
   std::printf("wave7_onda4b_ram_pause_fix_test: ALL PASS\n");
   return 0;
 }

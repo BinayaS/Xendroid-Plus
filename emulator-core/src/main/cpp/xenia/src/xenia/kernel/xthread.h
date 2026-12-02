@@ -863,6 +863,7 @@ class XThread : public XObject, public cpu::Thread {
   bool last_save_jit_stack_relocatable() const {
     return last_save_jit_stack_relocatable_;
   }
+  bool has_restored_jit_stack() const { return !restored_jit_stack_.empty(); }
   bool HasRestoredJitStack() const { return !restored_jit_stack_.empty(); }
   bool RelocateRestoredJitStack();
 

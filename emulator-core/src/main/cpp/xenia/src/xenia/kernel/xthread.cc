@@ -1574,6 +1574,7 @@ void XThread::ExecuteCheckpointYieldResume() {
       if (d.remaining_timeout_ms > 0 && d.has_timeout) {
         const uint64_t deadline =
             Clock::QueryHostUptimeMillis() + d.remaining_timeout_ms;
+        checkpoint_yield_.deadline_ms = deadline;
         set_cooperative_wait_shape(CooperativeWaitKind::kDelay, nullptr, 0);
         while (Clock::QueryHostUptimeMillis() < deadline) {
           if (d.alertable && HasPendingUserApc()) {
@@ -1775,7 +1776,9 @@ bool XThread::RelocateRestoredJitStack() {
            thread_name_);
     return false;
   }
-  restored_jit_reloc_blob_.clear();
+  // Keep restored_jit_reloc_blob_ intact until ExecuteCheckpointResumeImpl()
+  // actually consumes restored_jit_stack_ via ResumePureJitStack(), so chained
+  // Load -> Save -> Cold-Start Load on dormant fibers retains 'ARLC' metadata.
   return true;
 }
 
@@ -2019,7 +2022,16 @@ bool XThread::Save(ByteStream* stream) {
     std::vector<uint8_t> jit_reloc_blob;
     uint32_t g2h_kind = 0;
     uint64_t old_h2g_sp = 0;
-    if (scheduler_links_.has_run) {
+    if (!restored_jit_stack_.empty()) {
+      // Dormant or still-waiting restored fiber has not yet re-entered JIT
+      // frames (host_to_guest_nest_depth == 0); preserve its pending restored
+      // JIT stack and 'ARLC' relocation blob verbatim instead of overwriting
+      // with an empty CapturePureJitStack() result.
+      g2h_kind = restored_g2h_kind_;
+      old_h2g_sp = restored_old_h2g_sp_;
+      jit_stack = restored_jit_stack_;
+      jit_reloc_blob = restored_jit_reloc_blob_;
+    } else if (scheduler_links_.has_run) {
       if (!backend->CapturePureJitStack(thread_state_->context(), jit_stack,
                                         g2h_kind, old_h2g_sp,
                                         &jit_reloc_blob)) {
@@ -2054,9 +2066,14 @@ bool XThread::Save(ByteStream* stream) {
 
     CheckpointYieldDescriptor desc = checkpoint_yield_;
     if (desc.has_timeout) {
-      const uint64_t now_ms = Clock::QueryHostUptimeMillis();
-      desc.remaining_timeout_ms =
-          desc.deadline_ms > now_ms ? (desc.deadline_ms - now_ms) : 0;
+      if (!restored_jit_stack_.empty() && desc.deadline_ms == 0) {
+        // Restored fiber has not yet armed a host deadline for its wait/delay;
+        // preserve desc.remaining_timeout_ms verbatim across chained saves.
+      } else {
+        const uint64_t now_ms = Clock::QueryHostUptimeMillis();
+        desc.remaining_timeout_ms =
+            desc.deadline_ms > now_ms ? (desc.deadline_ms - now_ms) : 0;
+      }
     } else {
       desc.remaining_timeout_ms =
           (desc.kind == CheckpointYieldKind::kDelay) ? 0 : UINT64_MAX;

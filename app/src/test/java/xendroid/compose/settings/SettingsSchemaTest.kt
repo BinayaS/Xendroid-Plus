@@ -23,12 +23,13 @@ class SettingsSchemaTest {
     // and the 3 Wave 2 mobile render/thermal/ADPF cvars (GPU|vulkan_defer_resolve_clears,
     // GPU|vulkan_auto_vrs_thermal, CPU|adpf_cpu_performance_hint): 200,
     // plus Wave 4 CPU|jit_warmup_jprof: 201,
+    // plus ZeroFG MFG multiplier Vulkan|zerofg_multiplier: 202,
     // plus Wave 7 Onda 3D Storage|content_loose_dirs, Storage|content_root_secondary,
-    // and Storage|auto_disc_swap: 204.
-    @Test fun total_entry_count_is_204() {
-        assertEquals(204, all.size)
+    // and Storage|auto_disc_swap: 205.
+    @Test fun total_entry_count_is_205() {
+        assertEquals(205, all.size)
         assertEquals(
-            204,
+            205,
             all.count { it is Setting.Bool } + all.count { it is Setting.IntRange } +
                 all.count { it is Setting.ListChoice } + all.count { it is Setting.Action } + all.count { it is Setting.Text },
         )
@@ -37,7 +38,7 @@ class SettingsSchemaTest {
     @Test fun counts_by_type_match_verified_inventory() {
         assertEquals(143, all.count { it is Setting.Bool })        // 120 + 18 Plus Ultra + 3 Wave 2 + 1 Wave 4 + 1 Wave 7 Onda 3D bool cvars
         assertEquals(20, all.count { it is Setting.IntRange })     // 14 + 6 new
-        assertEquals(34, all.count { it is Setting.ListChoice })   // 31 + HID|jit_frame_start + 2 Wave 1 list cvars
+        assertEquals(35, all.count { it is Setting.ListChoice })   // 31 + HID|jit_frame_start + 2 Wave 1 list cvars + zerofg_multiplier
         assertEquals(2, all.count { it is Setting.Action })
         assertEquals(5, all.count { it is Setting.Text })          // launch_module, cl, systemlink_peers, content_loose_dirs, content_root_secondary
     }
@@ -174,7 +175,8 @@ class SettingsSchemaTest {
 
     @Test fun framerate_limit_offers_20_and_40_fps_options() {
         val s = SettingsSchema.byKey["GPU|framerate_limit"] as Setting.ListChoice
-        assertEquals(listOf("60", "20", "30", "40", "45", "90", "120", "0"), s.options.map { it.value })
+        // 15 is the MFG branch's addition (a source for x4 tests: 15 -> 60).
+        assertEquals(listOf("60", "15", "20", "30", "40", "45", "90", "120", "0"), s.options.map { it.value })
         assertEquals("60", s.default)
         assertTrue(s.key in SettingsSchema.playerKeys)
     }

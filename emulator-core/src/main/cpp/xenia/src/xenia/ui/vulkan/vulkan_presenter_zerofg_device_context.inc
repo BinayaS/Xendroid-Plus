@@ -185,108 +185,25 @@ bool VulkanPresenter::InitializeZeroFGDeviceContext() {
         "vertex shader module");
     return false;
   }
+  const bool use_fp16_postprocess = IsPostprocessFp16EnabledForPresenter();
+  if (use_fp16_postprocess) {
+    XELOGI(
+        "VulkanPresenter (ZeroFG): vulkan_postprocess_fp16 enabled "
+        "(RelaxedPrecision mediump color + highp coords for CAS and SGSR)");
+  }
   for (size_t i = 0; i < size_t(GuestOutputPaintEffect::kCount); ++i) {
-    GuestOutputPaintEffect guest_output_paint_effect =
+    const GuestOutputPaintEffect guest_output_paint_effect =
         GuestOutputPaintEffect(i);
-    switch (guest_output_paint_effect) {
-      case GuestOutputPaintEffect::kBilinear:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_bilinear_ps);
-        shader_module_create_info.pCode = shaders::guest_output_bilinear_ps;
-        break;
-      case GuestOutputPaintEffect::kBilinearDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_bilinear_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_bilinear_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kCasSharpen:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_sharpen_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_sharpen_ps;
-        break;
-      case GuestOutputPaintEffect::kCasSharpenDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_sharpen_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_sharpen_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kCasResample:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_resample_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_resample_ps;
-        break;
-      case GuestOutputPaintEffect::kCasResampleDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_resample_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_resample_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kFsrEasu:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_fsr_easu_ps);
-        shader_module_create_info.pCode = shaders::guest_output_ffx_fsr_easu_ps;
-        break;
-      case GuestOutputPaintEffect::kFsrRcas:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_fsr_rcas_ps);
-        shader_module_create_info.pCode = shaders::guest_output_ffx_fsr_rcas_ps;
-        break;
-      case GuestOutputPaintEffect::kFsrRcasDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_fsr_rcas_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_fsr_rcas_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsr:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_ps);
-        shader_module_create_info.pCode = shaders::guest_output_sgsr_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsrDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_dither_ps);
-        shader_module_create_info.pCode = shaders::guest_output_sgsr_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsrEdgeDirection:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_edge_direction_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_sgsr_edge_direction_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsrEdgeDirectionDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_edge_direction_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_sgsr_edge_direction_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kLanczos:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_lanczos_ps);
-        shader_module_create_info.pCode = shaders::guest_output_lanczos_ps;
-        break;
-      case GuestOutputPaintEffect::kLanczosDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_lanczos_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_lanczos_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kCrt:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_crt_ps);
-        shader_module_create_info.pCode = shaders::guest_output_crt_ps;
-        break;
-      case GuestOutputPaintEffect::kCrtDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_crt_dither_ps);
-        shader_module_create_info.pCode = shaders::guest_output_crt_dither_ps;
-        break;
-      default:
-        // Not supported by this implementation.
-        continue;
+    const uint32_t* fragment_spirv_code = nullptr;
+    size_t fragment_spirv_size = 0;
+    if (!GetGuestOutputFragmentSpirv(
+            static_cast<PostprocessEffectSlot>(guest_output_paint_effect),
+            use_fp16_postprocess, &fragment_spirv_code, &fragment_spirv_size)) {
+      // Not supported by this implementation.
+      continue;
     }
+    shader_module_create_info.codeSize = fragment_spirv_size;
+    shader_module_create_info.pCode = fragment_spirv_code;
     if (dfn.vkCreateShaderModule(device, &shader_module_create_info, nullptr,
                                  &context.fragments[i]) != VK_SUCCESS) {
       XELOGE(

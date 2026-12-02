@@ -21,6 +21,7 @@
 #include <fstream>
 #endif
 #if XE_PLATFORM_LINUX || XE_PLATFORM_ANDROID
+#include <dlfcn.h>
 #include <sys/resource.h>
 #endif
 #if defined(__ANDROID__)
@@ -3377,13 +3378,29 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     // dispatcher and the other fibers alive.
     if (auto* fiber_self = kernel::XThread::GetCurrentFiberThread()) {
       // ASLR moves the absolute PC each run, so log a stable module offset that
-      // resolves against the pdb with "ln xenia_edge+<offset>".
+      // resolves against the pdb with "ln xenia_edge+<offset>" (or llvm-symbolizer
+      // / addr2line against the reported .so basename on Android/Linux).
       uint64_t module_base = 0;
+      const char* module_path = nullptr;
+      uint64_t symbol_addr = 0;
+      const char* symbol_name = nullptr;
 #if XE_PLATFORM_WIN32 == 1
       module_base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+#elif XE_PLATFORM_LINUX || XE_PLATFORM_ANDROID
+      Dl_info info = {};
+      if (dladdr(reinterpret_cast<const void*>(ex->pc()), &info) != 0) {
+        module_base =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info.dli_fbase));
+        module_path = info.dli_fname;
+        symbol_addr =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info.dli_saddr));
+        symbol_name = info.dli_sname;
+      }
 #endif
-      uint64_t module_offset =
-          (module_base && ex->pc() >= module_base) ? ex->pc() - module_base : 0;
+      const FiberCrashSymbolInfo crash_sym = ResolveFiberCrashSymbolInfo(
+          ex->pc(), module_base, module_path, symbol_addr, symbol_name);
+      const std::string crash_sym_details =
+          FormatFiberCrashSymbolDetails(crash_sym);
       // lr names the guest caller that entered the shim.
       uint32_t guest_lr =
           fiber_self->thread_state()
@@ -3391,10 +3408,10 @@ bool Emulator::ExceptionCallback(Exception* ex) {
               : 0;
       XELOGE(
           "Host-side crash on fiber thread (handle 0x{:08X}, guest tid "
-          "0x{:08X}) at host PC 0x{:016X} (module+0x{:X}, guest lr 0x{:08X}). "
+          "0x{:08X}) at host PC 0x{:016X} (module+0x{:X}, guest lr 0x{:08X}{}). "
           "Halting fiber to keep the dispatcher alive.",
           fiber_self->handle(), fiber_self->thread_id(), ex->pc(),
-          module_offset, guest_lr);
+          crash_sym.module_offset, guest_lr, crash_sym_details);
       ex->set_resume_pc(reinterpret_cast<uint64_t>(&HaltCrashedFiberThunk));
       return true;
     }

@@ -666,6 +666,78 @@ inline XsavOpStatus PrevalidateXsavRestoreBuffer(
   return XsavOpStatus::kOk;
 }
 
+// ============================================================================
+// Fiber host-side crash symbolization helpers (#160, pure-logic for unit tests)
+// ============================================================================
+
+struct FiberCrashSymbolInfo {
+  std::string module_basename;
+  uint64_t module_offset = 0;
+  std::string symbol_name;
+  uint64_t symbol_offset = 0;
+};
+
+// Returns the filename component after the last '/' or '\\' so absolute
+// Android APK/library paths (e.g. /data/app/.../libxendroid.so) never leak
+// into diagnostic logs.
+inline const char* ExtractModuleBasename(const char* path) {
+  if (!path || !path[0]) {
+    return "";
+  }
+  const char* last_sep = nullptr;
+  for (const char* p = path; *p; ++p) {
+    if (*p == '/' || *p == '\\') {
+      last_sep = p;
+    }
+  }
+  return last_sep ? (last_sep + 1) : path;
+}
+
+// Computes ASLR-independent module and symbol offsets from a raw host PC and
+// platform symbol metadata (dladdr on Android/Linux, GetModuleHandle on Win32).
+inline FiberCrashSymbolInfo ResolveFiberCrashSymbolInfo(
+    uint64_t host_pc, uint64_t module_base, const char* module_path,
+    uint64_t symbol_addr = 0, const char* symbol_name = nullptr) {
+  FiberCrashSymbolInfo out;
+  if (module_base && host_pc >= module_base) {
+    out.module_offset = host_pc - module_base;
+  }
+  const char* base = ExtractModuleBasename(module_path);
+  if (base && base[0]) {
+    out.module_basename = base;
+  }
+  if (symbol_name && symbol_name[0]) {
+    out.symbol_name = symbol_name;
+    if (symbol_addr && host_pc >= symbol_addr) {
+      out.symbol_offset = host_pc - symbol_addr;
+    }
+  }
+  return out;
+}
+
+// Formats optional lib basename and symbol info appended inside the existing
+// "(module+0x{:X}, guest lr 0x{:08X}{})" parenthetical without breaking
+// existing log parsers.
+inline std::string FormatFiberCrashSymbolDetails(
+    const FiberCrashSymbolInfo& info) {
+  std::string out;
+  if (!info.module_basename.empty()) {
+    out += ", lib=";
+    out += info.module_basename;
+  }
+  if (!info.symbol_name.empty()) {
+    out += ", sym=";
+    out += info.symbol_name;
+    if (info.symbol_offset != 0) {
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "+0x%llX",
+                    static_cast<unsigned long long>(info.symbol_offset));
+      out += buf;
+    }
+  }
+  return out;
+}
+
 }  // namespace xe
 
 #ifndef XENIA_EMULATOR_PURE_LOGIC_ONLY

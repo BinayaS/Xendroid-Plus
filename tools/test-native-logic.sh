@@ -137,6 +137,9 @@ done
 # Wave 7 Onda 5 (5B ZeroFG FP16 parity + CAS 5-tap docs + ARLC V2 A64 codegen fingerprint).
 "${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda5b_engine_p2_test.cc" -o "$build/wave7_onda5b_engine_p2_test"
 "$build/wave7_onda5b_engine_p2_test" "$cpp"
+# RC 0.5.0 pre-PR fix #160 (Android/Linux dladdr fiber crash symbolization).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/fiber_crash_dladdr_test.cc" -o "$build/fiber_crash_dladdr_test"
+"$build/fiber_crash_dladdr_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

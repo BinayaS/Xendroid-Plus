@@ -863,18 +863,24 @@ void Processor::OnModuleReadsVscr() {
 }
 
 void Processor::EnableDynamicCode() {
-  bool need_vscr_invalidation = false;
+  bool need_invalidation = false;
   {
     auto global_lock = global_critical_region_.Acquire();
     if (!dynamic_code_module_) {
       dynamic_code_module_ = std::make_unique<DynamicCodeModule>(this);
     }
-    dynamic_code_enabled_.store(true, std::memory_order_release);
-    need_vscr_invalidation =
-        !vscr_sat_observable_.load(std::memory_order_acquire);
+    const bool was_dynamic_code_enabled =
+        dynamic_code_enabled_.exchange(true, std::memory_order_acq_rel);
+    const bool was_vscr_observable =
+        vscr_sat_observable_.load(std::memory_order_acquire);
     vscr_sat_observable_.store(true, std::memory_order_release);
+    // Invalidate pre-compiled guest functions (e.g. tail-only A64 functions
+    // compiled with uses_stackpoints_=false) on dynamic_code_enabled_:
+    // false -> true regardless of whether vscr_sat_observable_ was already
+    // true (P2-2).
+    need_invalidation = !was_dynamic_code_enabled || !was_vscr_observable;
   }
-  if (need_vscr_invalidation) {
+  if (need_invalidation) {
     InvalidateCompiledFunctionsForVscr();
   }
 }

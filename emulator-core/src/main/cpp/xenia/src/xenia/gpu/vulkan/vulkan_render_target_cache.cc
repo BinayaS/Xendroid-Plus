@@ -1358,26 +1358,40 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   }
 #endif
   if (depth_unorm24_vulkan_format_supported_ && depth_unorm24_probe_enabled) {
-    size_t first_mismatch = 0;
-    uint32_t actual_word = 0;
-    if (RunD24S8PrecisionProbe(vulkan_device, &first_mismatch, &actual_word)) {
-      XELOGI(
-          "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe PASS "
-          "({}/{} exact 24-bit UNORM values)",
-          kD24S8ProbeValueCount, kD24S8ProbeValueCount);
-    } else {
+    if ((depth_unorm24_properties.optimalTilingFeatures &
+         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) == 0) {
       depth_unorm24_vulkan_format_supported_ = false;
-      const uint32_t expected_word =
-          first_mismatch < kD24S8ProbeValueCount
-              ? kD24S8ProbeValues[first_mismatch]
-              : 0u;
-      const double ulp_err =
-          D24S8ProbeMismatchUlpDelta(expected_word, actual_word);
       XELOGW(
-          "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe FAILED "
-          "(first mismatch index={} expected=0x{:06X} actual=0x{:06X} "
-          "ulp_err={:+.6f}); falling back to VK_FORMAT_D32_SFLOAT_S8_UINT",
-          first_mismatch, expected_word, actual_word, ulp_err);
+          "VulkanRenderTargetCache: D24_UNORM_S8_UINT lacks "
+          "VK_FORMAT_FEATURE_TRANSFER_SRC_BIT required for precision probe; "
+          "falling back to VK_FORMAT_D32_SFLOAT_S8_UINT");
+    } else {
+      D24S8PrecisionProbeResult probe_result{};
+      if (RunD24S8PrecisionProbe(vulkan_device, &probe_result)) {
+        XELOGI(
+            "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe PASS "
+            "({}/{} exact 24-bit UNORM values)",
+            kD24S8ProbeValueCount, kD24S8ProbeValueCount);
+      } else {
+        depth_unorm24_vulkan_format_supported_ = false;
+        if (probe_result.is_precision_mismatch()) {
+          const double ulp_err = D24S8ProbeMismatchUlpDelta(
+              probe_result.expected_word, probe_result.actual_word);
+          XELOGW(
+              "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe "
+              "FAILED (first mismatch index={} expected=0x{:06X} "
+              "actual=0x{:06X} ulp_err={:+.6f}); falling back to "
+              "VK_FORMAT_D32_SFLOAT_S8_UINT",
+              probe_result.first_mismatch_index, probe_result.expected_word,
+              probe_result.actual_word, ulp_err);
+        } else {
+          XELOGW(
+              "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe "
+              "aborted by Vulkan API error (stage={}); falling back to "
+              "VK_FORMAT_D32_SFLOAT_S8_UINT",
+              probe_result.error_stage ? probe_result.error_stage : "unknown");
+        }
+      }
     }
   }
   XELOGGPU(

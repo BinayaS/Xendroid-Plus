@@ -120,6 +120,16 @@ EvaluateOpaqueFdExternalFeatures(uint32_t external_memory_features,
   return out;
 }
 
+// Under DEDICATED_ONLY external memory (e.g. Qualcomm stock / Mali), the
+// exported buffer was created with VK_SHARING_MODE_EXCLUSIVE, so the imported
+// buffer MUST also use VK_SHARING_MODE_EXCLUSIVE to satisfy
+// VUID-vkBindBufferMemory-memory-01035 even when a dedicated transfer queue
+// family exists (P2-6).
+inline constexpr bool ShouldUseOpaqueFdConcurrentSharing(
+    bool has_dedicated_transfer_family, bool dedicated_only) noexcept {
+  return has_dedicated_transfer_family && !dedicated_only;
+}
+
 struct OpaqueFdPreflightResult {
   OpaqueFdRejectReason reject_reason = OpaqueFdRejectReason::kOk;
   uint32_t driver_id = 0;

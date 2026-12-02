@@ -20,16 +20,19 @@ namespace gpu {
 namespace vulkan {
 
 bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
-                            size_t* out_first_mismatch,
-                            uint32_t* out_actual_word) {
-  if (out_first_mismatch) {
-    *out_first_mismatch = 0;
-  }
-  if (out_actual_word) {
-    *out_actual_word = 0;
-  }
-  if (!vulkan_device || vulkan_device->device() == VK_NULL_HANDLE) {
+                            D24S8PrecisionProbeResult* out_result) {
+  D24S8PrecisionProbeResult local_result{};
+  D24S8PrecisionProbeResult& result = out_result ? *out_result : local_result;
+  result = D24S8PrecisionProbeResult{};
+
+  auto fail_api = [&](const char* stage) -> bool {
+    result.status = D24S8ProbeStatus::kApiError;
+    result.error_stage = stage;
     return false;
+  };
+
+  if (!vulkan_device || vulkan_device->device() == VK_NULL_HANDLE) {
+    return fail_api("null_device");
   }
 
   const uint32_t queue_family = vulkan_device->queue_family_graphics_compute();
@@ -37,7 +40,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
       queue_family >= vulkan_device->queue_families().size() ||
       vulkan_device->queue_families()[queue_family].queues.empty()) {
     XELOGW("D24S8PrecisionProbe: graphics queue family unavailable");
-    return false;
+    return fail_api("graphics_queue_unavailable");
   }
 
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -101,7 +104,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
           ui::vulkan::util::MemoryPurpose::kDeviceLocal, res.image,
           res.image_memory)) {
     XELOGW("D24S8PrecisionProbe: failed to create 8x1 D24_UNORM_S8_UINT image");
-    return false;
+    return fail_api("create_image");
   }
 
   // 2. Create image view covering depth + stencil aspects for framebuffer use.
@@ -119,7 +122,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
   if (dfn.vkCreateImageView(device, &view_info, nullptr, &res.image_view) !=
       VK_SUCCESS) {
     XELOGW("D24S8PrecisionProbe: vkCreateImageView failed");
-    return false;
+    return fail_api("vkCreateImageView");
   }
 
   // 3. Create 1-attachment render pass transitioning UNDEFINED ->
@@ -162,7 +165,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
   if (dfn.vkCreateRenderPass(device, &rp_info, nullptr, &res.render_pass) !=
       VK_SUCCESS) {
     XELOGW("D24S8PrecisionProbe: vkCreateRenderPass failed");
-    return false;
+    return fail_api("vkCreateRenderPass");
   }
 
   // 4. Create 8x1 framebuffer.
@@ -177,7 +180,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
   if (dfn.vkCreateFramebuffer(device, &fb_info, nullptr, &res.framebuffer) !=
       VK_SUCCESS) {
     XELOGW("D24S8PrecisionProbe: vkCreateFramebuffer failed");
-    return false;
+    return fail_api("vkCreateFramebuffer");
   }
 
   // 5. Create 32-byte host-visible readback buffer.
@@ -190,7 +193,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
           ui::vulkan::util::MemoryPurpose::kReadback, res.readback_buffer,
           res.readback_memory, &readback_memory_type, &readback_memory_size)) {
     XELOGW("D24S8PrecisionProbe: failed to create host-visible readback buffer");
-    return false;
+    return fail_api("create_readback_buffer");
   }
 
   // 6. Create transient command pool, command buffer, and fence.
@@ -201,7 +204,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
   if (dfn.vkCreateCommandPool(device, &pool_info, nullptr, &res.command_pool) !=
       VK_SUCCESS) {
     XELOGW("D24S8PrecisionProbe: vkCreateCommandPool failed");
-    return false;
+    return fail_api("vkCreateCommandPool");
   }
 
   VkCommandBufferAllocateInfo cb_alloc = {};
@@ -212,7 +215,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
   VkCommandBuffer cmd = VK_NULL_HANDLE;
   if (dfn.vkAllocateCommandBuffers(device, &cb_alloc, &cmd) != VK_SUCCESS) {
     XELOGW("D24S8PrecisionProbe: vkAllocateCommandBuffers failed");
-    return false;
+    return fail_api("vkAllocateCommandBuffers");
   }
 
   VkFenceCreateInfo fence_info = {};
@@ -220,7 +223,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
   if (dfn.vkCreateFence(device, &fence_info, nullptr, &res.fence) !=
       VK_SUCCESS) {
     XELOGW("D24S8PrecisionProbe: vkCreateFence failed");
-    return false;
+    return fail_api("vkCreateFence");
   }
 
   // 7. Record shader-less render pass (8x 1x1 vkCmdClearAttachments) +
@@ -230,7 +233,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
   begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   if (dfn.vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
     XELOGW("D24S8PrecisionProbe: vkBeginCommandBuffer failed");
-    return false;
+    return fail_api("vkBeginCommandBuffer");
   }
 
   VkRenderPassBeginInfo rp_begin = {};
@@ -289,7 +292,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
 
   if (dfn.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
     XELOGW("D24S8PrecisionProbe: vkEndCommandBuffer failed");
-    return false;
+    return fail_api("vkEndCommandBuffer");
   }
 
   // 8. Submit on graphics queue and wait for completion.
@@ -303,7 +306,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
     if (dfn.vkQueueSubmit(queue_acq.queue(), 1, &submit_info, res.fence) !=
         VK_SUCCESS) {
       XELOGW("D24S8PrecisionProbe: vkQueueSubmit failed");
-      return false;
+      return fail_api("vkQueueSubmit");
     }
   }
 
@@ -314,7 +317,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
     ui::vulkan::VulkanDevice::Queue::Acquisition queue_acq =
         vulkan_device->AcquireQueue(queue_family, 0);
     dfn.vkQueueWaitIdle(queue_acq.queue());
-    return false;
+    return fail_api("vkWaitForFences");
   }
 
   // 9. Map, invalidate cache if non-coherent, copy out, and validate.
@@ -322,7 +325,7 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
                       &res.readback_mapped) != VK_SUCCESS ||
       !res.readback_mapped) {
     XELOGW("D24S8PrecisionProbe: vkMapMemory failed");
-    return false;
+    return fail_api("vkMapMemory");
   }
   ui::vulkan::util::ResetSanitizerTags(res.readback_mapped,
                                        readback_memory_size);
@@ -353,16 +356,29 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
         static_cast<int32_t>(actual_24bit) -
             static_cast<int32_t>(expected_word),
         ulp_err);
-    if (out_first_mismatch) {
-      *out_first_mismatch = mismatch_index;
-    }
-    if (out_actual_word && mismatch_index < kD24S8ProbeValueCount) {
-      *out_actual_word = actual_24bit;
-    }
+    result.status = D24S8ProbeStatus::kPrecisionMismatch;
+    result.first_mismatch_index = mismatch_index;
+    result.expected_word = expected_word;
+    result.actual_word = actual_24bit;
     return false;
   }
 
+  result.status = D24S8ProbeStatus::kPassed;
   return true;
+}
+
+bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
+                            size_t* out_first_mismatch,
+                            uint32_t* out_actual_word) {
+  D24S8PrecisionProbeResult result{};
+  const bool ok = RunD24S8PrecisionProbe(vulkan_device, &result);
+  if (out_first_mismatch) {
+    *out_first_mismatch = result.first_mismatch_index;
+  }
+  if (out_actual_word) {
+    *out_actual_word = result.actual_word;
+  }
+  return ok;
 }
 
 }  // namespace vulkan

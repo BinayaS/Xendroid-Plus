@@ -156,13 +156,19 @@ struct MaliDriverQuirks {
 
 // Centralized Arm Mali proprietary errata matrix (r34p0 / r40p0 / r47p0 /
 // r54p1) vs open-source Mesa PanVK / malisx2 (which disables all proprietary
-// Mali workarounds and permits VK_KHR_push_descriptor).
+// Mali shader/render-pass workarounds and permits VK_KHR_push_descriptor,
+// while still enforcing HOST_COHERENT readback/UMA memory because PanVK runs
+// on the same ARM64 Mali cache-maintenance path, #168).
 inline MaliDriverQuirks ComputeMaliQuirks(bool is_arm_proprietary,
                                           bool is_panvk, uint32_t major,
                                           uint32_t minor,
                                           bool is_job_manager) {
   MaliDriverQuirks q;
-  if (is_panvk || !is_arm_proprietary) {
+  if (is_panvk) {
+    q.enforce_host_coherent_readback = true;
+    return q;
+  }
+  if (!is_arm_proprietary) {
     return q;
   }
   const uint32_t rp = major * 100u + minor;
@@ -177,6 +183,15 @@ inline MaliDriverQuirks ComputeMaliQuirks(bool is_arm_proprietary,
   q.allow_push_descriptor = false;
   q.enforce_host_coherent_readback = true;
   return q;
+}
+
+// PanVK's VK_EXT_external_memory_host guest RAM import hangs at frame 0
+// (f:0000000) on Mali-G77/v7 (e.g. FristOneRR v3.7.0, #168). Disable
+// external-memory host zero-copy on PanVK by default unless explicitly opted
+// in via debug.xendroid.zero_copy_upload=1.
+inline bool ShouldAllowExternalMemoryHostZeroCopy(
+    bool is_panvk, bool explicit_override = false) {
+  return !is_panvk || explicit_override;
 }
 
 // Strict '0'|'1' parser for Android debug.xendroid.* boolean properties.

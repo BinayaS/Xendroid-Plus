@@ -28,6 +28,7 @@
 #endif
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+#include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
 #include "xenia/guest_ram_opaque_fd.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
@@ -495,6 +496,35 @@ bool VulkanSharedMemory::CreateImportedGuestRamBuffer(
     XELOGI(
         "Shared memory host import: VK_EXT_external_memory_host not available");
     return false;
+  }
+
+  bool explicit_zero_copy_override = false;
+#if defined(__ANDROID__)
+  {
+    char prop_value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.zero_copy_upload", prop_value) >
+        0) {
+      bool parsed = false;
+      if (ParseStrictBinaryBoolProp(prop_value, parsed) && parsed) {
+        explicit_zero_copy_override = true;
+      }
+    }
+  }
+#endif
+  const bool is_panvk = vulkan_device->properties().isPanvk;
+  if (!ShouldAllowExternalMemoryHostZeroCopy(is_panvk,
+                                             explicit_zero_copy_override)) {
+    XELOGW(
+        "Shared memory host import: VK_EXT_external_memory_host zero-copy "
+        "disabled on PanVK for safety to avoid frame-0 hangs (#168; set "
+        "debug.xendroid.zero_copy_upload=1 to override)");
+    return false;
+  }
+  if (is_panvk && explicit_zero_copy_override) {
+    XELOGW(
+        "Shared memory host import: allowing VK_EXT_external_memory_host "
+        "zero-copy on PanVK via explicit debug.xendroid.zero_copy_upload=1 "
+        "override");
   }
 
   void* const guest_ram = memory().TranslatePhysical(0);

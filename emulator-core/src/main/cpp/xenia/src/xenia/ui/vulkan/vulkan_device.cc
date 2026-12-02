@@ -3023,11 +3023,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       }
     }
   }
-  // On Arm Mali proprietary drivers, vkInvalidateMappedMemoryRanges executes
-  // ARM64 DC CIVAC (Clean & Invalidate), which can overwrite fresh GPU readback
-  // bytes if the CPU dirtied any byte in the same 64B cacheline. Restrict
-  // host-visible/UMA buffer selection to HOST_COHERENT types when available.
-  if (is_arm_proprietary &&
+  // On Arm Mali (both proprietary and Mesa PanVK, #168),
+  // vkInvalidateMappedMemoryRanges executes ARM64 DC CIVAC (Clean & Invalidate),
+  // which can overwrite fresh GPU readback bytes if the CPU dirtied any byte in
+  // the same 64B cacheline. Restrict host-visible/UMA buffer selection to
+  // HOST_COHERENT types when available.
+  if (mali_quirks.enforce_host_coherent_readback &&
       (device->memory_types_.host_visible &
        device->memory_types_.host_coherent) != 0) {
     const uint32_t non_coherent =
@@ -3040,9 +3041,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       device->memory_types_.device_local_host_visible &=
           device->memory_types_.host_coherent;
       XELOGI(
-          "VulkanDevice: Enforcing HOST_COHERENT on Mali UMA/readback memory "
+          "VulkanDevice: Enforcing HOST_COHERENT on {} UMA/readback memory "
           "(masked non-coherent types 0x{:X})",
-          non_coherent);
+          device->properties_.isPanvk ? "PanVK" : "Mali", non_coherent);
     }
   }
 

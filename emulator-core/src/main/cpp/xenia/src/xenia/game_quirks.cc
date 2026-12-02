@@ -199,15 +199,9 @@ static const Quirk kQuirks[] = {
     // road markings over a drive (S45, 2026-10-01).
     {0x4D5309C9, "spirv_vs_relaxed_math", int64_t(1),
      "no SM3 zero-multiply emulation in vertex shaders"},
-    // The scene is drawn in 3 bands of predicated tiling replaying the same
-    // command buffers: every draw executed only in the first band it's
-    // predicated into, into render targets as tall as the screen, each band
-    // resolved from its rows - 2916 -> ~1980 draws per frame, GPU time -1.0 to
-    // -1.1 ms at the 30 fps cap (S49, S51), the same image parked and over
-    // drives (2026-10-02). Unchecked: shaders using the pixel position in the
-    // ~300 draws only the lower bands have.
-    {0x4D5309C9, "merge_tiling_bands", true,
-     "the bands of predicated tiling drawn as one"},
+    // NOT merge_tiling_bands: 3-arm bisect on POCO F7 (#65) confirmed disabling
+    // it restores the barn and distant horizon trees with neutral GPU (+0.04 ms)
+    // and +0.85 p10 FPS.
     // The JIT with the host's NaN rules for scalar FPU and VMX arithmetic
     // (like the x64 backend: only which NaN an operation with a NaN input
     // returns differs) and leaves up to 32 instructions inlined; loads and
@@ -519,6 +513,10 @@ static const Quirk kQuirks[] = {
     // bound without the 4 KiB offset or match start crashes.
     {0x545408B2, "ignore_offset_for_ranged_allocations", true,
      "crash as a match starts"},
+    // WWE 2K15: ranged physical allocations must start at the requested low
+    // bound without the 4 KiB offset or entering a match deadlocks (#174).
+    {0x545408B6, "ignore_offset_for_ranged_allocations", true,
+     "GuestScheduler deadlock / 0 FPS freeze entering a match (#174)"},
     // Battlefield 2: Modern Combat: reloads evicted EDRAM depth and uploads
     // from pages marked no-access.
     {0x454107DB, "depth_float24_convert_in_pixel_shader", true,

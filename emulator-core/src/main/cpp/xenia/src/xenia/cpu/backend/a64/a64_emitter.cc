@@ -128,8 +128,10 @@ extern uint64_t ResolveDynamicTailCall(void* raw_context,
 
 static uint64_t UndefinedCallExtern(void* raw_context, uint64_t function_ptr) {
   auto function = reinterpret_cast<Function*>(function_ptr);
-  XELOGE("undefined extern call to {:08X} {}", function->address(),
-         function->name());
+  if (function->MarkUndefinedExternLogged()) {
+    XELOGE("undefined extern call to {:08X} {} (further calls suppressed)",
+           function->address(), function->name());
+  }
   return 0;
 }
 

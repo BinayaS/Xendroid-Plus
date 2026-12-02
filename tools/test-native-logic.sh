@@ -66,7 +66,7 @@ done
 "$build/lote16_upstream_test" "$cpp/xenia/src/xenia/cpu/backend/a64"
 "${cxx[@]}" "${flags[@]}" -pthread "$test/shader_translation_wait_test.cc" -o "$build/shader_translation_wait_test"
 "$build/shader_translation_wait_test" "$cpp/xenia/src/xenia"
-"${cxx[@]}" "${flags[@]}" "$test/hotfix_032_test.cc" -o "$build/hotfix_032_test"
+"${cxx[@]}" "${flags[@]}" -pthread "$test/hotfix_032_test.cc" -o "$build/hotfix_032_test"
 "$build/hotfix_032_test" "$cpp"
 "${cxx[@]}" "${flags[@]}" "$test/wave1_native_port_opts_test.cc" -o "$build/wave1_native_port_opts_test"
 "$build/wave1_native_port_opts_test" "$cpp"

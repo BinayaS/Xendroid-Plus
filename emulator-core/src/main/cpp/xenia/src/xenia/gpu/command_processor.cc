@@ -1330,53 +1330,6 @@ void CommandProcessor::ClearTilingBandDraws() {
   tiling_band_draw_other_keys_.Clear();
 }
 
-void CommandProcessor::TilingBandDrawSet::Clear() {
-  count = 0;
-  // Keys of older epochs read as empty; epoch 0 is the zero fill.
-  if (++epoch == 0) {
-    std::fill(epochs.begin(), epochs.end(), uint32_t(0));
-    epoch = 1;
-  }
-}
-
-bool CommandProcessor::TilingBandDrawSet::Insert(uint64_t key) {
-  if (!epoch) {
-    epoch = 1;
-  }
-  if ((size_t(count) + 1) * 2 > keys.size()) {
-    // Grow at half load, keeping the current epoch's keys.
-    std::vector<uint64_t> old_keys;
-    std::vector<uint32_t> old_epochs;
-    old_keys.swap(keys);
-    old_epochs.swap(epochs);
-    const size_t size = std::max(size_t(8192), old_keys.size() * 2);
-    keys.assign(size, uint64_t(0));
-    epochs.assign(size, uint32_t(0));
-    count = 0;
-    for (size_t i = 0; i < old_keys.size(); ++i) {
-      if (old_epochs[i] == epoch) {
-        Insert(old_keys[i]);
-      }
-    }
-  }
-  const size_t mask = keys.size() - 1;
-  // The top bits of a multiplicative hash (the address keys are dword
-  // addresses, so the low bits of the product carry little).
-  size_t index = size_t((key * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & mask;
-  for (;;) {
-    if (epochs[index] != epoch) {
-      keys[index] = key;
-      epochs[index] = epoch;
-      ++count;
-      return true;
-    }
-    if (keys[index] == key) {
-      return false;
-    }
-    index = (index + 1) & mask;
-  }
-}
-
 bool CommandProcessor::PrepareTilingBandDraw() {
   tiling_band_draw_from_later_band_ = false;
   if (tiling_band_ < 0 || !tiling_band_merge_ok_ ||
@@ -1399,27 +1352,34 @@ bool CommandProcessor::PrepareTilingBandDraw() {
           (UINT64_C(1) << 63);
     }
   }
-  const bool new_draw =
-      tiling_band_draws_.Insert(call_sites ? call_key : uint64_t(address));
+  const uint32_t band = uint32_t(tiling_band_);
+  const TilingBandDrawSet::InsertResult result = tiling_band_draws_.Insert(
+      call_sites ? call_key : uint64_t(address), band);
   if (log) {
     ++tiling_band_stat_draws_;
-    const bool new_other = tiling_band_draw_other_keys_.Insert(
-        call_sites ? uint64_t(address) : call_key);
-    const bool new_by_calls = call_sites ? new_draw : new_other;
-    const bool new_by_address = call_sites ? new_other : new_draw;
-    if (new_by_calls && !new_by_address && tiling_band_ > 0) {
+    const TilingBandDrawSet::InsertResult other =
+        tiling_band_draw_other_keys_.Insert(
+            call_sites ? uint64_t(address) : call_key, band);
+    const bool drawn_by_calls =
+        (call_sites ? result : other) !=
+        TilingBandDrawSet::InsertResult::kEarlierBand;
+    const bool drawn_by_address =
+        (call_sites ? other : result) !=
+        TilingBandDrawSet::InsertResult::kEarlierBand;
+    if (drawn_by_calls && !drawn_by_address && band > 0) {
       ++tiling_band_stat_rescued_;
     }
   }
-  if (!new_draw) {
-    // Executed again within the first band (a buffer it replays itself) -
-    // drawn, otherwise drawn in an earlier band.
-    if (tiling_band_ != 0 && log) {
+  if (result == TilingBandDrawSet::InsertResult::kEarlierBand) {
+    // Already drawn in an earlier band.
+    if (log) {
       ++tiling_band_stat_skipped_;
     }
-    return tiling_band_ == 0;
+    return false;
   }
-  tiling_band_draw_from_later_band_ = tiling_band_ > 0;
+  // Executed for the first time (kNew) or replayed within its own band
+  // (kSameBand) - draw in both cases.
+  tiling_band_draw_from_later_band_ = band > 0;
   return true;
 }
 

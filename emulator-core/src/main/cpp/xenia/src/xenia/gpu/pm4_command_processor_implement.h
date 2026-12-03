@@ -283,6 +283,7 @@ void COMMAND_PROCESSOR::ReplayCompiledIndirectBuffer(
         break;
       case IbOpKind::kBinSelect:
         bin_select_ = (static_cast<uint64_t>(op.arg0) << 32) | op.arg1;
+        COMMAND_PROCESSOR::OnBinSelectWritten();
         break;
       case IbOpKind::kNestedIb: {
         // NEVER inline nested IBs: position reader_ right past the
@@ -1011,6 +1012,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
                                                uint32_t(val_lo));
         }
         bin_select_ = (val_hi << 32) | val_lo;
+        COMMAND_PROCESSOR::OnBinSelectWritten();
         if (XE_UNLIKELY(bin_trace_.frames_left)) {
           COMMAND_PROCESSOR::BinTraceSetBin(
               true, COMMAND_PROCESSOR::GuestReadPtrOffset(-12));

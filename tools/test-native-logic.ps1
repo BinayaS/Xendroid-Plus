@@ -123,7 +123,8 @@ foreach ($Pair in @(
   @("wave7_onda5b_engine_p2_test", $Cpp),
   @("fiber_crash_dladdr_test", $Cpp),
   @("gpu_float24_sample_rate_test", $Cpp),
-  @("gpu_spirv_const_oob_test", $Cpp)
+  @("gpu_spirv_const_oob_test", $Cpp),
+  @("gpu_tiling_band_merge_test", $Cpp)
 )) {
   $TName = $Pair[0]
   $TArg = $Pair[1]

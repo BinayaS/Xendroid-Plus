@@ -34,6 +34,7 @@
 #include "xenia/gpu/pm4_ib_cache.h"
 #include "xenia/gpu/pm4_noop_filter.h"
 #include "xenia/gpu/register_file.h"
+#include "xenia/gpu/tiling_band_draw_set.h"
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/gpu/xenos_zpd_report.h"
@@ -168,18 +169,10 @@ class CommandProcessor {
   // The current draw is first executed in tiling_band_ > 0.
   bool tiling_band_draw_from_later_band_ = false;
   // The draws of the current band sequence: open addressing with the
-  // sequence's epoch beside each key, so a new sequence clears it in O(1) (an
-  // unordered_set allocated a node per draw, ~2% of this thread's instructions
-  // at ~2900 draws per frame).
-  struct TilingBandDrawSet {
-    std::vector<uint64_t> keys;
-    std::vector<uint32_t> epochs;
-    uint32_t count = 0;
-    uint32_t epoch = 0;
-    // Returns whether the key wasn't in the current sequence yet.
-    bool Insert(uint64_t key);
-    void Clear();
-  };
+  // sequence's epoch and first_band beside each key (tiling_band_draw_set.h),
+  // so a new sequence clears in O(1) and intra-band replays in later bands
+  // still execute while earlier-band duplicates are skipped.
+  using TilingBandDrawSet = xe::gpu::TilingBandDrawSet;
   // By the guest address right past each draw packet, and with
   // merge_tiling_bands_call_sites the indirect buffer calls made inside the
   // replayed scene on the way to it.

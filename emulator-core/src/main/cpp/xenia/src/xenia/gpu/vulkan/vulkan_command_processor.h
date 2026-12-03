@@ -685,6 +685,40 @@ class PendingUmaReadbackQueue {
   std::unordered_map<uint64_t, Entry> entries_;
 };
 
+// Encodes resolve aspect (depth: copy_src_select >= 4 vs color: < 4) and
+// RB_COPY_DEST_INFO format/endian/swap bits so reusing a scratch guest buffer
+// across depth->color or format transitions invalidates unread-skip caching
+// (#163, FIFA 19 stadium lightmap baking).
+inline uint32_t MakeResolveSignature(uint32_t copy_src_select,
+                                     uint32_t copy_dest_info_value) {
+  return (uint32_t(copy_src_select >= 4u ? 1u : 0u) << 31) |
+         (copy_dest_info_value & 0x7FFFFFFFu);
+}
+
+constexpr uint64_t kUmaReadbackStaleFrameGap = 16u;
+
+inline bool ShouldForceResolveReseed(bool has_prev_sig, uint32_t prev_sig,
+                                     uint32_t current_sig,
+                                     bool has_prev_frame,
+                                     uint64_t prev_write_frame,
+                                     uint64_t current_frame) {
+  const bool sig_changed = has_prev_sig && prev_sig != current_sig;
+  const bool stale_frame_gap =
+      has_prev_frame &&
+      current_frame >= prev_write_frame + kUmaReadbackStaleFrameGap;
+  return sig_changed || stale_frame_gap;
+}
+
+// Bounded cold-pipeline wait gate: waits on color-writing draws and on the
+// first-ever draw of a depth-only (PS 0) vertex shader (e.g. one-shot shadow
+// map baking) while keeping steady-state overhead strictly zero once drawn.
+inline bool ShouldBoundedWaitColdPipeline(bool has_pixel_shader,
+                                          uint32_t normalized_color_mask,
+                                          bool vertex_shader_drawn) {
+  return (has_pixel_shader && normalized_color_mask != 0u) ||
+         (!has_pixel_shader && !vertex_shader_drawn);
+}
+
 // VK_KHR_push_descriptor driver blacklist + Eden maxPushDescriptors clamp.
 constexpr uint32_t kMaxPushDescriptorsClamp = 32u;
 
@@ -2990,11 +3024,20 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // avoiding redundant copies when DrainCompletedUmaReadbacks already drained
   // the previous resolve.
   std::unordered_map<uint64_t, uint64_t> uma_readback_last_copied_;
+  // Last resolve signature (depth/color aspect + RB_COPY_DEST_INFO) and guest
+  // write frame per UMA resolve key so format/aspect transitions and stale
+  // cross-scene reuse (>= kUmaReadbackStaleFrameGap frames) force a synchronous
+  // re-seed instead of skipping as unread (#163).
+  std::unordered_map<uint64_t, uint32_t> uma_readback_last_sig_;
+  std::unordered_map<uint64_t, uint64_t> uma_readback_last_write_frame_;
   // Pending async UMA resolves waiting for submission retirement (#163).
   draw_cuts::PendingUmaReadbackQueue pending_uma_readbacks_;
   // True when the open submission recorded at least one pending UMA resolve
   // that needs a HOST_READ visibility barrier at EndSubmission.
   bool uma_readbacks_in_submission_ = false;
+  // Highest submission with a queued async UMA readback that has not yet been
+  // attached to a held guest fence/interrupt signal (#163).
+  uint64_t uma_readback_signal_submission_ = 0;
   void CopyUmaResolveToGuestRam(uint32_t address, uint32_t length);
   void DrainCompletedUmaReadbacks(uint64_t completed_submission);
   // readback_resolve_uma_unread_traffic's scratch destination.

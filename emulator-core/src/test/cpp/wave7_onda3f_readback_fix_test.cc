@@ -540,6 +540,270 @@ void TestSourceContracts(const fs::path& repo_root) {
           std::string::npos ||
       a64_emitter_cc.find("DEFINE_bool(a64_tail_branch_no_stackpoint, true") !=
           std::string::npos);
+
+  // FIFA 19 (#163) Root Fix Contracts:
+  // Patch 1: resolve_sig + stale frame gap reseed in UMA and kFast paths.
+  W7_3F_CHECK(vk_cp_h.find("uma_readback_last_sig_") != std::string::npos);
+  W7_3F_CHECK(vk_cp_h.find("uma_readback_last_write_frame_") !=
+              std::string::npos);
+  W7_3F_CHECK(vk_cp_cc.find("draw_cuts::MakeResolveSignature(") !=
+              std::string::npos);
+  W7_3F_CHECK(vk_cp_cc.find("draw_cuts::ShouldForceResolveReseed(") !=
+              std::string::npos);
+  W7_3F_CHECK(rw_inc.find("resolve_armed_sigs_") != std::string::npos);
+  W7_3F_CHECK(rw_inc.find("resolve_armed_write_frames_") != std::string::npos);
+
+  // Patch 2: held guest signals for async UMA readbacks + PollCompletedSubmission
+  // drain + async submit worker WaitUntilSubmitted safety.
+  W7_3F_CHECK(vk_cp_h.find("uma_readback_signal_submission_") !=
+              std::string::npos);
+  {
+    const auto poll_pos =
+        vk_cp_cc.find("void VulkanCommandProcessor::PollCompletedSubmission()");
+    W7_3F_CHECK(poll_pos != std::string::npos);
+    const auto poll_end = vk_cp_cc.find("\n}", poll_pos);
+    W7_3F_CHECK(poll_end != std::string::npos);
+    const std::string poll_body = vk_cp_cc.substr(poll_pos, poll_end - poll_pos);
+    W7_3F_CHECK(poll_body.find(
+                    "DrainCompletedUmaReadbacks(GetCompletedSubmission());") !=
+                std::string::npos);
+  }
+  {
+    const auto take_pos = vk_cp_cc.find(
+        "uint64_t VulkanCommandProcessor::TakeMemexportSignalSubmission()");
+    W7_3F_CHECK(take_pos != std::string::npos);
+    const auto take_end = vk_cp_cc.find("\n}", take_pos);
+    W7_3F_CHECK(take_end != std::string::npos);
+    const std::string take_body = vk_cp_cc.substr(take_pos, take_end - take_pos);
+    W7_3F_CHECK(take_body.find("uma_readback_signal_submission_") !=
+                std::string::npos);
+    W7_3F_CHECK(take_body.find("DrainCompletedUmaReadbacks(") !=
+                std::string::npos);
+  }
+  {
+    const auto await_pos = vk_cp_cc.find(
+        "void VulkanCommandProcessor::AwaitSubmissionForHeldSignals(");
+    W7_3F_CHECK(await_pos != std::string::npos);
+    const auto await_end = vk_cp_cc.find("\n}", await_pos);
+    W7_3F_CHECK(await_end != std::string::npos);
+    const std::string await_body =
+        vk_cp_cc.substr(await_pos, await_end - await_pos);
+    const auto end_sub_pos =
+        await_body.find("EndSubmissionForHeldSignals(submission);");
+    const auto wait_sub_pos =
+        await_body.find("completion_timeline_.WaitUntilSubmitted(submission)");
+    const auto await_me_pos =
+        await_body.find("AwaitMemexportSubmission(submission);");
+    W7_3F_CHECK(end_sub_pos != std::string::npos);
+    W7_3F_CHECK(wait_sub_pos != std::string::npos && wait_sub_pos > end_sub_pos);
+    W7_3F_CHECK(await_me_pos != std::string::npos && await_me_pos > wait_sub_pos);
+  }
+
+  // Patch 3: bounded wait for cold depth-only (PS 0) shadow draws.
+  W7_3F_CHECK(vk_cp_cc.find("draw_cuts::ShouldBoundedWaitColdPipeline(") !=
+              std::string::npos);
+}
+
+// ============================================================================
+// 7. FIFA 19 (#163) Patch 1: Aspect/format transition (depth->color) and
+//    stale frame gap (>= 16 frames) force sync re-seed without hurting
+//    steady-state unread skips
+// ============================================================================
+void TestDepthToColorTransitionAndStaleFrameGap() {
+  namespace dc = xe::gpu::draw_cuts;
+
+  const uint32_t sig_depth = dc::MakeResolveSignature(4u, 0x00000180u);
+  const uint32_t sig_color = dc::MakeResolveSignature(0u, 0x00000300u);
+  const uint32_t sig_color_alt = dc::MakeResolveSignature(0u, 0x00000301u);
+  W7_3F_CHECK((sig_depth >> 31) == 1u);
+  W7_3F_CHECK((sig_color >> 31) == 0u);
+  W7_3F_CHECK(sig_depth != sig_color);
+  W7_3F_CHECK(sig_color != sig_color_alt);
+
+  struct UmaUnreadModel {
+    std::unordered_map<uint64_t, uint64_t> last_write;
+    std::unordered_map<uint64_t, uint32_t> last_sig;
+    std::unordered_map<uint64_t, uint64_t> last_write_frame;
+    std::unordered_set<uint64_t> watched_keys;
+    uint32_t sync_seeds = 0;
+    uint32_t unread_skips = 0;
+    uint32_t async_enqueues = 0;
+    uint64_t signal_submission = 0;
+
+    enum class Outcome { kSyncSeed, kUnreadSkip, kAsyncEnqueue };
+
+    Outcome Resolve(uint32_t addr, uint32_t len, uint32_t sig, uint64_t frame,
+                    uint64_t submission, bool any_page_read) {
+      const uint64_t key = (uint64_t(addr) << 32) | len;
+      const auto lw_it = last_write.find(key);
+      const uint64_t prev_write = lw_it != last_write.end() ? lw_it->second : 0;
+      const auto sig_it = last_sig.find(key);
+      const auto wf_it = last_write_frame.find(key);
+      const bool force_reseed = dc::ShouldForceResolveReseed(
+          sig_it != last_sig.end(),
+          sig_it != last_sig.end() ? sig_it->second : 0u, sig,
+          wf_it != last_write_frame.end(),
+          wf_it != last_write_frame.end() ? wf_it->second : 0u, frame);
+      const bool first_watched = watched_keys.insert(key).second;
+      if (!first_watched && !force_reseed && prev_write && !any_page_read) {
+        ++unread_skips;
+        last_write[key] = submission;
+        last_sig[key] = sig;
+        last_write_frame[key] = frame;
+        return Outcome::kUnreadSkip;
+      }
+      if (!prev_write || force_reseed) {
+        ++sync_seeds;
+        last_write[key] = submission;
+        last_sig[key] = sig;
+        last_write_frame[key] = frame;
+        return Outcome::kSyncSeed;
+      }
+      ++async_enqueues;
+      signal_submission = std::max(signal_submission, submission);
+      last_write[key] = submission;
+      last_sig[key] = sig;
+      last_write_frame[key] = frame;
+      return Outcome::kAsyncEnqueue;
+    }
+  };
+
+  UmaUnreadModel model;
+  constexpr uint32_t kScratchAddr = 0x17000000u;
+  constexpr uint32_t kScratchLen = 4u * 1024u * 1024u;  // 1024x1024 32bpp
+
+  // 1. First resolve: depth 1024x1024 -> sync seed, unread watch armed.
+  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_depth, 1u, 10u,
+                            false) == UmaUnreadModel::Outcome::kSyncSeed);
+  W7_3F_CHECK(model.signal_submission == 0u);
+
+  // 2. Repeated depth resolves on frames 2..20 (delta=1): MUST skip as unread
+  //    every single frame (0 regression for GPU-only shadow maps / HDR RTs).
+  for (uint64_t f = 2u; f <= 20u; ++f) {
+    W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_depth, f,
+                              10u + f, false) ==
+                UmaUnreadModel::Outcome::kUnreadSkip);
+  }
+  W7_3F_CHECK(model.unread_skips == 19u);
+  W7_3F_CHECK(model.signal_submission == 0u);
+
+  // 3. Same scratch buffer reused for color 1024x1024 stadium lightmap on
+  //    frame 21 -> sig_changed MUST force sync seed (never skip as unread!).
+  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 21u, 40u,
+                            false) == UmaUnreadModel::Outcome::kSyncSeed);
+  W7_3F_CHECK(model.sync_seeds == 2u);
+  W7_3F_CHECK(model.signal_submission == 0u);
+
+  // 4. Same color sig on frame 22 (still unread) -> skips cleanly as unread.
+  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 22u, 41u,
+                            false) == UmaUnreadModel::Outcome::kUnreadSkip);
+
+  // 5. Stale frame gap >= 16 frames (frame 22 -> frame 38): MUST force sync
+  //    re-seed once, then frame 39 returns to unread skip.
+  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 38u, 60u,
+                            false) == UmaUnreadModel::Outcome::kSyncSeed);
+  W7_3F_CHECK(model.sync_seeds == 3u);
+  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 39u, 61u,
+                            false) == UmaUnreadModel::Outcome::kUnreadSkip);
+
+  // 6. Once CPU reads the range (any_page_read=true), subsequent resolves with
+  //    same sig enqueue async UMA readback and arm signal_submission.
+  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 40u, 62u,
+                            true) == UmaUnreadModel::Outcome::kAsyncEnqueue);
+  W7_3F_CHECK(model.signal_submission == 62u);
+}
+
+// ============================================================================
+// 8. FIFA 19 (#163) Patch 2: Held guest signals wait for pending UMA readback
+//    drain strictly before writing the guest fence / firing interrupt
+// ============================================================================
+void TestHeldGuestSignalWaitsForPendingUmaReadbackDrain() {
+  using Queue = xe::gpu::draw_cuts::PendingUmaReadbackQueue;
+  Queue pending_uma(64u);
+  uint64_t uma_signal_sub = 0;
+  uint64_t completed_sub = 5;
+  uint32_t guest_ram_value = 0xFFFFFF00u;  // Stale D24S8 bytes
+  uint32_t gpu_shared_mem_value = 0xFF80C040u;  // Fresh baked lightmap bytes
+  uint32_t guest_fence_value = 0u;
+  std::vector<std::string> event_order;
+
+  auto take_signal_sub = [&]() -> uint64_t {
+    const uint64_t uma_sub = uma_signal_sub;
+    uma_signal_sub = 0;
+    if (uma_sub && uma_sub <= completed_sub) {
+      pending_uma.DrainCompleted(completed_sub, [&](const Queue::Entry&) {
+        guest_ram_value = gpu_shared_mem_value;
+        event_order.push_back("drain");
+      });
+      return 0;
+    }
+    return uma_sub > completed_sub ? uma_sub : 0;
+  };
+
+  auto poll_completed = [&](uint64_t new_completed) {
+    completed_sub = std::max(completed_sub, new_completed);
+    pending_uma.DrainCompleted(completed_sub, [&](const Queue::Entry&) {
+      guest_ram_value = gpu_shared_mem_value;
+      event_order.push_back("drain");
+    });
+  };
+
+  // Unread skip does NOT set uma_signal_sub -> Take returns 0 (no held signal).
+  W7_3F_CHECK(take_signal_sub() == 0u);
+
+  // Enqueue lightmap #2 async UMA readback at submission 10.
+  constexpr uint64_t kLightmapKey = (uint64_t(0x17000000u) << 32) | 4194304u;
+  pending_uma.EnqueueOrUpdate(kLightmapKey, 0x17000000u, 4194304u, 10u);
+  uma_signal_sub = std::max(uma_signal_sub, uint64_t(10u));
+
+  // Guest emits PM4_EVENT_WRITE fence: Take returns 10 and clears field.
+  const uint64_t held_sub = take_signal_sub();
+  W7_3F_CHECK(held_sub == 10u);
+  W7_3F_CHECK(uma_signal_sub == 0u);
+
+  // Submission 9 completes: still < 10 -> guest fence MUST remain held (0)
+  // and guest RAM untouched.
+  poll_completed(9u);
+  W7_3F_CHECK(completed_sub < held_sub);
+  W7_3F_CHECK(guest_fence_value == 0u);
+  W7_3F_CHECK(guest_ram_value == 0xFFFFFF00u);
+
+  // Submission 10 completes inside PollCompletedSubmission(): Drain runs
+  // FIRST, then PerformGuestSignal writes the fence value.
+  poll_completed(10u);
+  W7_3F_CHECK(completed_sub >= held_sub);
+  W7_3F_CHECK(pending_uma.empty());
+  W7_3F_CHECK(guest_ram_value == 0xFF80C040u);
+  guest_fence_value = 0x12345678u;
+  event_order.push_back("fence");
+
+  W7_3F_CHECK(event_order.size() == 2u);
+  W7_3F_CHECK(event_order[0] == "drain");
+  W7_3F_CHECK(event_order[1] == "fence");
+  W7_3F_CHECK(guest_fence_value == 0x12345678u);
+}
+
+// ============================================================================
+// 9. FIFA 19 (#163) Patch 3: Bounded cold wait for PS 0 depth-only shadow draws
+// ============================================================================
+void TestBoundedWaitColdShadowPipeline() {
+  using xe::gpu::draw_cuts::ShouldBoundedWaitColdPipeline;
+
+  // Color-writing draws always qualify (existing behavior preserved).
+  W7_3F_CHECK(ShouldBoundedWaitColdPipeline(true, 0xFu, false));
+  W7_3F_CHECK(ShouldBoundedWaitColdPipeline(true, 0xFu, true));
+
+  // Cold PS 0 depth-only shadow draw (!pixel_shader && !vertex_shader_drawn)
+  // MUST qualify so one-shot stadium shadow baking is never dropped.
+  W7_3F_CHECK(ShouldBoundedWaitColdPipeline(false, 0u, false));
+
+  // Warm PS 0 depth-only draw (vertex_shader_drawn == true) MUST NOT wait
+  // (strictly zero steady-state overhead).
+  W7_3F_CHECK(!ShouldBoundedWaitColdPipeline(false, 0u, true));
+
+  // PS present with zero color mask does not qualify.
+  W7_3F_CHECK(!ShouldBoundedWaitColdPipeline(true, 0u, false));
+  W7_3F_CHECK(!ShouldBoundedWaitColdPipeline(true, 0u, true));
 }
 
 }  // namespace
@@ -550,6 +814,9 @@ int main(int argc, char** argv) {
   TestResolveReadWatchRearmAfterCpuWrite();
   TestPendingUmaReadbackQueue();
   TestCrossTrackSharedPageWatchRefcountWiring();
+  TestDepthToColorTransitionAndStaleFrameGap();
+  TestHeldGuestSignalWaitsForPendingUmaReadbackDrain();
+  TestBoundedWaitColdShadowPipeline();
   TestSourceContracts(ResolveRepoRoot(argc, argv));
   std::printf("wave7_onda3f_readback_fix_test: PASS\n");
   return 0;

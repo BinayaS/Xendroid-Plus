@@ -104,7 +104,10 @@ bool TryArmResolveReadWatch(uint64_t resolve_key, uint32_t address,
   if (resolve_armed_key_order_.size() > kMaxResolveArmedKeys) {
     // Evict the oldest key. Its range will re-seed guest RAM and re-arm on its
     // next resolve, which is safe (just one extra copy).
-    resolve_armed_keys_.erase(resolve_armed_key_order_.front());
+    const uint64_t evicted_key = resolve_armed_key_order_.front();
+    resolve_armed_keys_.erase(evicted_key);
+    resolve_armed_sigs_.erase(evicted_key);
+    resolve_armed_write_frames_.erase(evicted_key);
     resolve_armed_key_order_.pop_front();
   }
   memory_->EnablePhysicalMemoryAccessCallbacks(address, length, false, true);
@@ -116,20 +119,38 @@ bool TryArmResolveReadWatch(uint64_t resolve_key, uint32_t address,
 // afterwards. Returns false to skip the copy (fast mode, un-read range). all
 // copies every resolve. fast copies only CPU-read ranges, plus each range's
 // first resolve to seed it. sync (the readback_resolve_sync cvar) makes the
-// copy stall for current-frame coherency. A range's first resolve in fast mode
-// always stalls so a prompt CPU reader does not race the deferred seed copy.
+// copy stall for current-frame coherency. A range's first resolve (or a
+// format/aspect transition or stale-gap re-seed) in fast mode always stalls so
+// a prompt CPU reader does not race the deferred seed copy.
 bool DecideResolveHostCopy(ReadbackResolveMode mode, uint32_t address,
-                           uint32_t length, bool sync, bool& stall_after_copy) {
+                           uint32_t length, bool sync, bool& stall_after_copy,
+                           uint32_t resolve_sig = 0, uint64_t current_frame = 0,
+                           bool has_resolve_sig = false) {
   stall_after_copy = sync;
   if (mode == ReadbackResolveMode::kFast) {
     uint64_t resolve_key = MakeReadbackResolveKey(address, length);
     bool rearmed = false;
     bool first_resolve =
         TryArmResolveReadWatch(resolve_key, address, length, &rearmed);
-    if (!first_resolve && !rearmed && !AnyResolvePageRead(address, length)) {
+    bool force_reseed = false;
+    if (has_resolve_sig) {
+      constexpr uint64_t kFastStaleUnreadFrameGap = 16;
+      const auto sig_it = resolve_armed_sigs_.find(resolve_key);
+      const bool sig_changed =
+          sig_it != resolve_armed_sigs_.end() && sig_it->second != resolve_sig;
+      const auto wf_it = resolve_armed_write_frames_.find(resolve_key);
+      const bool stale_frame_gap =
+          wf_it != resolve_armed_write_frames_.end() &&
+          current_frame >= wf_it->second + kFastStaleUnreadFrameGap;
+      force_reseed = sig_changed || stale_frame_gap;
+      resolve_armed_sigs_[resolve_key] = resolve_sig;
+      resolve_armed_write_frames_[resolve_key] = current_frame;
+    }
+    if (!first_resolve && !rearmed && !force_reseed &&
+        !AnyResolvePageRead(address, length)) {
       return false;
     }
-    stall_after_copy = sync || first_resolve;
+    stall_after_copy = sync || first_resolve || force_reseed;
   }
   return true;
 }
@@ -150,6 +171,8 @@ void ResetResolveReadWatch() {
   }
   resolve_read_pages_.reset();
   resolve_armed_keys_.clear();
+  resolve_armed_sigs_.clear();
+  resolve_armed_write_frames_.clear();
   resolve_armed_key_order_.clear();
 }
 
@@ -158,6 +181,9 @@ void ResetResolveReadWatch() {
 std::unique_ptr<std::atomic<uint64_t>[]> resolve_read_pages_;
 // Resolve ranges already armed for read watching, bounded via the FIFO below.
 std::unordered_set<uint64_t> resolve_armed_keys_;
+// Last resolve signature and guest frame for kFast re-seed invalidation (#163).
+std::unordered_map<uint64_t, uint32_t> resolve_armed_sigs_;
+std::unordered_map<uint64_t, uint64_t> resolve_armed_write_frames_;
 // FIFO insertion order for resolve_armed_keys_ so it stays bounded. Evicting
 // the oldest key just makes its range re-seed guest RAM once, which is safe.
 std::deque<uint64_t> resolve_armed_key_order_;

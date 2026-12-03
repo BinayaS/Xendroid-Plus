@@ -1428,12 +1428,17 @@ bool VulkanCommandProcessor::Restore(ByteStream* stream) {
     }
   }
   resolve_armed_keys_.clear();
+  resolve_armed_sigs_.clear();
+  resolve_armed_write_frames_.clear();
   resolve_armed_key_order_.clear();
   pending_uma_readbacks_.Clear();
   uma_readback_last_write_.clear();
   uma_readback_last_copied_.clear();
+  uma_readback_last_sig_.clear();
+  uma_readback_last_write_frame_.clear();
   uma_readback_last_read_frame_.clear();
   uma_readbacks_in_submission_ = false;
+  uma_readback_signal_submission_ = 0;
   ResetMemexportPages();
   sysconst_dirty_tracker_.InvalidateAll();
   sysconst_memo_.valid = false;
@@ -1613,6 +1618,7 @@ void VulkanCommandProcessor::PollCompletedSubmission() {
   }
   completion_timeline_.AwaitSubmissionAndUpdateCompleted(
       GetCompletedSubmission());
+  DrainCompletedUmaReadbacks(GetCompletedSubmission());
   PumpQueryResolves();
 }
 
@@ -3262,8 +3268,11 @@ void VulkanCommandProcessor::ShutdownContext() {
   pending_uma_readbacks_.Clear();
   uma_readback_last_write_.clear();
   uma_readback_last_copied_.clear();
+  uma_readback_last_sig_.clear();
+  uma_readback_last_write_frame_.clear();
   uma_readback_last_read_frame_.clear();
   uma_readbacks_in_submission_ = false;
+  uma_readback_signal_submission_ = 0;
 
   ShutdownZPDQueryResources();
   zpd_host_query_pool_.reset();
@@ -8936,14 +8945,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         current_pipeline ==
             pipeline->placeholder_pipeline.load(std::memory_order_acquire);
     // Bounded wait (default 16 ms, XDroid360 33623e916) on color-writing draws
-    // before dropping or rendering a colorless placeholder. When
-    // vulkan_async_pipeline_bind_on_replay is active, move this wait to replay
-    // (DeferredCommandBuffer::Execute) so creation threads compile a
-    // submission's cold PSOs in parallel instead of serializing per draw.
+    // (and first-ever draws of depth-only PS 0 vertex shaders such as one-shot
+    // stadium shadow map baking, #163) before dropping or rendering a colorless
+    // placeholder. When vulkan_async_pipeline_bind_on_replay is active, move
+    // this wait to replay (DeferredCommandBuffer::Execute) so creation threads
+    // compile a submission's cold PSOs in parallel instead of serializing per
+    // draw.
     if (!issue_draw_pipeline_retry_ &&
         !pipeline->creation_failed.load(std::memory_order_acquire) &&
-        cvars::vulkan_async_color_wait_ms > 0 && pixel_shader &&
-        normalized_color_mask != 0 &&
+        cvars::vulkan_async_color_wait_ms > 0 &&
+        draw_cuts::ShouldBoundedWaitColdPipeline(pixel_shader != nullptr,
+                                                 normalized_color_mask,
+                                                 vertex_shader_drawn) &&
         (current_pipeline == VK_NULL_HANDLE || configured_placeholder_bound)) {
       if (bind_on_replay) {
         replay_wait_ms = cvars::vulkan_async_color_wait_ms;
@@ -10838,10 +10851,14 @@ bool VulkanCommandProcessor::IssueCopy() {
   if (readback_mode != ReadbackResolveMode::kDisabled && written_length > 0 &&
       (resolve_host_buffer != VK_NULL_HANDLE || uma_direct) &&
       IsResolveDestinationResident(written_address, written_length)) {
+    const reg::RB_COPY_CONTROL copy_control =
+        register_file_->Get<reg::RB_COPY_CONTROL>();
+    const uint32_t resolve_sig = draw_cuts::MakeResolveSignature(
+        uint32_t(copy_control.copy_src_select), copy_dest_info.value);
     bool stall_after_copy;
     if (!DecideResolveHostCopy(readback_mode, written_address, written_length,
-                               cvars::readback_resolve_sync,
-                               stall_after_copy)) {
+                               cvars::readback_resolve_sync, stall_after_copy,
+                               resolve_sig, frame_current_, true)) {
       // some mode: the range has not been read since its last resolve.
       PopDebugMarker();
       return true;
@@ -10857,11 +10874,22 @@ bool VulkanCommandProcessor::IssueCopy() {
       const auto lw_it = uma_readback_last_write_.find(resolve_key);
       const uint64_t prev_write =
           lw_it != uma_readback_last_write_.end() ? lw_it->second : 0;
+      const auto sig_it = uma_readback_last_sig_.find(resolve_key);
+      const auto wf_it = uma_readback_last_write_frame_.find(resolve_key);
+      const bool force_reseed = draw_cuts::ShouldForceResolveReseed(
+          sig_it != uma_readback_last_sig_.end(),
+          sig_it != uma_readback_last_sig_.end() ? sig_it->second : 0u,
+          resolve_sig, wf_it != uma_readback_last_write_frame_.end(),
+          wf_it != uma_readback_last_write_frame_.end() ? wf_it->second : 0u,
+          frame_current_);
       // readback_resolve_uma_read_watch: a range seeded before is copied
       // again only once the CPU has read it (UMA mode only;
       // DecideResolveHostCopy already handled kFast/kAll). If a prior CPU write
       // cleared notify_on_read, TryArmResolveReadWatch re-arms and returns
       // rearmed=true so this resolve still seeds guest RAM asynchronously.
+      // Aspect/format transitions (e.g. depth D24S8 -> color A8R8G8B8 on a
+      // reused scratch buffer) and stale cross-scene reuse (>= 16 frames) set
+      // force_reseed so unread skipping never leaves stale bytes in guest RAM.
       if (!mapped_sync_readback && cvars::readback_resolve_uma_read_watch &&
           written_length >=
               uint32_t(std::max(
@@ -10870,7 +10898,7 @@ bool VulkanCommandProcessor::IssueCopy() {
         bool rearmed = false;
         const bool first_watched = TryArmResolveReadWatch(
             resolve_key, written_address, written_length, &rearmed);
-        if (!first_watched && !rearmed && prev_write &&
+        if (!first_watched && !rearmed && !force_reseed && prev_write &&
             !AnyResolvePageRead(written_address, written_length)) {
           ++vk_frame_sync_stats_.rb_uma_unread;
           if (cvars::readback_resolve_uma_unread_traffic) {
@@ -10880,17 +10908,21 @@ bool VulkanCommandProcessor::IssueCopy() {
           }
           pending_uma_readbacks_.Cancel(resolve_key);
           uma_readback_last_write_[resolve_key] = resolve_submission;
+          uma_readback_last_sig_[resolve_key] = resolve_sig;
+          uma_readback_last_write_frame_[resolve_key] = frame_current_;
           PopDebugMarker();
           return true;
         }
       }
-      if ((mapped_sync_readback && stall_after_copy) || !prev_write) {
+      if ((mapped_sync_readback && stall_after_copy) || !prev_write ||
+          force_reseed) {
         if (!mapped_sync_readback) {
           ++vk_frame_sync_stats_.rb_uma_first_use;
         }
         // Make the just-recorded write host-visible and drain to read it now
-        // (either first resolve of this destination in UMA mode, or synchronous
-        // current-resolve readback in kAll/kFast mode without host import).
+        // (either first resolve / re-seed of this destination in UMA mode, or
+        // synchronous current-resolve readback in kAll/kFast mode without host
+        // import).
         // Guest shader stages included: in-pass resolves write shared memory
         // from the fragment stage, not just compute/transfer.
         PushBufferMemoryBarrier(
@@ -10915,6 +10947,8 @@ bool VulkanCommandProcessor::IssueCopy() {
         uma_readback_last_copied_[resolve_key] = resolve_submission;
         uma_readback_last_read_frame_[resolve_key] = frame_current_;
         uma_readback_last_write_[resolve_key] = resolve_submission;
+        uma_readback_last_sig_[resolve_key] = resolve_sig;
+        uma_readback_last_write_frame_[resolve_key] = frame_current_;
         PopDebugMarker();
         return true;
       }
@@ -10956,7 +10990,11 @@ bool VulkanCommandProcessor::IssueCopy() {
       pending_uma_readbacks_.EnqueueOrUpdate(
           resolve_key, written_address, written_length, resolve_submission);
       uma_readbacks_in_submission_ = true;
+      uma_readback_signal_submission_ =
+          std::max(uma_readback_signal_submission_, resolve_submission);
       uma_readback_last_write_[resolve_key] = resolve_submission;
+      uma_readback_last_sig_[resolve_key] = resolve_sig;
+      uma_readback_last_write_frame_[resolve_key] = frame_current_;
       PopDebugMarker();
       return true;
     }
@@ -11587,6 +11625,7 @@ CommandProcessor::QueryOpenResult VulkanCommandProcessor::OpenZPDQuery(
                wait_for, completed_submission);
       }
       completion_timeline_.AwaitSubmissionAndUpdateCompleted(wait_for);
+      DrainCompletedUmaReadbacks(GetCompletedSubmission());
       PumpQueryResolves();
     }
 
@@ -11798,23 +11837,42 @@ void VulkanCommandProcessor::PumpQueryResolves() {
 }
 
 uint64_t VulkanCommandProcessor::TakeMemexportSignalSubmission() {
+  const uint64_t uma_sub = uma_readback_signal_submission_;
+  uma_readback_signal_submission_ = 0;
+
+  auto finalize_uma_only = [&]() -> uint64_t {
+    const uint64_t completed = GetCompletedSubmission();
+    if (uma_sub && uma_sub <= completed) {
+      DrainCompletedUmaReadbacks(completed);
+      return 0;
+    }
+    return uma_sub;
+  };
+
   if (!memexport_fence_pending_ && !memexport_await_pending_ &&
       !memexport_readbacks_pending_) {
-    return 0;
+    return finalize_uma_only();
   }
   if (memexport_compute_batch_.size && !memexport_batch_flushing_) {
     FlushMemExportBatch();
   }
   if (cvars::memexport_await_fences || memexport_readbacks_pending_) {
     AwaitMemexportForFence("signal");
-    return 0;
+    return finalize_uma_only();
   }
   memexport_fence_pending_ = false;
   if (!shared_memory_ || (shared_memory_->host_buffer() == VK_NULL_HANDLE &&
                           !shared_memory_->is_zero_copy())) {
-    return 0;
+    return finalize_uma_only();
   }
   memexport_await_pending_ = false;
+  const uint64_t completed = GetCompletedSubmission();
+  if (uma_sub && uma_sub <= completed) {
+    DrainCompletedUmaReadbacks(completed);
+  }
+  if (uma_sub > memexport_awaited_submission_ && uma_sub > completed) {
+    return uma_sub;
+  }
   return memexport_awaited_submission_;
 }
 
@@ -11834,6 +11892,23 @@ void VulkanCommandProcessor::EndSubmissionForHeldSignals(uint64_t submission) {
 
 void VulkanCommandProcessor::AwaitSubmissionForHeldSignals(
     uint64_t submission) {
+  if (!submission || device_lost_) {
+    return;
+  }
+  EndSubmissionForHeldSignals(submission);
+  if (device_lost_) {
+    return;
+  }
+  if (async_submit_worker_active_ &&
+      submission > completion_timeline_.GetSubmittedSubmission()) {
+    const bool submitted_ok =
+        completion_timeline_.WaitUntilSubmitted(submission);
+    if (!submitted_ok || GetVulkanDevice()->IsLost() ||
+        completion_timeline_.HasWorkerSubmitError()) {
+      CheckSubmissionCompletionAndDeviceLoss(0);
+      return;
+    }
+  }
   AwaitMemexportSubmission(submission);
 }
 

@@ -199,9 +199,14 @@ static const Quirk kQuirks[] = {
     // road markings over a drive (S45, 2026-10-01).
     {0x4D5309C9, "spirv_vs_relaxed_math", int64_t(1),
      "no SM3 zero-multiply emulation in vertex shaders"},
-    // NOT merge_tiling_bands: 3-arm bisect on POCO F7 (#65) confirmed disabling
-    // it restores the barn and distant horizon trees with neutral GPU (+0.04 ms)
-    // and +0.85 p10 FPS.
+    // Re-enabled after e2e69a3c4 fixed later-band intra-band replays
+    // (TilingBandDrawSet::first_band) and 64-bit SET_BIN_SELECT notification
+    // (#65): POCO F7 hardware Gate V4 ABBA measured draws -34.3%,
+    // GPU -2.70 ms / -13.4%, FPS +7.2%, entry_ssim=1.00000, with boot-time
+    // merge_tiling_bands=true keeping the barn and autumn trees 100% intact at
+    // 2.6 MI / 119 mph.
+    {0x4D5309C9, "merge_tiling_bands", true,
+     "the bands of predicated tiling drawn as one"},
     // The JIT with the host's NaN rules for scalar FPU and VMX arithmetic
     // (like the x64 backend: only which NaN an operation with a NaN input
     // returns differs) and leaves up to 32 instructions inlined; loads and

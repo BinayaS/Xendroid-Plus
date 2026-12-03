@@ -120,10 +120,24 @@ void TestGameQuirksFixes(const std::filesystem::path& cpp_dir) {
       content.find("{0x53450839, \"spirv_nonfinite_safe_fmul\", false,") !=
       std::string::npos);
 
-  // #65: Forza Horizon (0x4D5309C9) removes merge_tiling_bands while preserving
-  // its other quirks and Forza Horizon 2 (0x4D530AA4) quirks intact.
-  HOTFIX_CHECK(content.find("{0x4D5309C9, \"merge_tiling_bands\"") ==
+  // #65: Forza Horizon (0x4D5309C9) re-enables merge_tiling_bands=true now
+  // that TilingBandDrawSet::first_band and 64-bit SET_BIN_SELECT fix later-band
+  // intra-band replays (validated on POCO F7 Gate V4), while preserving its
+  // other quirks and Forza Horizon 2 (0x4D530AA4) quirks intact.
+  HOTFIX_CHECK(content.find("{0x4D5309C9, \"merge_tiling_bands\", true,") !=
                std::string::npos);
+  {
+    const auto gpu_dir = cpp_dir / "xenia" / "src" / "xenia" / "gpu";
+    const std::string tbd_h =
+        ReadNormalizedFile(gpu_dir / "tiling_band_draw_set.h");
+    const std::string cp_cc =
+        ReadNormalizedFile(gpu_dir / "command_processor.cc");
+    HOTFIX_CHECK(tbd_h.find("uint32_t first_band = 0;") != std::string::npos);
+    HOTFIX_CHECK(tbd_h.find("slots[index].first_band == band") !=
+                 std::string::npos);
+    HOTFIX_CHECK(cp_cc.find("TilingBandDrawSet::InsertResult::kEarlierBand") !=
+                 std::string::npos);
+  }
   HOTFIX_CHECK(
       content.find("{0x4D5309C9, \"spirv_ps_relaxed_math\", int64_t(1),") !=
       std::string::npos);

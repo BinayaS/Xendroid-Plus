@@ -4063,6 +4063,16 @@ void VulkanCommandProcessor::WriteFrameDumpVertexScans() {
                ? bytes.data()
                : nullptr;
   };
+  auto read_indices = [&](uint64_t base, uint64_t length) -> const uint8_t* {
+    if (!length || base + length > SharedMemory::kBufferSize) {
+      return nullptr;
+    }
+    // 16-bit preswapped index buffers are read directly from guest physical RAM
+    // by TryPreswap16BitIndices() without RequestRange() in shared_memory_;
+    // reading them via ReadHostMapped() returns uninitialized bytes from
+    // valid=0 pages.
+    return memory_->TranslatePhysical(uint32_t(base));
+  };
   auto half_to_float = [](uint32_t half) {
     const uint32_t sign = (half & 0x8000) << 16;
     const uint32_t exponent = (half >> 10) & 0x1F;
@@ -4090,8 +4100,8 @@ void VulkanCommandProcessor::WriteFrameDumpVertexScans() {
     if (scan.index_base) {
       const uint32_t index_size =
           scan.index_format == xenos::IndexFormat::kInt32 ? 4 : 2;
-      const uint8_t* indices =
-          read(scan.index_base, uint64_t(scan.index_count) * index_size);
+      const uint8_t* indices = read_indices(
+          scan.index_base, uint64_t(scan.index_count) * index_size);
       for (uint32_t i = 0; indices && i < scan.index_count; ++i) {
         uint32_t index;
         if (index_size == 4) {
@@ -4128,14 +4138,18 @@ void VulkanCommandProcessor::WriteFrameDumpVertexScans() {
                                    scan.index_clamp_max);
     bool broken = false;
     for (const FrameDumpVertexScan::Attribute& attribute : scan.attributes) {
+      const bool is_u8x4 = attribute.format == xenos::VertexFormat::k_8_8_8_8;
       const bool half =
           attribute.format == xenos::VertexFormat::k_16_16_FLOAT ||
           attribute.format == xenos::VertexFormat::k_16_16_16_16_FLOAT;
       const uint32_t words =
-          half ? (attribute.format == xenos::VertexFormat::k_16_16_FLOAT ? 1
-                                                                         : 2)
-               : uint32_t(xenos::GetVertexFormatComponentCount(
-                     attribute.format));
+          is_u8x4
+              ? 1
+              : (half ? (attribute.format == xenos::VertexFormat::k_16_16_FLOAT
+                             ? 1
+                             : 2)
+                      : uint32_t(xenos::GetVertexFormatComponentCount(
+                            attribute.format)));
       const uint32_t stride = attribute.stride_words * 4;
       line += fmt::format(" a{}.{}.{}", attribute.fetch_constant,
                           attribute.offset_words, uint32_t(attribute.format));
@@ -4151,6 +4165,30 @@ void VulkanCommandProcessor::WriteFrameDumpVertexScans() {
                uint64_t(last - index_min + 1) * stride);
       if (!data) {
         line += ":unreadable";
+        continue;
+      }
+      if (is_u8x4) {
+        uint32_t u8_min[4] = {255u, 255u, 255u, 255u};
+        uint32_t u8_max[4] = {0u, 0u, 0u, 0u};
+        for (uint32_t vertex = index_min; vertex <= last; ++vertex) {
+          const uint8_t* vertex_data = data + (vertex - index_min) * stride +
+                                       attribute.offset_words * 4;
+          uint32_t word;
+          std::memcpy(&word, vertex_data, sizeof(word));
+          word = xenos::GpuSwap(word, attribute.endian);
+          for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t byte_val = (word >> (c * 8)) & 0xFFu;
+            u8_min[c] = std::min(u8_min[c], byte_val);
+            u8_max[c] = std::max(u8_max[c], byte_val);
+          }
+        }
+        line += fmt::format(":n{}:u8[{}-{},{}-{},{}-{},{}-{}]",
+                            attribute.size / stride, u8_min[0], u8_max[0],
+                            u8_min[1], u8_max[1], u8_min[2], u8_max[2],
+                            u8_min[3], u8_max[3]);
+        if (last != index_max) {
+          line += ":truncated";
+        }
         continue;
       }
       float max_abs = 0.0f;
@@ -4276,7 +4314,7 @@ void VulkanCommandProcessor::WriteFrameDumpVertexScans() {
       const uint64_t index_bytes =
           uint64_t(scan.index_count) *
           (scan.index_format == xenos::IndexFormat::kInt32 ? 4 : 2);
-      if (const uint8_t* indices = read(scan.index_base, index_bytes)) {
+      if (const uint8_t* indices = read_indices(scan.index_base, index_bytes)) {
         write_file(fmt::format("ib{}.bin", scan.draw), indices,
                    size_t(index_bytes));
       }
@@ -4673,6 +4711,7 @@ void VulkanCommandProcessor::DumpFrameDraw(
           case xenos::VertexFormat::k_32_32_32_32_FLOAT:
           case xenos::VertexFormat::k_16_16_FLOAT:
           case xenos::VertexFormat::k_16_16_16_16_FLOAT:
+          case xenos::VertexFormat::k_8_8_8_8:
             scan.attributes.push_back(FrameDumpVertexScan::Attribute{
                 uint32_t(fetch.address) << 2, uint32_t(fetch.size) << 2,
                 binding.stride_words,

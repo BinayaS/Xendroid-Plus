@@ -354,6 +354,27 @@ inline bool ShouldEmitFloat24DepthLessMode(bool shader_writes_depth,
   return !is_sample_rate || sample_rate_shading_supported;
 }
 
+// -----------------------------------------------------------------------------
+// 7. Dynamic float-constant UBO bounds semantics (WWE 2K15 #174).
+// -----------------------------------------------------------------------------
+
+// Evaluates Xenos / D3D12 CBV dynamic float-constant indexing semantics:
+// uint(storage_index + relative_offset) < float_count is in-bounds; negative
+// indices (from maxa) and indices >= float_count (e.g. c[76+a0] with bone 0xFF)
+// clamp the UBO access index to 0 and select vec4(0.0).
+inline bool EvaluateDynamicFloatConstantIndex(int32_t storage_index,
+                                              int32_t relative_offset,
+                                              uint32_t float_count,
+                                              uint32_t* out_safe_index) {
+  const uint32_t idx =
+      static_cast<uint32_t>(storage_index + relative_offset);
+  const bool in_bounds = idx < float_count;
+  if (out_safe_index) {
+    *out_safe_index = in_bounds ? idx : 0u;
+  }
+  return in_bounds;
+}
+
 }  // namespace wave7_spirv
 }  // namespace gpu
 }  // namespace xe

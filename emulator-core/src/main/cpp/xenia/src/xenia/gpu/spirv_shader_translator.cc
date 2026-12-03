@@ -5368,8 +5368,42 @@ spv::Id SpirvShaderTranslator::LoadOperandStorage(
       vec4_pointer = builder_->createAccessChain(
           spv::StorageClassFunction, var_main_registers_, id_vector_temp_util_);
       break;
-    case InstructionStorageSource::kConstantFloat:
+    case InstructionStorageSource::kConstantFloat: {
       assert_true(uniform_float_constants_ != spv::NoResult);
+      if (operand.storage_addressing_mode !=
+          InstructionStorageAddressingMode::kAbsolute) {
+        // Xenos / D3D12 CBV hardware returns vec4(0.0) for out-of-bounds
+        // dynamic float constant accesses (uint(index) >= float_count), which
+        // can occur when storage_index + a0 exceeds 255 (e.g. c[76+a0] with
+        // maxas clamping a0 to [0, 255]) or when maxa yields a negative index.
+        // Vulkan robustBufferAccess permits OOB UBO reads to return arbitrary
+        // data from anywhere inside the backing 2 MiB upload pool VkBuffer
+        // (adjacent draws' constant slices). Clamp the access index to 0 and
+        // select vec4(0.0) when out of bounds, using a bvec4 condition for
+        // SPIR-V 1.3 / Mali Valhall compatibility.
+        const uint32_t float_count =
+            current_shader().constant_register_map().float_count;
+        spv::Id index_uint =
+            builder_->createUnaryOp(spv::OpBitcast, type_uint_, index);
+        spv::Id in_bounds = builder_->createBinOp(
+            spv::OpULessThan, type_bool_, index_uint,
+            builder_->makeUintConstant(float_count));
+        spv::Id safe_index = builder_->createTriOp(
+            spv::OpSelect, type_uint_, in_bounds, index_uint, const_uint_0_);
+        id_vector_temp_util_.clear();
+        // The first and the only structure member.
+        id_vector_temp_util_.push_back(const_int_0_);
+        // Array element (always in [0, float_count - 1]).
+        id_vector_temp_util_.push_back(safe_index);
+        vec4_pointer = builder_->createAccessChain(spv::StorageClassUniform,
+                                                   uniform_float_constants_,
+                                                   id_vector_temp_util_);
+        spv::Id loaded = builder_->createLoad(vec4_pointer, spv::NoPrecision);
+        return builder_->createTriOp(
+            spv::OpSelect, type_float4_,
+            builder_->smearScalar(spv::NoPrecision, in_bounds, type_bool4_),
+            loaded, const_float4_0_);
+      }
       id_vector_temp_util_.clear();
       // The first and the only structure member.
       id_vector_temp_util_.push_back(const_int_0_);
@@ -5379,6 +5413,7 @@ spv::Id SpirvShaderTranslator::LoadOperandStorage(
                                                  uniform_float_constants_,
                                                  id_vector_temp_util_);
       break;
+    }
     default:
       assert_unhandled_case(operand.storage_source);
   }

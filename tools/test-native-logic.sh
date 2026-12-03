@@ -143,6 +143,9 @@ done
 # RC 0.5.0 root fix: Fable II MSAA float24 sample-rate shading & D24S8 probe.
 "${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/gpu_float24_sample_rate_test.cc" -o "$build/gpu_float24_sample_rate_test"
 "$build/gpu_float24_sample_rate_test" "$cpp"
+# RC 0.5.0 root fix: WWE 2K15 (#174) SPIR-V dynamic float constant OOB bounds check.
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/gpu_spirv_const_oob_test.cc" -o "$build/gpu_spirv_const_oob_test"
+"$build/gpu_spirv_const_oob_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

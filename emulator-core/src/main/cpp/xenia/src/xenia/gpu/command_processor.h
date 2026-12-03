@@ -33,6 +33,7 @@
 #include "xenia/gpu/page_watch_refcount.h"
 #include "xenia/gpu/pm4_ib_cache.h"
 #include "xenia/gpu/pm4_noop_filter.h"
+#include "xenia/gpu/recent_resolve_sig_set.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/tiling_band_draw_set.h"
 #include "xenia/gpu/trace_writer.h"

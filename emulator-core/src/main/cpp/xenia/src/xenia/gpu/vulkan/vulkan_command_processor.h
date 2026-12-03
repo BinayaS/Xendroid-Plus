@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "xenia/gpu/page_watch_refcount.h"
+#include "xenia/gpu/recent_resolve_sig_set.h"
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -685,28 +686,17 @@ class PendingUmaReadbackQueue {
   std::unordered_map<uint64_t, Entry> entries_;
 };
 
-// Encodes resolve aspect strictly (depth: copy_src_select >= 4 vs color: < 4)
-// so reusing a scratch guest buffer across depth<->color transitions
-// invalidates unread-skip caching (#163, FIFA 19 stadium lightmap baking)
-// without causing false per-frame synchronous reseeds on color->color
-// RB_COPY_DEST_INFO format/endian ping-pong (Forza Horizon).
+// Encodes both resolve aspect (bit 31: depth copy_src_select >= 4 vs color < 4)
+// and RB_COPY_DEST_INFO (bits 30:0: format, endian, array_mode, etc.) so
+// reusing a scratch guest buffer across depth<->color or color A -> color B
+// transitions invalidates unread-skip caching (#163, FIFA 19 stadium lightmap
+// baking), while RecentResolveSigSet (xenia/gpu/recent_resolve_sig_set.h) keeps
+// up to 4 steady-state per-frame recurring signatures warm with 0 reseeds/frame
+// (Forza Horizon).
 inline uint32_t MakeResolveSignature(uint32_t copy_src_select,
-                                     uint32_t /*copy_dest_info_value*/) {
-  return uint32_t(copy_src_select >= 4u ? 1u : 0u);
-}
-
-constexpr uint64_t kUmaReadbackStaleFrameGap = 16u;
-
-inline bool ShouldForceResolveReseed(bool has_prev_sig, uint32_t prev_sig,
-                                     uint32_t current_sig,
-                                     bool has_prev_frame,
-                                     uint64_t prev_write_frame,
-                                     uint64_t current_frame) {
-  const bool sig_changed = has_prev_sig && prev_sig != current_sig;
-  const bool stale_frame_gap =
-      has_prev_frame &&
-      current_frame >= prev_write_frame + kUmaReadbackStaleFrameGap;
-  return sig_changed || stale_frame_gap;
+                                     uint32_t copy_dest_info_value) {
+  return (uint32_t(copy_src_select >= 4u ? 1u : 0u) << 31) |
+         (copy_dest_info_value & 0x7FFFFFFFu);
 }
 
 // Bounded cold-pipeline wait gate: waits on color-writing draws and on the
@@ -3024,12 +3014,14 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // avoiding redundant copies when DrainCompletedUmaReadbacks already drained
   // the previous resolve.
   std::unordered_map<uint64_t, uint64_t> uma_readback_last_copied_;
-  // Last resolve signature (depth/color aspect + RB_COPY_DEST_INFO) and guest
-  // write frame per UMA resolve key so format/aspect transitions and stale
-  // cross-scene reuse (>= kUmaReadbackStaleFrameGap frames) force a synchronous
-  // re-seed instead of skipping as unread (#163).
-  std::unordered_map<uint64_t, uint32_t> uma_readback_last_sig_;
-  std::unordered_map<uint64_t, uint64_t> uma_readback_last_write_frame_;
+  // 4-slot recent resolve signature cache (depth/color aspect +
+  // RB_COPY_DEST_INFO) per UMA resolve key so one-shot aspect/format
+  // transitions (depth<->color or color A->color B, #163) and stale
+  // cross-scene reuse (>= kUmaReadbackStaleFrameGap frames) force a
+  // synchronous re-seed while 2..4 steady-state per-frame recurring signatures
+  // skip with 0 reseeds/frame (Forza Horizon).
+  std::unordered_map<uint64_t, draw_cuts::RecentResolveSigSet>
+      uma_readback_recent_sigs_;
   // Pending async UMA resolves waiting for submission retirement (#163).
   draw_cuts::PendingUmaReadbackQueue pending_uma_readbacks_;
   // True when the open submission recorded at least one pending UMA resolve

@@ -1428,14 +1428,12 @@ bool VulkanCommandProcessor::Restore(ByteStream* stream) {
     }
   }
   resolve_armed_keys_.clear();
-  resolve_armed_sigs_.clear();
-  resolve_armed_write_frames_.clear();
+  resolve_armed_recent_sigs_.clear();
   resolve_armed_key_order_.clear();
   pending_uma_readbacks_.Clear();
   uma_readback_last_write_.clear();
   uma_readback_last_copied_.clear();
-  uma_readback_last_sig_.clear();
-  uma_readback_last_write_frame_.clear();
+  uma_readback_recent_sigs_.clear();
   uma_readback_last_read_frame_.clear();
   uma_readbacks_in_submission_ = false;
   uma_readback_signal_submission_ = 0;
@@ -3277,8 +3275,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   pending_uma_readbacks_.Clear();
   uma_readback_last_write_.clear();
   uma_readback_last_copied_.clear();
-  uma_readback_last_sig_.clear();
-  uma_readback_last_write_frame_.clear();
+  uma_readback_recent_sigs_.clear();
   uma_readback_last_read_frame_.clear();
   uma_readbacks_in_submission_ = false;
   uma_readback_signal_submission_ = 0;
@@ -10883,23 +10880,19 @@ bool VulkanCommandProcessor::IssueCopy() {
       const auto lw_it = uma_readback_last_write_.find(resolve_key);
       const uint64_t prev_write =
           lw_it != uma_readback_last_write_.end() ? lw_it->second : 0;
-      const auto sig_it = uma_readback_last_sig_.find(resolve_key);
-      const auto wf_it = uma_readback_last_write_frame_.find(resolve_key);
-      const bool force_reseed = draw_cuts::ShouldForceResolveReseed(
-          sig_it != uma_readback_last_sig_.end(),
-          sig_it != uma_readback_last_sig_.end() ? sig_it->second : 0u,
-          resolve_sig, wf_it != uma_readback_last_write_frame_.end(),
-          wf_it != uma_readback_last_write_frame_.end() ? wf_it->second : 0u,
-          frame_current_);
+      const bool force_reseed =
+          uma_readback_recent_sigs_[resolve_key].RecordAndShouldReseed(
+              resolve_sig, frame_current_);
       // readback_resolve_uma_read_watch: a range seeded before is copied
       // again only once the CPU has read it (UMA mode only;
       // DecideResolveHostCopy already handled kFast/kAll). If a prior CPU write
       // cleared notify_on_read, TryArmResolveReadWatch re-arms and returns
       // rearmed=true so this resolve still seeds guest RAM asynchronously.
-      // Aspect transitions (depth <-> color, e.g. depth D24S8 -> color
-      // A8R8G8B8 on a reused scratch buffer) and stale cross-scene reuse
+      // Unseen aspect/format transitions (depth <-> color or color A -> color B
+      // on a reused scratch buffer, #163) and stale cross-scene reuse
       // (>= 16 frames) set force_reseed so unread skipping never leaves stale
-      // bytes in guest RAM.
+      // bytes in guest RAM, while up to 4 steady-state per-frame recurring
+      // signatures stay warm with 0 reseeds/frame (Forza Horizon).
       if (!mapped_sync_readback && cvars::readback_resolve_uma_read_watch &&
           written_length >=
               uint32_t(std::max(
@@ -10918,8 +10911,6 @@ bool VulkanCommandProcessor::IssueCopy() {
           }
           pending_uma_readbacks_.Cancel(resolve_key);
           uma_readback_last_write_[resolve_key] = resolve_submission;
-          uma_readback_last_sig_[resolve_key] = resolve_sig;
-          uma_readback_last_write_frame_[resolve_key] = frame_current_;
           PopDebugMarker();
           return true;
         }
@@ -10957,8 +10948,6 @@ bool VulkanCommandProcessor::IssueCopy() {
         uma_readback_last_copied_[resolve_key] = resolve_submission;
         uma_readback_last_read_frame_[resolve_key] = frame_current_;
         uma_readback_last_write_[resolve_key] = resolve_submission;
-        uma_readback_last_sig_[resolve_key] = resolve_sig;
-        uma_readback_last_write_frame_[resolve_key] = frame_current_;
         PopDebugMarker();
         return true;
       }
@@ -11008,8 +10997,6 @@ bool VulkanCommandProcessor::IssueCopy() {
             std::max(uma_readback_signal_submission_, resolve_submission);
       }
       uma_readback_last_write_[resolve_key] = resolve_submission;
-      uma_readback_last_sig_[resolve_key] = resolve_sig;
-      uma_readback_last_write_frame_[resolve_key] = frame_current_;
       PopDebugMarker();
       return true;
     }

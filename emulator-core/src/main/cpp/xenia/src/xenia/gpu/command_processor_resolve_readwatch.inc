@@ -12,9 +12,10 @@
 // command_processor_memexport.inc, this is #included into each backend's class
 // body so each gets its own inlinable copy with no inheritance or virtual
 // dispatch. The include site must already provide SharedMemory, the base
-// memory_ (Memory*), xenia/memory.h (VirtualHeap, IsWritableProtect), and
-// <atomic> <deque> <memory> <unordered_set> <algorithm>. No include guard:
-// injected into a class body.
+// memory_ (Memory*), xenia/memory.h (VirtualHeap, IsWritableProtect),
+// xenia/gpu/recent_resolve_sig_set.h (draw_cuts::RecentResolveSigSet), and
+// <atomic> <deque> <memory> <unordered_map> <unordered_set> <algorithm>. No
+// include guard: injected into a class body.
 
 // Whether the guest physical range a resolve targets is committed and writable,
 // so copying the resolve back into guest RAM is safe. False means skip the
@@ -106,8 +107,7 @@ bool TryArmResolveReadWatch(uint64_t resolve_key, uint32_t address,
     // next resolve, which is safe (just one extra copy).
     const uint64_t evicted_key = resolve_armed_key_order_.front();
     resolve_armed_keys_.erase(evicted_key);
-    resolve_armed_sigs_.erase(evicted_key);
-    resolve_armed_write_frames_.erase(evicted_key);
+    resolve_armed_recent_sigs_.erase(evicted_key);
     resolve_armed_key_order_.pop_front();
   }
   memory_->EnablePhysicalMemoryAccessCallbacks(address, length, false, true);
@@ -134,17 +134,9 @@ bool DecideResolveHostCopy(ReadbackResolveMode mode, uint32_t address,
         TryArmResolveReadWatch(resolve_key, address, length, &rearmed);
     bool force_reseed = false;
     if (has_resolve_sig) {
-      constexpr uint64_t kFastStaleUnreadFrameGap = 16;
-      const auto sig_it = resolve_armed_sigs_.find(resolve_key);
-      const bool sig_changed =
-          sig_it != resolve_armed_sigs_.end() && sig_it->second != resolve_sig;
-      const auto wf_it = resolve_armed_write_frames_.find(resolve_key);
-      const bool stale_frame_gap =
-          wf_it != resolve_armed_write_frames_.end() &&
-          current_frame >= wf_it->second + kFastStaleUnreadFrameGap;
-      force_reseed = sig_changed || stale_frame_gap;
-      resolve_armed_sigs_[resolve_key] = resolve_sig;
-      resolve_armed_write_frames_[resolve_key] = current_frame;
+      force_reseed =
+          resolve_armed_recent_sigs_[resolve_key].RecordAndShouldReseed(
+              resolve_sig, current_frame);
     }
     if (!first_resolve && !rearmed && !force_reseed &&
         !AnyResolvePageRead(address, length)) {
@@ -171,8 +163,7 @@ void ResetResolveReadWatch() {
   }
   resolve_read_pages_.reset();
   resolve_armed_keys_.clear();
-  resolve_armed_sigs_.clear();
-  resolve_armed_write_frames_.clear();
+  resolve_armed_recent_sigs_.clear();
   resolve_armed_key_order_.clear();
 }
 
@@ -181,9 +172,10 @@ void ResetResolveReadWatch() {
 std::unique_ptr<std::atomic<uint64_t>[]> resolve_read_pages_;
 // Resolve ranges already armed for read watching, bounded via the FIFO below.
 std::unordered_set<uint64_t> resolve_armed_keys_;
-// Last resolve signature and guest frame for kFast re-seed invalidation (#163).
-std::unordered_map<uint64_t, uint32_t> resolve_armed_sigs_;
-std::unordered_map<uint64_t, uint64_t> resolve_armed_write_frames_;
+// 4-slot recent resolve signature cache per armed key for kFast re-seed
+// invalidation (#163) without false ping-pong reseeds.
+std::unordered_map<uint64_t, draw_cuts::RecentResolveSigSet>
+    resolve_armed_recent_sigs_;
 // FIFO insertion order for resolve_armed_keys_ so it stays bounded. Evicting
 // the oldest key just makes its range re-seed guest RAM once, which is safe.
 std::deque<uint64_t> resolve_armed_key_order_;

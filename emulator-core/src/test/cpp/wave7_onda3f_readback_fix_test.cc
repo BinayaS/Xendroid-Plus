@@ -472,8 +472,13 @@ void TestSourceContracts(const fs::path& repo_root) {
 
   const std::string mem_h = ReadSourceText(xe_src / "memory.h");
   const std::string mem_cc = ReadSourceText(xe_src / "memory.cc");
+  const std::string cp_h = ReadSourceText(xe_src / "gpu/command_processor.h");
+  const std::string sig_set_h =
+      ReadSourceText(xe_src / "gpu/recent_resolve_sig_set.h");
   const std::string rw_inc =
       ReadSourceText(xe_src / "gpu/command_processor_resolve_readwatch.inc");
+  const std::string d3d12_cp_h =
+      ReadSourceText(xe_src / "gpu/d3d12/d3d12_command_processor.h");
   const std::string vk_cp_h =
       ReadSourceText(xe_src / "gpu/vulkan/vulkan_command_processor.h");
   const std::string vk_cp_cc =
@@ -541,17 +546,63 @@ void TestSourceContracts(const fs::path& repo_root) {
       a64_emitter_cc.find("DEFINE_bool(a64_tail_branch_no_stackpoint, true") !=
           std::string::npos);
 
-  // FIFA 19 (#163) Root Fix Contracts:
-  // Patch 1: resolve_sig + stale frame gap reseed in UMA and kFast paths.
-  W7_3F_CHECK(vk_cp_h.find("uma_readback_last_sig_") != std::string::npos);
-  W7_3F_CHECK(vk_cp_h.find("uma_readback_last_write_frame_") !=
+  // FIFA 19 (#163) + Forza Horizon Root Fix Contracts:
+  // Patch 1: full MakeResolveSignature + 4-slot RecentResolveSigSet cache
+  // shared across Vulkan (UMA + kFast) and D3D12 (kFast).
+  W7_3F_CHECK(sig_set_h.find("struct RecentResolveSigSet") != std::string::npos);
+  W7_3F_CHECK(sig_set_h.find("RecordAndShouldReseed(") != std::string::npos);
+  W7_3F_CHECK(cp_h.find("#include \"xenia/gpu/recent_resolve_sig_set.h\"") !=
+              std::string::npos);
+  W7_3F_CHECK(d3d12_cp_h.find("#include \"xenia/gpu/command_processor.h\"") !=
+              std::string::npos);
+  W7_3F_CHECK(
+      d3d12_cp_h.find("#include \"../command_processor_resolve_readwatch.inc\"") !=
+      std::string::npos);
+  W7_3F_CHECK(vk_cp_h.find("#include \"xenia/gpu/recent_resolve_sig_set.h\"") !=
+              std::string::npos);
+  W7_3F_CHECK(vk_cp_h.find("(copy_dest_info_value & 0x7FFFFFFFu)") !=
+              std::string::npos);
+  W7_3F_CHECK(vk_cp_h.find("uma_readback_recent_sigs_") != std::string::npos);
+  W7_3F_CHECK(vk_cp_h.find("uma_readback_last_sig_") == std::string::npos);
+  W7_3F_CHECK(vk_cp_h.find("uma_readback_last_write_frame_") ==
               std::string::npos);
   W7_3F_CHECK(vk_cp_cc.find("draw_cuts::MakeResolveSignature(") !=
               std::string::npos);
-  W7_3F_CHECK(vk_cp_cc.find("draw_cuts::ShouldForceResolveReseed(") !=
+  {
+    // IssueCopy MUST call RecordAndShouldReseed exactly once per resolve.
+    const std::string call_pattern =
+        "uma_readback_recent_sigs_[resolve_key].RecordAndShouldReseed(";
+    const auto first_call = vk_cp_cc.find(call_pattern);
+    W7_3F_CHECK(first_call != std::string::npos);
+    W7_3F_CHECK(vk_cp_cc.find(call_pattern, first_call + 1) ==
+                std::string::npos);
+  }
+  W7_3F_CHECK(vk_cp_cc.find("uma_readback_recent_sigs_.clear();") !=
               std::string::npos);
-  W7_3F_CHECK(rw_inc.find("resolve_armed_sigs_") != std::string::npos);
-  W7_3F_CHECK(rw_inc.find("resolve_armed_write_frames_") != std::string::npos);
+  {
+    // Both savestate restore and ShutdownContext must clear
+    // uma_readback_recent_sigs_.
+    const auto first_clear =
+        vk_cp_cc.find("uma_readback_recent_sigs_.clear();");
+    W7_3F_CHECK(first_clear != std::string::npos);
+    W7_3F_CHECK(vk_cp_cc.find("uma_readback_recent_sigs_.clear();",
+                              first_clear + 1) != std::string::npos);
+  }
+  W7_3F_CHECK(vk_cp_cc.find("resolve_armed_recent_sigs_.clear();") !=
+              std::string::npos);
+  W7_3F_CHECK(vk_cp_cc.find("uma_readback_last_sig_") == std::string::npos);
+  W7_3F_CHECK(vk_cp_cc.find("uma_readback_last_write_frame_") ==
+              std::string::npos);
+  W7_3F_CHECK(rw_inc.find("resolve_armed_recent_sigs_") != std::string::npos);
+  W7_3F_CHECK(
+      rw_inc.find("resolve_armed_recent_sigs_[resolve_key].RecordAndShouldReseed(") !=
+      std::string::npos);
+  W7_3F_CHECK(rw_inc.find("resolve_armed_recent_sigs_.erase(evicted_key);") !=
+              std::string::npos);
+  W7_3F_CHECK(rw_inc.find("resolve_armed_recent_sigs_.clear();") !=
+              std::string::npos);
+  W7_3F_CHECK(rw_inc.find("resolve_armed_sigs_") == std::string::npos);
+  W7_3F_CHECK(rw_inc.find("resolve_armed_write_frames_") == std::string::npos);
 
   // Patch 2: held guest signals for async UMA readbacks + PollCompletedSubmission
   // real fence poll + drain + async submit worker WaitUntilSubmitted safety.
@@ -636,46 +687,135 @@ void TestSourceContracts(const fs::path& repo_root) {
 }
 
 // ============================================================================
-// 7. FIFA 19 (#163) Patch 1: Aspect-only transition (depth<->color) and
-//    stale frame gap (>= 16 frames) force sync re-seed without false
-//    color->color reseeds (Forza Horizon) or unwatched held guest signals
+// 7. FIFA 19 (#163) + Forza Horizon Patch 1: Full MakeResolveSignature +
+//    4-slot RecentResolveSigSet LRU cache:
+//    (1) FIFA 19 color A -> color B (< 16 frames) -> force_reseed = true
+//    (2) FIFA 19 depth -> color (and color -> depth) -> force_reseed = true
+//    (3) Forza Horizon steady-state 2..4-sig ping-pong (depth<->color and
+//        color A<->color B<->color C every frame) -> seed once per sig, then
+//        force_reseed = false (0 re-seeds/frame!)
+//    (4) Cross-scene stale gap >= 16 frames on same sig -> force_reseed = true
+//    (5) LRU eviction of oldest slot when 5th distinct signature arrives
 // ============================================================================
 void TestDepthToColorTransitionAndStaleFrameGap() {
   namespace dc = xe::gpu::draw_cuts;
 
-  const uint32_t sig_depth = dc::MakeResolveSignature(4u, 0x00000180u);
-  const uint32_t sig_depth_alt = dc::MakeResolveSignature(5u, 0x00000280u);
-  const uint32_t sig_color = dc::MakeResolveSignature(0u, 0x00000300u);
-  const uint32_t sig_color_alt = dc::MakeResolveSignature(0u, 0x00000301u);
-  const uint32_t sig_color_rt2 = dc::MakeResolveSignature(2u, 0x7FFFFFFFu);
-  W7_3F_CHECK(sig_depth == 1u);
-  W7_3F_CHECK(sig_depth_alt == 1u);
-  W7_3F_CHECK(sig_color == 0u);
-  W7_3F_CHECK(sig_color_alt == 0u);
-  W7_3F_CHECK(sig_color_rt2 == 0u);
+  // Full signature encoding: bit 31 = depth aspect (copy_src_select >= 4),
+  // bits 30:0 = copy_dest_info_value & 0x7FFFFFFFu.
+  const uint32_t sig_depth_a = dc::MakeResolveSignature(4u, 0x00000180u);
+  const uint32_t sig_depth_b = dc::MakeResolveSignature(5u, 0x00000280u);
+  const uint32_t sig_color_a = dc::MakeResolveSignature(0u, 0x00000300u);
+  const uint32_t sig_color_b = dc::MakeResolveSignature(0u, 0x00000301u);
+  const uint32_t sig_color_c = dc::MakeResolveSignature(2u, 0x80000400u);
+  const uint32_t sig_color_d = dc::MakeResolveSignature(1u, 0x00000500u);
+  const uint32_t sig_color_e = dc::MakeResolveSignature(3u, 0x00000600u);
 
-  // (a) color -> color with different copy_dest_info (Forza Horizon ping-pong)
-  // MUST NOT trigger sig_changed; depth -> depth likewise.
-  W7_3F_CHECK(sig_color == sig_color_alt);
-  W7_3F_CHECK(sig_color == sig_color_rt2);
-  W7_3F_CHECK(
-      !dc::ShouldForceResolveReseed(true, sig_color, sig_color_alt, true, 10u, 11u));
-  W7_3F_CHECK(
-      !dc::ShouldForceResolveReseed(true, sig_color, sig_color_rt2, true, 10u, 11u));
-  W7_3F_CHECK(
-      !dc::ShouldForceResolveReseed(true, sig_depth, sig_depth_alt, true, 10u, 11u));
+  W7_3F_CHECK(sig_depth_a == (0x80000000u | 0x00000180u));
+  W7_3F_CHECK(sig_depth_b == (0x80000000u | 0x00000280u));
+  W7_3F_CHECK(sig_color_a == 0x00000300u);
+  W7_3F_CHECK(sig_color_b == 0x00000301u);
+  // Bit 31 of copy_dest_info_value MUST be masked off so color never aliases depth.
+  W7_3F_CHECK(sig_color_c == 0x00000400u);
+  W7_3F_CHECK(sig_depth_a != sig_depth_b);
+  W7_3F_CHECK(sig_depth_a != sig_color_a);
+  W7_3F_CHECK(sig_color_a != sig_color_b);
+  W7_3F_CHECK(sig_color_b != sig_color_c);
 
-  // (b) depth -> color AND color -> depth MUST trigger sig_changed.
-  W7_3F_CHECK(sig_depth != sig_color);
-  W7_3F_CHECK(
-      dc::ShouldForceResolveReseed(true, sig_depth, sig_color, true, 10u, 11u));
-  W7_3F_CHECK(
-      dc::ShouldForceResolveReseed(true, sig_color, sig_depth, true, 10u, 11u));
+  // Direct RecentResolveSigSet unit checks:
+  // (1) FIFA 19 color A -> color B (< 16 frames) -> force_reseed = true.
+  {
+    dc::RecentResolveSigSet s;
+    // First-ever write on empty set returns false (seeded by !prev_write/first_resolve).
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 10u));
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 11u));
+    // Distinct color format on same scratch range < 16 frames later -> MUST reseed!
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_b, 12u));
+  }
 
+  // (2) FIFA 19 depth -> color AND color -> depth -> force_reseed = true.
+  {
+    dc::RecentResolveSigSet s1;
+    W7_3F_CHECK(!s1.RecordAndShouldReseed(sig_depth_a, 10u));
+    W7_3F_CHECK(!s1.RecordAndShouldReseed(sig_depth_a, 11u));
+    W7_3F_CHECK(s1.RecordAndShouldReseed(sig_color_a, 12u));
+
+    dc::RecentResolveSigSet s2;
+    W7_3F_CHECK(!s2.RecordAndShouldReseed(sig_color_a, 10u));
+    W7_3F_CHECK(s2.RecordAndShouldReseed(sig_depth_a, 11u));
+  }
+
+  // (3) Forza Horizon steady-state ping-pong (2, 3, and 4 recurring signatures,
+  //     including depth<->color and color A<->color B<->color C every 1 frame):
+  //     seeds on 1st appearance of each sig, then 0 re-seeds/frame forever.
+  {
+    dc::RecentResolveSigSet s2;
+    W7_3F_CHECK(!s2.RecordAndShouldReseed(sig_depth_a, 1u));
+    W7_3F_CHECK(s2.RecordAndShouldReseed(sig_color_a, 1u));
+    for (uint64_t f = 2u; f <= 60u; ++f) {
+      W7_3F_CHECK(!s2.RecordAndShouldReseed(sig_depth_a, f));
+      W7_3F_CHECK(!s2.RecordAndShouldReseed(sig_color_a, f));
+    }
+
+    dc::RecentResolveSigSet s4;
+    W7_3F_CHECK(!s4.RecordAndShouldReseed(sig_depth_a, 1u));
+    W7_3F_CHECK(s4.RecordAndShouldReseed(sig_color_a, 1u));
+    W7_3F_CHECK(s4.RecordAndShouldReseed(sig_color_b, 1u));
+    W7_3F_CHECK(s4.RecordAndShouldReseed(sig_color_c, 1u));
+    for (uint64_t f = 2u; f <= 60u; ++f) {
+      W7_3F_CHECK(!s4.RecordAndShouldReseed(sig_depth_a, f));
+      W7_3F_CHECK(!s4.RecordAndShouldReseed(sig_color_a, f));
+      W7_3F_CHECK(!s4.RecordAndShouldReseed(sig_color_b, f));
+      W7_3F_CHECK(!s4.RecordAndShouldReseed(sig_color_c, f));
+    }
+  }
+
+  // (4) Cross-scene stale gap >= 16 frames on same signature -> force_reseed = true
+  //     (exact boundary 15 vs 16 AND cross-scene while another sig stays active).
+  {
+    dc::RecentResolveSigSet s;
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 10u));
+    // Delta = 15 (< 16) -> still fresh, updates last_frame to 25.
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 25u));
+    // Delta = 16 (>= 16) -> stale! Forces reseed and updates last_frame to 41.
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_a, 41u));
+    // Next frame (delta = 1) -> fresh again.
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 42u));
+
+    // Cross-scene: sig_depth_a keeps running every frame (43..70) while
+    // sig_color_a sits idle since frame 42 -> when sig_color_a returns at
+    // frame 70 (delta = 28 >= 16), it MUST still force reseed!
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_depth_a, 43u));
+    for (uint64_t f = 44u; f <= 70u; ++f) {
+      W7_3F_CHECK(!s.RecordAndShouldReseed(sig_depth_a, f));
+    }
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_a, 70u));
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 71u));
+  }
+
+  // (5) LRU eviction of the oldest slot when a 5th distinct signature arrives.
+  {
+    dc::RecentResolveSigSet s;
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 1u));  // slot 0: f=1
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_b, 2u));   // slot 1: f=2
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_c, 3u));   // slot 2: f=3
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_d, 4u));   // slot 3: f=4
+    // Touch sig_color_a at frame 5 -> sig_color_b (last_frame=2) is now LRU!
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 5u));
+    // 5th distinct signature arrives at frame 6 -> MUST evict sig_color_b (f=2)!
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_e, 6u));
+    // Remaining 4 resident signatures (a, c, d, e) MUST all hit without reseed.
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 7u));
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_c, 7u));
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_d, 7u));
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_e, 7u));
+    // Evicted sig_color_b returning at frame 8 MUST miss and force reseed!
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_b, 8u));
+  }
+
+  // End-to-end UMA IssueCopy() model mirroring the exact single-call flow.
   struct UmaUnreadModel {
     std::unordered_map<uint64_t, uint64_t> last_write;
-    std::unordered_map<uint64_t, uint32_t> last_sig;
-    std::unordered_map<uint64_t, uint64_t> last_write_frame;
+    std::unordered_map<uint64_t, dc::RecentResolveSigSet> recent_sigs;
     std::unordered_set<uint64_t> watched_keys;
     uint32_t sync_seeds = 0;
     uint32_t unread_skips = 0;
@@ -690,28 +830,19 @@ void TestDepthToColorTransitionAndStaleFrameGap() {
       const uint64_t key = (uint64_t(addr) << 32) | len;
       const auto lw_it = last_write.find(key);
       const uint64_t prev_write = lw_it != last_write.end() ? lw_it->second : 0;
-      const auto sig_it = last_sig.find(key);
-      const auto wf_it = last_write_frame.find(key);
-      const bool force_reseed = dc::ShouldForceResolveReseed(
-          sig_it != last_sig.end(),
-          sig_it != last_sig.end() ? sig_it->second : 0u, sig,
-          wf_it != last_write_frame.end(),
-          wf_it != last_write_frame.end() ? wf_it->second : 0u, frame);
+      const bool force_reseed =
+          recent_sigs[key].RecordAndShouldReseed(sig, frame);
       if (len >= kReadWatchMinBytes) {
         const bool first_watched = watched_keys.insert(key).second;
         if (!first_watched && !force_reseed && prev_write && !any_page_read) {
           ++unread_skips;
           last_write[key] = submission;
-          last_sig[key] = sig;
-          last_write_frame[key] = frame;
           return Outcome::kUnreadSkip;
         }
       }
       if (!prev_write || force_reseed) {
         ++sync_seeds;
         last_write[key] = submission;
-        last_sig[key] = sig;
-        last_write_frame[key] = frame;
         return Outcome::kSyncSeed;
       }
       ++async_enqueues;
@@ -719,75 +850,101 @@ void TestDepthToColorTransitionAndStaleFrameGap() {
         signal_submission = std::max(signal_submission, submission);
       }
       last_write[key] = submission;
-      last_sig[key] = sig;
-      last_write_frame[key] = frame;
       return Outcome::kAsyncEnqueue;
     }
   };
 
-  UmaUnreadModel model;
-  constexpr uint32_t kScratchAddr = 0x17000000u;
-  constexpr uint32_t kScratchLen = 4u * 1024u * 1024u;  // 1024x1024 32bpp
+  // FIFA 19 (#163) UMA end-to-end: depth -> color A -> color B all force sync
+  // seed on a reused scratch buffer, then steady-state unread skips resume.
+  {
+    UmaUnreadModel fifa;
+    constexpr uint32_t kScratchAddr = 0x17000000u;
+    constexpr uint32_t kScratchLen = 4u * 1024u * 1024u;  // 1024x1024 32bpp
 
-  // 1. First resolve: depth 1024x1024 -> sync seed, unread watch armed.
-  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_depth, 1u, 10u,
-                            false) == UmaUnreadModel::Outcome::kSyncSeed);
-  W7_3F_CHECK(model.signal_submission == 0u);
+    // First resolve: depth 1024x1024 -> sync seed, unread watch armed.
+    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_depth_a, 1u, 10u,
+                             false) == UmaUnreadModel::Outcome::kSyncSeed);
+    W7_3F_CHECK(fifa.signal_submission == 0u);
 
-  // 2. Repeated depth resolves on frames 2..20 (delta=1): MUST skip as unread
-  //    every single frame (0 regression for GPU-only shadow maps / HDR RTs).
-  for (uint64_t f = 2u; f <= 20u; ++f) {
-    W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_depth, f,
-                              10u + f, false) ==
-                UmaUnreadModel::Outcome::kUnreadSkip);
+    // Repeated depth resolves on frames 2..20 -> unread skip every frame.
+    for (uint64_t f = 2u; f <= 20u; ++f) {
+      W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_depth_a, f,
+                               10u + f, false) ==
+                  UmaUnreadModel::Outcome::kUnreadSkip);
+    }
+    W7_3F_CHECK(fifa.unread_skips == 19u);
+
+    // Depth -> Color A stadium lightmap on frame 21 -> MUST sync seed!
+    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_a, 21u, 40u,
+                             false) == UmaUnreadModel::Outcome::kSyncSeed);
+    W7_3F_CHECK(fifa.sync_seeds == 2u);
+
+    // Color A -> Color B (distinct RB_COPY_DEST_INFO format in < 16 frames)
+    // on frame 22 -> MUST ALSO sync seed!
+    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 22u, 41u,
+                             false) == UmaUnreadModel::Outcome::kSyncSeed);
+    W7_3F_CHECK(fifa.sync_seeds == 3u);
+
+    // Stale frame gap >= 16 frames on same signature (frame 22 -> frame 38):
+    // MUST force sync re-seed once, then frame 39 returns to unread skip.
+    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 38u, 60u,
+                             false) == UmaUnreadModel::Outcome::kSyncSeed);
+    W7_3F_CHECK(fifa.sync_seeds == 4u);
+    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 39u, 61u,
+                             false) == UmaUnreadModel::Outcome::kUnreadSkip);
+
+    // Small unwatched GPU-only resolve (< 256 KB, any_page_read=false) enqueues
+    // async UMA readback WITHOUT arming signal_submission (0 held signals!).
+    constexpr uint32_t kSmallAddr = 0x18000000u;
+    constexpr uint32_t kSmallLen = 64u * 1024u;
+    W7_3F_CHECK(fifa.Resolve(kSmallAddr, kSmallLen, sig_color_a, 39u, 62u,
+                             false) == UmaUnreadModel::Outcome::kSyncSeed);
+    W7_3F_CHECK(fifa.Resolve(kSmallAddr, kSmallLen, sig_color_a, 40u, 63u,
+                             false) == UmaUnreadModel::Outcome::kAsyncEnqueue);
+    W7_3F_CHECK(fifa.signal_submission == 0u);
+
+    // Once CPU reads the range (any_page_read=true), subsequent resolves with
+    // same sig enqueue async UMA readback and arm signal_submission.
+    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 40u, 64u,
+                             true) == UmaUnreadModel::Outcome::kAsyncEnqueue);
+    W7_3F_CHECK(fifa.signal_submission == 64u);
   }
-  W7_3F_CHECK(model.unread_skips == 19u);
-  W7_3F_CHECK(model.signal_submission == 0u);
 
-  // 3. Same scratch buffer reused for color 1024x1024 stadium lightmap on
-  //    frame 21 -> depth->color sig_changed MUST force sync seed!
-  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 21u, 40u,
-                            false) == UmaUnreadModel::Outcome::kSyncSeed);
-  W7_3F_CHECK(model.sync_seeds == 2u);
-  W7_3F_CHECK(model.signal_submission == 0u);
+  // Forza Horizon UMA end-to-end: 4 recurring signatures (depth + 3 color
+  // formats) ping-ponging every frame on the same scratch range -> 4 one-time
+  // warmup seeds on frame 1, then strictly 0 sync reseeds/frame!
+  {
+    UmaUnreadModel forza;
+    constexpr uint32_t kForzaAddr = 0x16000000u;
+    constexpr uint32_t kForzaLen = 2u * 1024u * 1024u;
+    uint64_t sub = 1u;
 
-  // 4. Color->color with DIFFERENT copy_dest_info (Forza Horizon ping-pong) on
-  //    frame 22 (still unread) -> MUST skip cleanly as unread (0 false reseeds).
-  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color_alt, 22u, 41u,
-                            false) == UmaUnreadModel::Outcome::kUnreadSkip);
-  W7_3F_CHECK(model.sync_seeds == 2u);
+    // Frame 1: initial warmup for each of the 4 distinct recurring signatures.
+    W7_3F_CHECK(forza.Resolve(kForzaAddr, kForzaLen, sig_depth_a, 1u, sub++,
+                              false) == UmaUnreadModel::Outcome::kSyncSeed);
+    W7_3F_CHECK(forza.Resolve(kForzaAddr, kForzaLen, sig_color_a, 1u, sub++,
+                              false) == UmaUnreadModel::Outcome::kSyncSeed);
+    W7_3F_CHECK(forza.Resolve(kForzaAddr, kForzaLen, sig_color_b, 1u, sub++,
+                              false) == UmaUnreadModel::Outcome::kSyncSeed);
+    W7_3F_CHECK(forza.Resolve(kForzaAddr, kForzaLen, sig_color_c, 1u, sub++,
+                              false) == UmaUnreadModel::Outcome::kSyncSeed);
+    W7_3F_CHECK(forza.sync_seeds == 4u);
 
-  // 5. Color->depth transition on frame 23 -> MUST force sync seed, then back
-  //    to color on frame 24 -> MUST force sync seed.
-  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_depth, 23u, 42u,
-                            false) == UmaUnreadModel::Outcome::kSyncSeed);
-  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 24u, 43u,
-                            false) == UmaUnreadModel::Outcome::kSyncSeed);
-  W7_3F_CHECK(model.sync_seeds == 4u);
-
-  // 6. Stale frame gap >= 16 frames (frame 24 -> frame 40): MUST force sync
-  //    re-seed once, then frame 41 returns to unread skip.
-  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 40u, 60u,
-                            false) == UmaUnreadModel::Outcome::kSyncSeed);
-  W7_3F_CHECK(model.sync_seeds == 5u);
-  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 41u, 61u,
-                            false) == UmaUnreadModel::Outcome::kUnreadSkip);
-
-  // 7. Small unwatched GPU-only resolve (< 256 KB, any_page_read=false) enqueues
-  //    async UMA readback WITHOUT arming signal_submission (0 held signals!).
-  constexpr uint32_t kSmallAddr = 0x18000000u;
-  constexpr uint32_t kSmallLen = 64u * 1024u;
-  W7_3F_CHECK(model.Resolve(kSmallAddr, kSmallLen, sig_color, 41u, 62u,
-                            false) == UmaUnreadModel::Outcome::kSyncSeed);
-  W7_3F_CHECK(model.Resolve(kSmallAddr, kSmallLen, sig_color, 42u, 63u,
-                            false) == UmaUnreadModel::Outcome::kAsyncEnqueue);
-  W7_3F_CHECK(model.signal_submission == 0u);
-
-  // 8. Once CPU reads the range (any_page_read=true), subsequent resolves with
-  //    same sig enqueue async UMA readback and arm signal_submission.
-  W7_3F_CHECK(model.Resolve(kScratchAddr, kScratchLen, sig_color, 42u, 64u,
-                            true) == UmaUnreadModel::Outcome::kAsyncEnqueue);
-  W7_3F_CHECK(model.signal_submission == 64u);
+    // Frames 2..60: 0 sync reseeds/frame (uma_first == 0.0/fr)!
+    for (uint64_t f = 2u; f <= 60u; ++f) {
+      W7_3F_CHECK(forza.Resolve(kForzaAddr, kForzaLen, sig_depth_a, f, sub++,
+                                false) == UmaUnreadModel::Outcome::kUnreadSkip);
+      W7_3F_CHECK(forza.Resolve(kForzaAddr, kForzaLen, sig_color_a, f, sub++,
+                                false) == UmaUnreadModel::Outcome::kUnreadSkip);
+      W7_3F_CHECK(forza.Resolve(kForzaAddr, kForzaLen, sig_color_b, f, sub++,
+                                false) == UmaUnreadModel::Outcome::kUnreadSkip);
+      W7_3F_CHECK(forza.Resolve(kForzaAddr, kForzaLen, sig_color_c, f, sub++,
+                                false) == UmaUnreadModel::Outcome::kUnreadSkip);
+    }
+    W7_3F_CHECK(forza.sync_seeds == 4u);
+    W7_3F_CHECK(forza.unread_skips == 59u * 4u);
+    W7_3F_CHECK(forza.signal_submission == 0u);
+  }
 }
 
 // ============================================================================

@@ -1611,13 +1611,22 @@ void VulkanCommandProcessor::PrepareForWait() {
 }
 
 void VulkanCommandProcessor::PollCompletedSubmission() {
-  // Strict ZPD can skip unnecessary work here that can wait for the next full
-  // CheckSubmissionCompletionAndDeviceLoss and it's not needed for retirement.
+  // Strict ZPD and held guest signals require an actual non-blocking fence
+  // poll (UpdateCompletedSubmission -> PollPendingFences). Await-based helpers
+  // early-return when completed >= awaited without probing any fence, which
+  // would starve held guest signals until PerformHeldSignals' 1s kMaxHold.
   if (device_lost_) {
     return;
   }
-  completion_timeline_.AwaitSubmissionAndUpdateCompleted(
-      GetCompletedSubmission());
+  completion_timeline_.UpdateCompletedSubmission();
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  if ((vulkan_device && vulkan_device->IsLost()) ||
+      completion_timeline_.HasWorkerSubmitError()) {
+    LogRecentSubmissions("poll-completed");
+    device_lost_ = true;
+    graphics_system_->OnHostGpuLossFromAnyThread(true);
+    return;
+  }
   DrainCompletedUmaReadbacks(GetCompletedSubmission());
   PumpQueryResolves();
 }
@@ -10887,9 +10896,10 @@ bool VulkanCommandProcessor::IssueCopy() {
       // DecideResolveHostCopy already handled kFast/kAll). If a prior CPU write
       // cleared notify_on_read, TryArmResolveReadWatch re-arms and returns
       // rearmed=true so this resolve still seeds guest RAM asynchronously.
-      // Aspect/format transitions (e.g. depth D24S8 -> color A8R8G8B8 on a
-      // reused scratch buffer) and stale cross-scene reuse (>= 16 frames) set
-      // force_reseed so unread skipping never leaves stale bytes in guest RAM.
+      // Aspect transitions (depth <-> color, e.g. depth D24S8 -> color
+      // A8R8G8B8 on a reused scratch buffer) and stale cross-scene reuse
+      // (>= 16 frames) set force_reseed so unread skipping never leaves stale
+      // bytes in guest RAM.
       if (!mapped_sync_readback && cvars::readback_resolve_uma_read_watch &&
           written_length >=
               uint32_t(std::max(
@@ -10990,8 +11000,13 @@ bool VulkanCommandProcessor::IssueCopy() {
       pending_uma_readbacks_.EnqueueOrUpdate(
           resolve_key, written_address, written_length, resolve_submission);
       uma_readbacks_in_submission_ = true;
-      uma_readback_signal_submission_ =
-          std::max(uma_readback_signal_submission_, resolve_submission);
+      // Only hold guest signals for resolves the CPU has actually been
+      // observed reading; GPU-only resolves (e.g. < 256 KB unwatched targets)
+      // must never stall guest fences or trigger vkGetFenceStatus polling.
+      if (AnyResolvePageRead(written_address, written_length)) {
+        uma_readback_signal_submission_ =
+            std::max(uma_readback_signal_submission_, resolve_submission);
+      }
       uma_readback_last_write_[resolve_key] = resolve_submission;
       uma_readback_last_sig_[resolve_key] = resolve_sig;
       uma_readback_last_write_frame_[resolve_key] = frame_current_;

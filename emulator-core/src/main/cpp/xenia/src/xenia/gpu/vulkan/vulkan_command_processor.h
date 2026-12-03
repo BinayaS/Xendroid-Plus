@@ -685,14 +685,14 @@ class PendingUmaReadbackQueue {
   std::unordered_map<uint64_t, Entry> entries_;
 };
 
-// Encodes resolve aspect (depth: copy_src_select >= 4 vs color: < 4) and
-// RB_COPY_DEST_INFO format/endian/swap bits so reusing a scratch guest buffer
-// across depth->color or format transitions invalidates unread-skip caching
-// (#163, FIFA 19 stadium lightmap baking).
+// Encodes resolve aspect strictly (depth: copy_src_select >= 4 vs color: < 4)
+// so reusing a scratch guest buffer across depth<->color transitions
+// invalidates unread-skip caching (#163, FIFA 19 stadium lightmap baking)
+// without causing false per-frame synchronous reseeds on color->color
+// RB_COPY_DEST_INFO format/endian ping-pong (Forza Horizon).
 inline uint32_t MakeResolveSignature(uint32_t copy_src_select,
-                                     uint32_t copy_dest_info_value) {
-  return (uint32_t(copy_src_select >= 4u ? 1u : 0u) << 31) |
-         (copy_dest_info_value & 0x7FFFFFFFu);
+                                     uint32_t /*copy_dest_info_value*/) {
+  return uint32_t(copy_src_select >= 4u ? 1u : 0u);
 }
 
 constexpr uint64_t kUmaReadbackStaleFrameGap = 16u;

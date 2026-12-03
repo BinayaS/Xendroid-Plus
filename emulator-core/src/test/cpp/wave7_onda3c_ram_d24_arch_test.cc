@@ -265,6 +265,13 @@ void TestOpaqueFdSourceContracts(const fs::path& repo_root) {
 // Task 3C.2: Clean-Room Shader-Less D24S8 Precision Probe Tests
 // ============================================================================
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+float AddFloatNoContract(float a, float b) {
+  return a + b;
+}
+
 void TestD24S8ProbeValuesAndReadback() {
   namespace vk = xe::gpu::vulkan;
 
@@ -339,18 +346,73 @@ void TestD24S8ProbeValuesAndReadback() {
   W7_3C_CHECK(!vk::EvaluateD24S8ProbeReadback(expected, 7u, &mismatch));
 
   // Exhaustive 2^24 (16,777,216) bit-exactness verification for D32_SFLOAT
-  // transfer encoding OpFDiv(OpConvertUToF(d), float(0xFFFFFF)) paired with
-  // GLSLstd450RoundEven(host_depth32 * float(0xFFFFFF)).
+  // transfer encoding using the power-of-2 two-term split:
+  //   hi = float(d) * (1.0f / 16777216.0f)
+  //   lo = float(d) * (1.0f / (16777216.0f * 16777215.0f))
+  //   depth_norm = hi + lo   (immune to Mesa nir_opt_algebraic fdiv->fmul)
+  // paired with GLSLstd450RoundEven(host_depth32 * float(0xFFFFFF)).
+  // Verify BOTH non-FMA (hi + lo) AND FMA (std::fma) modes have gt==0 && lt==0.
   const int prev_round = std::fegetround();
   std::fesetround(FE_TONEAREST);
-  constexpr float kMax24 = static_cast<float>(0xFFFFFFu);
-  uint32_t fdiv_errors = 0;
+  constexpr float kMax24 = 16777215.0f;
+  constexpr float kInvPow24 = 1.0f / 16777216.0f;
+  constexpr float kInvSplitLo = 1.0f / (16777216.0f * 16777215.0f);
+  constexpr float kNirFoldedRecip = 1.0f / 16777215.0f;
+  uint32_t split_gt = 0;
+  uint32_t split_lt = 0;
+  uint32_t fma_lo_gt = 0;
+  uint32_t fma_lo_lt = 0;
+  uint32_t fma_hi_gt = 0;
+  uint32_t fma_hi_lt = 0;
+  uint32_t nir_fold_gt = 0;
+  uint32_t nir_fold_lt = 0;
   for (uint32_t d = 0; d <= 0xFFFFFFu; ++d) {
-    const float f = static_cast<float>(d) / kMax24;
-    const uint32_t back =
-        static_cast<uint32_t>(std::nearbyintf(f * kMax24));
-    if (back != d) {
-      ++fdiv_errors;
+    const float df = static_cast<float>(d);
+    const float hi = df * kInvPow24;
+    const float lo = df * kInvSplitLo;
+
+    const float f_split = AddFloatNoContract(hi, lo);
+    const uint32_t back_split =
+        static_cast<uint32_t>(std::nearbyintf(f_split * kMax24));
+    if (back_split > d) {
+      ++split_gt;
+    } else if (back_split < d) {
+      ++split_lt;
+    }
+
+    const float f_fma_lo = std::fma(df, kInvSplitLo, hi);
+    const uint32_t back_fma_lo =
+        static_cast<uint32_t>(std::nearbyintf(f_fma_lo * kMax24));
+    if (back_fma_lo > d) {
+      ++fma_lo_gt;
+    } else if (back_fma_lo < d) {
+      ++fma_lo_lt;
+    }
+
+    const float f_fma_hi = std::fma(df, kInvPow24, lo);
+    const uint32_t back_fma_hi =
+        static_cast<uint32_t>(std::nearbyintf(f_fma_hi * kMax24));
+    if (back_fma_hi > d) {
+      ++fma_hi_gt;
+    } else if (back_fma_hi < d) {
+      ++fma_hi_lt;
+    }
+
+    // Contrast: Mesa nir_opt_algebraic fdiv(d, 0xFFFFFF) -> fmul(d, 1/0xFFFFFF)
+    // rounds all 5,242,879 odd values in [0x600001, 0xFFFFFE] up to d + 1.
+    const float f_nir = df * kNirFoldedRecip;
+    const uint32_t back_nir =
+        static_cast<uint32_t>(std::nearbyintf(f_nir * kMax24));
+    if (back_nir > d) {
+      ++nir_fold_gt;
+    } else if (back_nir < d) {
+      ++nir_fold_lt;
+    }
+
+    if (d == 0u) {
+      W7_3C_CHECK(f_split == 0.0f && f_fma_lo == 0.0f && f_fma_hi == 0.0f);
+    } else if (d == 0xFFFFFFu) {
+      W7_3C_CHECK(f_split == 1.0f && f_fma_lo == 1.0f && f_fma_hi == 1.0f);
     }
   }
   // Contrast: legacy (d + (d >> 23)) / 2^24 fails on odd values in
@@ -361,7 +423,10 @@ void TestD24S8ProbeValuesAndReadback() {
   const uint32_t legacy_back =
       static_cast<uint32_t>(std::nearbyintf(legacy_f * kMax24));
   std::fesetround(prev_round);
-  W7_3C_CHECK(fdiv_errors == 0u);
+  W7_3C_CHECK(split_gt == 0u && split_lt == 0u);
+  W7_3C_CHECK(fma_lo_gt == 0u && fma_lo_lt == 0u);
+  W7_3C_CHECK(fma_hi_gt == 0u && fma_hi_lt == 0u);
+  W7_3C_CHECK(nir_fold_gt == 5242879u && nir_fold_lt == 0u);
   W7_3C_CHECK(legacy_back == 0x400000u);
 }
 
@@ -398,12 +463,31 @@ void TestD24S8ProbeSourceContracts(const fs::path& repo_root) {
               std::string::npos);
   W7_3C_CHECK(rtc_text.find("RunD24S8PrecisionProbe") != std::string::npos);
 
-  // D32_SFLOAT fallback transfer shader uses exact OpFDiv(OpConvertUToF, 0xFFFFFF).
-  const auto fdiv_guard =
+  // D32_SFLOAT fallback transfer shader uses the NIR-fold-proof power-of-2
+  // two-term split (16777216.0f & 16777215.0f) decorated with
+  // DecorationNoContraction (and NO OpFDiv vulnerable to nir_opt_algebraic).
+  const auto split_guard =
       rtc_text.find("if (!depth_unorm24_vulkan_format_supported()) {");
-  W7_3C_CHECK(fdiv_guard != std::string::npos);
-  const auto fdiv_op = rtc_text.find("spv::OpFDiv, type_float,", fdiv_guard);
-  W7_3C_CHECK(fdiv_op != std::string::npos && fdiv_op < fdiv_guard + 800);
+  W7_3C_CHECK(split_guard != std::string::npos);
+  const auto split_else = rtc_text.find("} else {", split_guard);
+  W7_3C_CHECK(split_else != std::string::npos && split_else < split_guard + 2400);
+  const std::string split_branch =
+      rtc_text.substr(split_guard, split_else - split_guard);
+  W7_3C_CHECK(split_branch.find("16777216.0f") != std::string::npos);
+  W7_3C_CHECK(split_branch.find("16777215.0f") != std::string::npos);
+  W7_3C_CHECK(split_branch.find("spv::OpFMul") != std::string::npos);
+  W7_3C_CHECK(split_branch.find("spv::OpFAdd") != std::string::npos);
+  // Count DecorationNoContraction decorations (hi, lo, and guest_depth32).
+  size_t nocontract_count = 0;
+  size_t nc_pos = 0;
+  while ((nc_pos = split_branch.find("spv::DecorationNoContraction", nc_pos)) !=
+         std::string::npos) {
+    ++nocontract_count;
+    nc_pos += 1;
+  }
+  W7_3C_CHECK(nocontract_count >= 3u);
+  // No OpFDiv instruction (avoid Mesa nir_opt_algebraic fdiv->fmul folding).
+  W7_3C_CHECK(split_branch.find("spv::OpFDiv") == std::string::npos);
 
   // Bonus fix: host_depth_source_pixel_{x,y}_int must scale by
   // key.host_depth_source_msaa_samples, not key.source_msaa_samples.

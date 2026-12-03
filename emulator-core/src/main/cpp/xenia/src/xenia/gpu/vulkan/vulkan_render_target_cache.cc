@@ -10092,16 +10092,30 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
           switch (dest_depth_format) {
             case xenos::DepthRenderTargetFormat::kD24S8: {
               if (!depth_unorm24_vulkan_format_supported()) {
-                // Backing format is VK_FORMAT_D32_SFLOAT_S8_UINT: IEEE-754
-                // division float(guest_depth24) / float(0xFFFFFF) is 100%
-                // bit-exact across all 16,777,216 24-bit values under
-                // RoundEven(host_depth32 * float(0xFFFFFF)), eliminating the
-                // 2,097,152 odd-value -1 errors of (d + (d >> 23)) / 2^24.
-                guest_depth32 = builder.createBinOp(
-                    spv::OpFDiv, type_float,
-                    builder.createUnaryOp(spv::OpConvertUToF, type_float,
-                                          guest_depth24),
-                    builder.makeFloatConstant(float(0xFFFFFF)));
+                // Backing format is VK_FORMAT_D32_SFLOAT_S8_UINT: Mesa NIR's
+                // nir_opt_algebraic folds OpFDiv(d, float(0xFFFFFF)) into
+                // OpFMul(d, 1.0f / float(0xFFFFFF)), rounding 5,242,879 odd
+                // values in [0x600001, 0xFFFFFE] up by +1 under
+                // RoundEven(h * 0xFFFFFF) (Fable II y < 144 dithered seam).
+                // Use an exact power-of-2 two-term split with NoContraction on
+                // both products and the sum so neither fdiv folding nor
+                // algebraic reassociation can occur (bit-exact across all
+                // 16,777,216 values in both hi + lo and FMA modes).
+                const spv::Id guest_depth_float = builder.createUnaryOp(
+                    spv::OpConvertUToF, type_float, guest_depth24);
+                const spv::Id hi = builder.createBinOp(
+                    spv::OpFMul, type_float, guest_depth_float,
+                    builder.makeFloatConstant(1.0f / 16777216.0f));
+                const spv::Id lo = builder.createBinOp(
+                    spv::OpFMul, type_float, guest_depth_float,
+                    builder.makeFloatConstant(1.0f /
+                                              (16777216.0f * 16777215.0f)));
+                builder.addDecoration(hi, spv::DecorationNoContraction);
+                builder.addDecoration(lo, spv::DecorationNoContraction);
+                guest_depth32 =
+                    builder.createBinOp(spv::OpFAdd, type_float, hi, lo);
+                builder.addDecoration(guest_depth32,
+                                      spv::DecorationNoContraction);
               } else {
                 // Multiplying by 1.0 / 0xFFFFFF produces an incorrect result
                 // (for 0xC00000, for instance - which is 2_10_10_10 clear to

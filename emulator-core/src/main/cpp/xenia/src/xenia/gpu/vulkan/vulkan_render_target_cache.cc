@@ -9921,23 +9921,25 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
                 spv::OpBitcast, type_int,
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
-                    builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(
-                                            dest_tile_width_samples >>
-                                            uint32_t(key.source_msaa_samples >=
-                                                     xenos::MsaaSamples::k4X)),
-                                        host_depth_source_tile_index_x),
+                    builder.createBinOp(
+                        spv::OpIMul, type_uint,
+                        builder.makeUintConstant(
+                            dest_tile_width_samples >>
+                            uint32_t(key.host_depth_source_msaa_samples >=
+                                     xenos::MsaaSamples::k4X)),
+                        host_depth_source_tile_index_x),
                     host_depth_source_tile_pixel_x));
             spv::Id host_depth_source_pixel_y_int = builder.createUnaryOp(
                 spv::OpBitcast, type_int,
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
-                    builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(
-                                            dest_tile_height_samples >>
-                                            uint32_t(key.source_msaa_samples >=
-                                                     xenos::MsaaSamples::k2X)),
-                                        host_depth_source_tile_index_y),
+                    builder.createBinOp(
+                        spv::OpIMul, type_uint,
+                        builder.makeUintConstant(
+                            dest_tile_height_samples >>
+                            uint32_t(key.host_depth_source_msaa_samples >=
+                                     xenos::MsaaSamples::k2X)),
+                        host_depth_source_tile_index_y),
                     host_depth_source_tile_pixel_y));
             // Load the host depth source.
             spv::Builder::TextureParameters
@@ -10089,22 +10091,36 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
           spv::Id guest_depth32 = spv::NoResult;
           switch (dest_depth_format) {
             case xenos::DepthRenderTargetFormat::kD24S8: {
-              // Multiplying by 1.0 / 0xFFFFFF produces an incorrect result (for
-              // 0xC00000, for instance - which is 2_10_10_10 clear to 0001) -
-              // rescale from 0...0xFFFFFF to 0...0x1000000 doing what true
-              // float division followed by multiplication does (on x86-64 MSVC
-              // with default SSE rounding) - values starting from 0x800000
-              // become bigger by 1; then accurately bias the result's exponent.
-              guest_depth32 = builder.createBinOp(
-                  spv::OpFMul, type_float,
-                  builder.createUnaryOp(
-                      spv::OpConvertUToF, type_float,
-                      builder.createBinOp(
-                          spv::OpIAdd, type_uint, guest_depth24,
-                          builder.createBinOp(spv::OpShiftRightLogical,
-                                              type_uint, guest_depth24,
-                                              builder.makeUintConstant(23)))),
-                  builder.makeFloatConstant(1.0f / float(1 << 24)));
+              if (!depth_unorm24_vulkan_format_supported()) {
+                // Backing format is VK_FORMAT_D32_SFLOAT_S8_UINT: IEEE-754
+                // division float(guest_depth24) / float(0xFFFFFF) is 100%
+                // bit-exact across all 16,777,216 24-bit values under
+                // RoundEven(host_depth32 * float(0xFFFFFF)), eliminating the
+                // 2,097,152 odd-value -1 errors of (d + (d >> 23)) / 2^24.
+                guest_depth32 = builder.createBinOp(
+                    spv::OpFDiv, type_float,
+                    builder.createUnaryOp(spv::OpConvertUToF, type_float,
+                                          guest_depth24),
+                    builder.makeFloatConstant(float(0xFFFFFF)));
+              } else {
+                // Multiplying by 1.0 / 0xFFFFFF produces an incorrect result
+                // (for 0xC00000, for instance - which is 2_10_10_10 clear to
+                // 0001) - rescale from 0...0xFFFFFF to 0...0x1000000 doing what
+                // true float division followed by multiplication does (on
+                // x86-64 MSVC with default SSE rounding) - values starting from
+                // 0x800000 become bigger by 1; then accurately bias the
+                // result's exponent.
+                guest_depth32 = builder.createBinOp(
+                    spv::OpFMul, type_float,
+                    builder.createUnaryOp(
+                        spv::OpConvertUToF, type_float,
+                        builder.createBinOp(
+                            spv::OpIAdd, type_uint, guest_depth24,
+                            builder.createBinOp(spv::OpShiftRightLogical,
+                                                type_uint, guest_depth24,
+                                                builder.makeUintConstant(23)))),
+                    builder.makeFloatConstant(1.0f / float(1 << 24)));
+              }
             } break;
             case xenos::DepthRenderTargetFormat::kD24FS8: {
               guest_depth32 = SpirvShaderTranslator::Depth20e4To32(

@@ -311,6 +311,49 @@ inline bool ShouldEvictTextureForMemoryBudget(
   return (tex_last_usage_time_ms + soft_lifetime_ms) <= current_time_ms;
 }
 
+// -----------------------------------------------------------------------------
+// 6. MSAA float24 sample-rate shading & conservative DepthLess guards.
+// -----------------------------------------------------------------------------
+
+// Determines whether a Vulkan graphics pipeline must enable per-sample shading
+// (sampleShadingEnable = VK_TRUE, minSampleShading = 1.0f). Required whenever
+// an MSAA non-FSI pipeline converts raster depth to float24 in the fragment
+// shader (either a guest PS in kFloat24* mode that does not write oDepth and
+// is not drawing samples as pixels, or the float24_{truncate,round} substitute
+// depth-only fragment shader).
+inline bool ShouldEnableSampleRateShading(
+    bool edram_fragment_shader_interlock, bool host_msaa_multisampled,
+    bool sample_rate_shading_supported, bool has_fragment_shader_override,
+    bool has_pixel_shader, bool ps_writes_float24, bool draw_samples_as_pixels,
+    bool ps_writes_depth, bool is_float24_substitute_fs) {
+  if (edram_fragment_shader_interlock || !host_msaa_multisampled ||
+      !sample_rate_shading_supported || has_fragment_shader_override) {
+    return false;
+  }
+  if (has_pixel_shader) {
+    return ps_writes_float24 && !draw_samples_as_pixels && !ps_writes_depth;
+  }
+  return is_float24_substitute_fs;
+}
+
+// Conservative ExecutionModeDepthLess promises gl_FragDepth <= z_sample on
+// every sample. For kFloat24Truncating without guest oDepth or shader polygon
+// offset, that contract holds under MSAA iff sample-rate shading is guaranteed
+// (or host pixels correspond 1:1 to guest samples, where is_sample_rate is
+// false). Without sample-rate shading, pixel-center trunc(z_center) can exceed
+// z_sample on one sample and cause coarse Early-Z to drop surviving samples.
+inline bool ShouldEmitFloat24DepthLessMode(bool shader_writes_depth,
+                                           bool applying_polygon_offset,
+                                           bool is_float24_truncating,
+                                           bool is_sample_rate,
+                                           bool sample_rate_shading_supported) {
+  if (shader_writes_depth || applying_polygon_offset ||
+      !is_float24_truncating) {
+    return false;
+  }
+  return !is_sample_rate || sample_rate_shading_supported;
+}
+
 }  // namespace wave7_spirv
 }  // namespace gpu
 }  // namespace xe

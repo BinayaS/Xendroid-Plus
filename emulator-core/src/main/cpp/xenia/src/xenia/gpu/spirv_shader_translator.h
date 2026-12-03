@@ -551,6 +551,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // VK_KHR_fragment_shading_rate pipelineFragmentShadingRate for 2x2 coarse
     // shading on 4x-as-2x2 samples-as-pixels draws.
     bool samples_as_pixels_coarse = false;
+    // Vulkan 1.0 core sampleRateShading feature (BuiltIn::SampleId and
+    // VkPipelineMultisampleStateCreateInfo::sampleShadingEnable).
+    bool sample_rate_shading = false;
   };
 
   SpirvShaderTranslator(const Features& features,
@@ -1411,6 +1414,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id input_front_facing_;
   // PS, only when needed - int[1].
   spv::Id input_sample_mask_;
+  // PS, only when IsSampleRate() && features_.sample_rate_shading - int.
+  spv::Id input_sample_id_;
 
   // PS, barycentric coordinate inputs (when fragment_shader_barycentric is
   // enabled) - float3.

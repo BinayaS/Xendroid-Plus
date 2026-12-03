@@ -1565,6 +1565,12 @@ void SpirvShaderTranslator::CompleteFragmentShader_DSV_DepthTo24Bit() {
       DSV_IsApplyingPolygonOffset() && !shader_writes_depth;
   assert_true(shader_writes_depth || is_float24 || apply_polygon_offset);
 
+  if (input_sample_id_ != spv::NoResult) {
+    // Statically reference BuiltIn::SampleId in main() so Vulkan §15.2 sample
+    // shading activation is guaranteed even under VK_EXT_shader_object.
+    builder_->createLoad(input_sample_id_, spv::NoPrecision);
+  }
+
   // Source depth from guest oDepth, or from raster depth for float24 conversion
   // and the host RT decal path.
   spv::Id depth_value;

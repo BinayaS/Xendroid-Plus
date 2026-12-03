@@ -57,26 +57,36 @@ inline constexpr bool IsD24S8ProbeValueUnambiguous(uint32_t value) {
   return value <= 0x00FFFFFFu && D24S8ProbeRoundTripErrorUlp(value) < 0.4;
 }
 
-// Mathematically unambiguous 24-bit UNORM probe values (max eps = 0.03125 ULP
-// < 0.4; every neighbor >= 0.96875 ULP > 0.6 Vulkan §3.9.1.4 tolerance).
-// Replaces 0x800000 (+0.500000 ULP half-ULP tie) with 0xF80001 and 0x000100
-// with 0x000101 (257) while strictly rejecting D16, FP20, and 23-bit UNORM.
+// Critical 24-bit UNORM probe values.
+// Indices 0..4 and 6..7 are strictly unambiguous under Vulkan §3.9.1.4 (< 0.4
+// ULP) and reject D16, FP20, and 23-bit UNORM implementations.
+// Index 5 (0x800000) enforces Xenia's stricter bit-exact EDRAM aliasing
+// contract (kD24FS8 <-> kD24S8 round-trip): its IEEE-754 float32 quotient
+// float(0x800000) / float(0xFFFFFF) is strictly < 0.5 ULP from 0x800000
+// (0.49999994 ULP), so bit-exact round-to-nearest hardware preserves 0x800000,
+// whereas 4-bit fractional UNORM24 converters (e.g. Adreno 825) round all
+// 1,048,575 values in [0x800000, 0x8FFFFE] up by +1 (returning 0x800001) and
+// must fall back cleanly to VK_FORMAT_D32_SFLOAT_S8_UINT.
 inline constexpr uint32_t kD24S8ProbeValues[kD24S8ProbeValueCount] = {
     0x000001u, 0x000002u, 0x000101u, 0x3FFFFFu,
-    0x7FFFFFu, 0xF80001u, 0xFFFFFDu, 0xFFFFFEu,
+    0x7FFFFFu, 0x800000u, 0xFFFFFDu, 0xFFFFFEu,
 };
 
 static_assert(!IsD24S8ProbeValueUnambiguous(0x800000u),
-              "0x800000 is a +-0.5 ULP tie under Vulkan §3.9.1.4");
+              "0x800000 is within Vulkan §3.9.1.4 +-0.6 ULP window, testing "
+              "Xenia's stricter bit-exact [0x800000, 0x8FFFFE] contract");
+static_assert(kD24S8ProbeValues[5] >= 0x800000u &&
+                  kD24S8ProbeValues[5] <= 0x8FFFFEu &&
+                  D24S8ProbeRoundTripErrorUlp(kD24S8ProbeValues[5]) < 0.5,
+              "Index 5 must test bit-exact rounding in [0x800000, 0x8FFFFE]");
 static_assert(IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[0]) &&
                   IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[1]) &&
                   IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[2]) &&
                   IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[3]) &&
                   IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[4]) &&
-                  IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[5]) &&
                   IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[6]) &&
                   IsD24S8ProbeValueUnambiguous(kD24S8ProbeValues[7]),
-              "All D24S8 probe samples must be unambiguous (< 0.4 ULP)");
+              "Non-[0x800000, 0x8FFFFE] D24S8 probe samples must be < 0.4 ULP");
 
 inline constexpr float D24S8ProbeFloatForIndex(size_t i) {
   return i < kD24S8ProbeValueCount

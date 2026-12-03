@@ -31,6 +31,7 @@
 #include "xenia/memory.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/pipeline_util.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/registers.h"
@@ -3635,6 +3636,40 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       (description.alpha_to_coverage && cvars::host_alpha_to_coverage)
           ? VK_TRUE
           : VK_FALSE;
+  {
+    using DSM = SpirvShaderTranslator::Modification::DepthStencilMode;
+    bool ps_writes_f24 = false;
+    bool draw_samples_as_pixels = false;
+    bool ps_writes_depth = false;
+    if (creation_arguments.pixel_shader) {
+      SpirvShaderTranslator::Modification ps_mod(
+          description.pixel_shader_modification);
+      const DSM dsm = ps_mod.pixel.depth_stencil_mode;
+      ps_writes_f24 = dsm == DSM::kFloat24Truncating ||
+                      dsm == DSM::kFloat24TruncatingPolygonOffset ||
+                      dsm == DSM::kFloat24Rounding ||
+                      dsm == DSM::kFloat24RoundingPolygonOffset;
+      draw_samples_as_pixels =
+          !render_target_cache_.IsDrawResolutionScaled() &&
+          ps_mod.pixel.resolution_scale_native;
+      ps_writes_depth =
+          creation_arguments.pixel_shader->shader().writes_depth();
+    }
+    const bool is_float24_substitute_fs =
+        shader_stage_fragment.module == float24_truncate_fragment_shader_ ||
+        shader_stage_fragment.module == float24_round_fragment_shader_;
+    if (wave7_spirv::ShouldEnableSampleRateShading(
+            edram_fragment_shader_interlock,
+            host_msaa_samples != xenos::MsaaSamples::k1X,
+            vulkan_device->properties().sampleRateShading,
+            fragment_shader_override != VK_NULL_HANDLE,
+            creation_arguments.pixel_shader != nullptr, ps_writes_f24,
+            draw_samples_as_pixels, ps_writes_depth,
+            is_float24_substitute_fs)) {
+      multisample_state.sampleShadingEnable = VK_TRUE;
+      multisample_state.minSampleShading = 1.0f;
+    }
+  }
 
   VkPipelineDepthStencilStateCreateInfo depth_stencil_state = {};
   depth_stencil_state.sType =
@@ -4094,6 +4129,10 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                        sizeof(depth_stencil_state));
     XXH3_64bits_update(&hstate, &multisample_state.rasterizationSamples,
                        sizeof(multisample_state.rasterizationSamples));
+    XXH3_64bits_update(&hstate, &multisample_state.sampleShadingEnable,
+                       sizeof(multisample_state.sampleShadingEnable));
+    XXH3_64bits_update(&hstate, &multisample_state.minSampleShading,
+                       sizeof(multisample_state.minSampleShading));
     XXH3_64bits_update(&hstate, &multisample_state.alphaToCoverageEnable,
                        sizeof(multisample_state.alphaToCoverageEnable));
     XXH3_64bits_update(&hstate, &sample_mask, sizeof(sample_mask));
@@ -4130,6 +4169,10 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                            color_blend_state.attachmentCount);
     XXH3_64bits_update(&hstate, &multisample_state.rasterizationSamples,
                        sizeof(multisample_state.rasterizationSamples));
+    XXH3_64bits_update(&hstate, &multisample_state.sampleShadingEnable,
+                       sizeof(multisample_state.sampleShadingEnable));
+    XXH3_64bits_update(&hstate, &multisample_state.minSampleShading,
+                       sizeof(multisample_state.minSampleShading));
     XXH3_64bits_update(&hstate, &multisample_state.alphaToCoverageEnable,
                        sizeof(multisample_state.alphaToCoverageEnable));
     XXH3_64bits_update(&hstate, &sample_mask, sizeof(sample_mask));

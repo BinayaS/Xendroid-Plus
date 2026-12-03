@@ -153,19 +153,17 @@ void TestGameQuirksFixes(const std::filesystem::path& cpp_dir) {
   HOTFIX_CHECK(wwe15_pos != std::string::npos);
   HOTFIX_CHECK(wwe15_pos > wwe14_pos);
 
-  // Fable II (0x4D5307F1): preserves float24 depth quantization and adds
-  // readback_resolve="fast" + clear_memory_page_state=true synergy quirks.
+  // Fable II (0x4D5307F1): preserves float24 depth quantization while removing
+  // the palliative readback_resolve="fast" and clear_memory_page_state=true
+  // workarounds now that MSAA float24 sample-rate shading and D24S8 probe/OpFDiv
+  // root causes are fixed in the Vulkan backend.
   const auto fable2_depth_pos = content.find(
       "{0x4D5307F1, \"depth_float24_convert_in_pixel_shader\", true,");
-  const auto fable2_readback_pos =
-      content.find("{0x4D5307F1, \"readback_resolve\", \"fast\",");
-  const auto fable2_clear_pos =
-      content.find("{0x4D5307F1, \"clear_memory_page_state\", true,");
   HOTFIX_CHECK(fable2_depth_pos != std::string::npos);
-  HOTFIX_CHECK(fable2_readback_pos != std::string::npos);
-  HOTFIX_CHECK(fable2_clear_pos != std::string::npos);
-  HOTFIX_CHECK(fable2_readback_pos > fable2_depth_pos);
-  HOTFIX_CHECK(fable2_clear_pos > fable2_readback_pos);
+  HOTFIX_CHECK(content.find("{0x4D5307F1, \"readback_resolve\"") ==
+               std::string::npos);
+  HOTFIX_CHECK(content.find("{0x4D5307F1, \"clear_memory_page_state\"") ==
+               std::string::npos);
 }
 
 // Mirrors xe::cpu::Function::MarkUndefinedExternLogged() lock-free semantics.

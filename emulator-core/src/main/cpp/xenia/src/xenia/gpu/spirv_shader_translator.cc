@@ -372,7 +372,8 @@ SpirvShaderTranslator::Features::Features(bool all)
       fragment_shader_sample_interlock(all),
       demote_to_helper_invocation(all),
       fragment_shader_barycentric(all),
-      samples_as_pixels_coarse(all) {}
+      samples_as_pixels_coarse(all),
+      sample_rate_shading(all) {}
 
 bool SpirvShaderTranslator::IsDrawSamplesAsPixelsCoarse() const {
   return IsDrawSamplesAsPixels() && features_.samples_as_pixels_coarse &&
@@ -417,7 +418,8 @@ SpirvShaderTranslator::Features::Features(
       rewrite_scalar_select(vulkan_device->properties().maliRewriteScalarSelect),
       buffer_device_address(vulkan_device->properties().bufferDeviceAddress),
       samples_as_pixels_coarse(
-          vulkan_device->properties().pipelineFragmentShadingRate) {
+          vulkan_device->properties().pipelineFragmentShadingRate),
+      sample_rate_shading(vulkan_device->properties().sampleRateShading) {
   // Check for SPIR-V version override from CVAR.
   const std::string& override_version = cvars::spirv_version_override;
   if (override_version == "1.0") {
@@ -552,6 +554,7 @@ void SpirvShaderTranslator::Reset() {
   input_fragment_coordinates_ = spv::NoResult;
   input_front_facing_ = spv::NoResult;
   input_sample_mask_ = spv::NoResult;
+  input_sample_id_ = spv::NoResult;
   // Barycentric interpolation inputs.
   input_barycentric_coord_ = spv::NoResult;
   input_barycentric_coord_no_persp_ = spv::NoResult;
@@ -1616,10 +1619,14 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
       // Truncating float24 conversion of the rasterizer's own depth rounds
       // towards zero, so the output is always <= the original - announce that
       // to keep coarse early-Z culling possible. Matches SV_DepthLessEqual in
-      // the DXBC backend.
-      if (!current_shader().writes_depth() && !DSV_IsApplyingPolygonOffset() &&
-          GetSpirvShaderModification().pixel.depth_stencil_mode ==
-              Modification::DepthStencilMode::kFloat24Truncating) {
+      // the DXBC backend. Under MSAA, only emit DepthLess when per-sample
+      // shading is guaranteed; evaluating gl_FragCoord.z at pixel center can
+      // exceed a deeper sample's depth and cause early-Z to drop it.
+      if (wave7_spirv::ShouldEmitFloat24DepthLessMode(
+              current_shader().writes_depth(), DSV_IsApplyingPolygonOffset(),
+              GetSpirvShaderModification().pixel.depth_stencil_mode ==
+                  Modification::DepthStencilMode::kFloat24Truncating,
+              IsSampleRate(), features_.sample_rate_shading)) {
         builder_->addExecutionMode(function_main_, spv::ExecutionModeDepthLess);
       }
     }
@@ -4191,14 +4198,24 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
         spv::NoPrecision, spv::StorageClassInput, type_float4_, "gl_FragCoord");
     builder_->addDecoration(input_fragment_coordinates_, spv::DecorationBuiltIn,
                             static_cast<int>(spv::BuiltIn::FragCoord));
-    if (IsSampleRate()) {
-      // Per the Vulkan spec, a Sample-decorated fragment input forces
-      // per-sample shader invocation - no explicit sampleShadingEnable needed.
-      builder_->addCapability(spv::CapabilitySampleRateShading);
-      builder_->addDecoration(input_fragment_coordinates_,
-                              spv::DecorationSample);
-    }
     main_interface_.push_back(input_fragment_coordinates_);
+  }
+
+  // Sample ID input to guarantee true per-sample invocation (e.g. for MSAA
+  // in-PS float24 depth conversion). Never apply DecorationSample to
+  // BuiltIn::FragCoord, which is invalid on a system value and ignored by
+  // Mesa spirv_to_nir / Turnip. Combined with sampleShadingEnable in
+  // VulkanPipelineCache, declaring and statically reading BuiltIn::SampleId
+  // enforces sample-rate shading for both graphics pipelines and
+  // VK_EXT_shader_object.
+  if (IsSampleRate() && features_.sample_rate_shading) {
+    builder_->addCapability(spv::CapabilitySampleRateShading);
+    input_sample_id_ = builder_->createVariable(
+        spv::NoPrecision, spv::StorageClassInput, type_int_, "gl_SampleID");
+    builder_->addDecoration(input_sample_id_, spv::DecorationFlat);
+    builder_->addDecoration(input_sample_id_, spv::DecorationBuiltIn,
+                            static_cast<int>(spv::BuiltIn::SampleId));
+    main_interface_.push_back(input_sample_id_);
   }
 
   // Is front facing.

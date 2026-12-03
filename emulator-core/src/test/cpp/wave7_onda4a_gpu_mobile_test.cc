@@ -283,25 +283,33 @@ void TestD24S8ProbeUnambiguousMathAndRejection(const fs::path& xenia_src) {
   W7_4A_CHECK(vk::D24S8ProbeRoundTripErrorUlp(0x800000u) >= 0.49);
   W7_4A_CHECK(!vk::IsD24S8ProbeValueUnambiguous(0x01000000u));
 
-  // Verify the exact unambiguous 8-sample table.
+  // Verify the 8-sample table: 7 strictly unambiguous samples (< 0.4 ULP)
+  // plus 0x800000 at index 5 (< 0.5 ULP) to enforce Xenia's stricter bit-exact
+  // EDRAM aliasing contract across [0x800000, 0x8FFFFE] and reject 4-bit
+  // fractional UNORM24 converters (such as Adreno 825).
   const uint32_t expected[8] = {
       0x000001u, 0x000002u, 0x000101u, 0x3FFFFFu,
-      0x7FFFFFu, 0xF80001u, 0xFFFFFDu, 0xFFFFFEu,
+      0x7FFFFFu, 0x800000u, 0xFFFFFDu, 0xFFFFFEu,
   };
-  double max_err = 0.0;
+  double max_unambiguous_err = 0.0;
   for (size_t i = 0; i < vk::kD24S8ProbeValueCount; ++i) {
     W7_4A_CHECK(vk::kD24S8ProbeValues[i] == expected[i]);
-    W7_4A_CHECK(vk::IsD24S8ProbeValueUnambiguous(vk::kD24S8ProbeValues[i]));
     const double err =
         vk::D24S8ProbeRoundTripErrorUlp(vk::kD24S8ProbeValues[i]);
-    W7_4A_CHECK(err < 0.4);
-    if (err > max_err) {
-      max_err = err;
+    if (i == 5u) {
+      W7_4A_CHECK(!vk::IsD24S8ProbeValueUnambiguous(vk::kD24S8ProbeValues[i]));
+      W7_4A_CHECK(err < 0.5);
+    } else {
+      W7_4A_CHECK(vk::IsD24S8ProbeValueUnambiguous(vk::kD24S8ProbeValues[i]));
+      W7_4A_CHECK(err < 0.4);
+      if (err > max_unambiguous_err) {
+        max_unambiguous_err = err;
+      }
+      // Nearest neighbor v +- 1 must be > 0.6 ULP away (unique Vulkan result).
+      W7_4A_CHECK((1.0 - err) > 0.6);
     }
-    // Nearest neighbor v +- 1 must be > 0.6 ULP away (unique Vulkan result).
-    W7_4A_CHECK((1.0 - err) > 0.6);
   }
-  W7_4A_CHECK(max_err <= 0.032);
+  W7_4A_CHECK(max_unambiguous_err <= 0.032);
 
   // Exact readback passes.
   size_t mismatch = 999u;

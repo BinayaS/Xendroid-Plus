@@ -3,6 +3,7 @@
 // - Task 3C.1: Clean-Room OPAQUE_FD Guest RAM Zero-Copy PoC
 // - Task 3C.2: Clean-Room Shader-Less D24S8 Precision Probe
 // - Task 3C.3: Opt-In XENDROID_ARM64_MARCH=armv8.2-a & HWCAP_ATOMICS Guard
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -270,11 +271,20 @@ void TestD24S8ProbeValuesAndReadback() {
   W7_3C_CHECK(vk::kD24S8ProbeValueCount == 8u);
   const uint32_t expected[8] = {
       0x000001u, 0x000002u, 0x000101u, 0x3FFFFFu,
-      0x7FFFFFu, 0xF80001u, 0xFFFFFDu, 0xFFFFFEu,
+      0x7FFFFFu, 0x800000u, 0xFFFFFDu, 0xFFFFFEu,
   };
+  // Index 5 MUST lie in [0x800000, 0x8FFFFE] to catch 4-bit fractional
+  // float32->UNORM24 hardware (e.g. Adreno 825) that rounds all 1,048,575
+  // values in this band up by +1 ULP.
+  W7_3C_CHECK(vk::kD24S8ProbeValues[5] >= 0x800000u &&
+              vk::kD24S8ProbeValues[5] <= 0x8FFFFEu);
   for (size_t i = 0; i < 8u; ++i) {
     W7_3C_CHECK(vk::kD24S8ProbeValues[i] == expected[i]);
-    W7_3C_CHECK(vk::IsD24S8ProbeValueUnambiguous(expected[i]));
+    if (i == 5u) {
+      W7_3C_CHECK(vk::D24S8ProbeRoundTripErrorUlp(expected[i]) < 0.5);
+    } else {
+      W7_3C_CHECK(vk::IsD24S8ProbeValueUnambiguous(expected[i]));
+    }
     const float f = vk::D24S8ProbeFloatForIndex(i);
     W7_3C_CHECK(f > 0.0f && f < 1.0f);
     // Mathematical bijection in IEEE-754 float32 for 24-bit UNORM.
@@ -287,6 +297,23 @@ void TestD24S8ProbeValuesAndReadback() {
   // Exact match with clean zero upper 8 bits.
   size_t mismatch = 999u;
   W7_3C_CHECK(vk::EvaluateD24S8ProbeReadback(expected, 8u, &mismatch));
+
+  // Simulated Adreno 825 4-bit fractional float32->D24_UNORM converter:
+  //   u = floor(f * 2^24 - floor(16 * f) / 16 + 0.5)
+  // Exact outside [0x800000, 0x8FFFFE], but returns d + 1 inside it (0x800000
+  // -> 0x800001), which MUST fail the probe at index 5 so Adreno 825 falls back
+  // cleanly to VK_FORMAT_D32_SFLOAT_S8_UINT.
+  uint32_t adreno825_readback[8] = {};
+  for (size_t i = 0; i < 8u; ++i) {
+    const double f = static_cast<double>(vk::D24S8ProbeFloatForIndex(i));
+    const double scaled = f * 16777216.0 - std::floor(16.0 * f) / 16.0 + 0.5;
+    adreno825_readback[i] = static_cast<uint32_t>(std::floor(scaled));
+  }
+  W7_3C_CHECK(adreno825_readback[5] == 0x800001u);
+  size_t adreno_mismatch = 999u;
+  W7_3C_CHECK(
+      !vk::EvaluateD24S8ProbeReadback(adreno825_readback, 8u, &adreno_mismatch));
+  W7_3C_CHECK(adreno_mismatch == 5u);
 
   // Top 8 bits (undefined / stencil padding from DEPTH_BIT copy) carrying
   // arbitrary garbage MUST still pass.
@@ -310,6 +337,32 @@ void TestD24S8ProbeValuesAndReadback() {
   // Null / short buffer MUST fail safely.
   W7_3C_CHECK(!vk::EvaluateD24S8ProbeReadback(nullptr, 8u, &mismatch));
   W7_3C_CHECK(!vk::EvaluateD24S8ProbeReadback(expected, 7u, &mismatch));
+
+  // Exhaustive 2^24 (16,777,216) bit-exactness verification for D32_SFLOAT
+  // transfer encoding OpFDiv(OpConvertUToF(d), float(0xFFFFFF)) paired with
+  // GLSLstd450RoundEven(host_depth32 * float(0xFFFFFF)).
+  const int prev_round = std::fegetround();
+  std::fesetround(FE_TONEAREST);
+  constexpr float kMax24 = static_cast<float>(0xFFFFFFu);
+  uint32_t fdiv_errors = 0;
+  for (uint32_t d = 0; d <= 0xFFFFFFu; ++d) {
+    const float f = static_cast<float>(d) / kMax24;
+    const uint32_t back =
+        static_cast<uint32_t>(std::nearbyintf(f * kMax24));
+    if (back != d) {
+      ++fdiv_errors;
+    }
+  }
+  // Contrast: legacy (d + (d >> 23)) / 2^24 fails on odd values in
+  // [0x400000, 0x7FFFFF] (e.g. 0x400001 -> 0x400000).
+  const float legacy_f =
+      static_cast<float>(0x400001u + (0x400001u >> 23)) *
+      (1.0f / static_cast<float>(1u << 24));
+  const uint32_t legacy_back =
+      static_cast<uint32_t>(std::nearbyintf(legacy_f * kMax24));
+  std::fesetround(prev_round);
+  W7_3C_CHECK(fdiv_errors == 0u);
+  W7_3C_CHECK(legacy_back == 0x400000u);
 }
 
 void TestD24S8ProbeSourceContracts(const fs::path& repo_root) {
@@ -344,6 +397,24 @@ void TestD24S8ProbeSourceContracts(const fs::path& repo_root) {
   W7_3C_CHECK(rtc_text.find("debug.xendroid.depth_unorm24_probe") !=
               std::string::npos);
   W7_3C_CHECK(rtc_text.find("RunD24S8PrecisionProbe") != std::string::npos);
+
+  // D32_SFLOAT fallback transfer shader uses exact OpFDiv(OpConvertUToF, 0xFFFFFF).
+  const auto fdiv_guard =
+      rtc_text.find("if (!depth_unorm24_vulkan_format_supported()) {");
+  W7_3C_CHECK(fdiv_guard != std::string::npos);
+  const auto fdiv_op = rtc_text.find("spv::OpFDiv, type_float,", fdiv_guard);
+  W7_3C_CHECK(fdiv_op != std::string::npos && fdiv_op < fdiv_guard + 800);
+
+  // Bonus fix: host_depth_source_pixel_{x,y}_int must scale by
+  // key.host_depth_source_msaa_samples, not key.source_msaa_samples.
+  const auto hds_pos = rtc_text.find("spv::Id host_depth_source_pixel_x_int =");
+  W7_3C_CHECK(hds_pos != std::string::npos);
+  const auto hds_end = rtc_text.find("// Load the host depth source.", hds_pos);
+  W7_3C_CHECK(hds_end != std::string::npos);
+  const std::string hds_slice = rtc_text.substr(hds_pos, hds_end - hds_pos);
+  W7_3C_CHECK(hds_slice.find("key.source_msaa_samples") == std::string::npos);
+  W7_3C_CHECK(hds_slice.find("key.host_depth_source_msaa_samples >=") !=
+              std::string::npos);
 }
 
 // ============================================================================

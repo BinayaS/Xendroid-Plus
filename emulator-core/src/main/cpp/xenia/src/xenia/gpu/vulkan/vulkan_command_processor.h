@@ -686,17 +686,36 @@ class PendingUmaReadbackQueue {
   std::unordered_map<uint64_t, Entry> entries_;
 };
 
-// Encodes both resolve aspect (bit 31: depth copy_src_select >= 4 vs color < 4)
-// and RB_COPY_DEST_INFO (bits 30:0: format, endian, array_mode, etc.) so
-// reusing a scratch guest buffer across depth<->color or color A -> color B
-// transitions invalidates unread-skip caching (#163, FIFA 19 stadium lightmap
-// baking), while RecentResolveSigSet (xenia/gpu/recent_resolve_sig_set.h) keeps
-// up to 4 steady-state per-frame recurring signatures warm with 0 reseeds/frame
-// (Forza Horizon).
+// Structural layout/format mask for RB_COPY_DEST_INFO (registers.h:872-882):
+// includes copy_dest_endian [2:0], copy_dest_array [3],
+// copy_dest_format [12:7], copy_dest_number [15:13], and copy_dest_swap [24]
+// (= 0x0100FF8Fu). Deliberately excludes copy_dest_slice [6:4] (6 cubemap or
+// volume faces), copy_dest_exp_bias [21:16] (per-frame HDR/exposure bias), and
+// pad bits so per-frame HDR/cubemap resolves (Forza Horizon #65) do not thrash
+// RecentResolveSigSet, while still detecting depth<->color (bit 31) and
+// structural format/endian/array/number/swap transitions (FIFA 19 #163).
+constexpr uint32_t kResolveSigDestInfoMask = 0x0100FF8Fu;
+
 inline uint32_t MakeResolveSignature(uint32_t copy_src_select,
                                      uint32_t copy_dest_info_value) {
   return (uint32_t(copy_src_select >= 4u ? 1u : 0u) << 31) |
-         (copy_dest_info_value & 0x7FFFFFFFu);
+         (copy_dest_info_value & kResolveSigDestInfoMask);
+}
+
+// Decides whether an UMA direct resolve must take the synchronous
+// drain-and-copy path instead of queuing an async readback.
+// In UMA mode with readback_resolve_sync=true, once the CPU has been observed
+// reading this destination (cpu_read_observed), subsequent resolves drain
+// synchronously so consecutive scratch-buffer bakes (FIFA 19 #163 stadium
+// lightmaps) never overwrite earlier bakes before the GPU finishes them.
+inline bool ShouldSyncUmaResolve(bool mapped_sync_readback,
+                                 bool stall_after_copy, bool prev_write,
+                                 bool force_reseed, bool readback_resolve_sync,
+                                 bool cpu_read_observed) {
+  const bool cpu_read_sync =
+      !mapped_sync_readback && readback_resolve_sync && cpu_read_observed;
+  return (mapped_sync_readback && stall_after_copy) || !prev_write ||
+         force_reseed || cpu_read_sync;
 }
 
 // Bounded cold-pipeline wait gate: waits on color-writing draws and on the
@@ -3014,12 +3033,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // avoiding redundant copies when DrainCompletedUmaReadbacks already drained
   // the previous resolve.
   std::unordered_map<uint64_t, uint64_t> uma_readback_last_copied_;
-  // 4-slot recent resolve signature cache (depth/color aspect +
+  // 8-slot recent resolve signature cache (depth/color aspect + structural
   // RB_COPY_DEST_INFO) per UMA resolve key so one-shot aspect/format
   // transitions (depth<->color or color A->color B, #163) and stale
   // cross-scene reuse (>= kUmaReadbackStaleFrameGap frames) force a
-  // synchronous re-seed while 2..4 steady-state per-frame recurring signatures
-  // skip with 0 reseeds/frame (Forza Horizon).
+  // synchronous re-seed while up to 8 steady-state per-frame recurring
+  // signatures skip with 0 reseeds/frame (Forza Horizon #65).
   std::unordered_map<uint64_t, draw_cuts::RecentResolveSigSet>
       uma_readback_recent_sigs_;
   // Pending async UMA resolves waiting for submission retirement (#163).

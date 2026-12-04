@@ -172,7 +172,7 @@ void ResetResolveReadWatch() {
 std::unique_ptr<std::atomic<uint64_t>[]> resolve_read_pages_;
 // Resolve ranges already armed for read watching, bounded via the FIFO below.
 std::unordered_set<uint64_t> resolve_armed_keys_;
-// 4-slot recent resolve signature cache per armed key for kFast re-seed
+// 8-slot recent resolve signature cache per armed key for kFast re-seed
 // invalidation (#163) without false ping-pong reseeds.
 std::unordered_map<uint64_t, draw_cuts::RecentResolveSigSet>
     resolve_armed_recent_sigs_;

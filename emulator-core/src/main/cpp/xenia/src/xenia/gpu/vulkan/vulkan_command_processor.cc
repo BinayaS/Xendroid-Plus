@@ -10888,21 +10888,31 @@ bool VulkanCommandProcessor::IssueCopy() {
       // DecideResolveHostCopy already handled kFast/kAll). If a prior CPU write
       // cleared notify_on_read, TryArmResolveReadWatch re-arms and returns
       // rearmed=true so this resolve still seeds guest RAM asynchronously.
+      // Arm read-watching down to min(uma_unread_min_bytes, 64 KB) so CPU-read
+      // scratch bakes >= 64 KB (e.g. FIFA 19 #163 128x128 DXT4_5 lightmaps) are
+      // detected and synced, while unread skipping stays strictly at
+      // written_length >= uma_unread_min_bytes (256 KB default) so < 256 KB
+      // targets (e.g. NFS:MW auto-exposure) are never unread-skipped.
       // Unseen aspect/format transitions (depth <-> color or color A -> color B
       // on a reused scratch buffer, #163) and stale cross-scene reuse
       // (>= 16 frames) set force_reseed so unread skipping never leaves stale
-      // bytes in guest RAM, while up to 4 steady-state per-frame recurring
-      // signatures stay warm with 0 reseeds/frame (Forza Horizon).
+      // bytes in guest RAM, while up to 8 steady-state per-frame recurring
+      // signatures stay warm with 0 reseeds/frame (Forza Horizon #65).
+      const uint32_t uma_unread_min_bytes =
+          uint32_t(
+              std::max(cvars::readback_resolve_uma_read_watch_min_kb, 0)) *
+          1024u;
+      const uint32_t uma_arm_min_bytes =
+          std::min(uma_unread_min_bytes, uint32_t(64u * 1024u));
+      bool cpu_read_observed = false;
       if (!mapped_sync_readback && cvars::readback_resolve_uma_read_watch &&
-          written_length >=
-              uint32_t(std::max(
-                  cvars::readback_resolve_uma_read_watch_min_kb, 0)) *
-                  1024) {
+          written_length >= uma_arm_min_bytes) {
         bool rearmed = false;
         const bool first_watched = TryArmResolveReadWatch(
             resolve_key, written_address, written_length, &rearmed);
-        if (!first_watched && !rearmed && !force_reseed && prev_write &&
-            !AnyResolvePageRead(written_address, written_length)) {
+        cpu_read_observed = AnyResolvePageRead(written_address, written_length);
+        if (written_length >= uma_unread_min_bytes && !first_watched &&
+            !rearmed && !force_reseed && prev_write && !cpu_read_observed) {
           ++vk_frame_sync_stats_.rb_uma_unread;
           if (cvars::readback_resolve_uma_unread_traffic) {
             uma_unread_traffic_buffer_.resize(written_length);
@@ -10915,15 +10925,16 @@ bool VulkanCommandProcessor::IssueCopy() {
           return true;
         }
       }
-      if ((mapped_sync_readback && stall_after_copy) || !prev_write ||
-          force_reseed) {
-        if (!mapped_sync_readback) {
+      if (draw_cuts::ShouldSyncUmaResolve(
+              mapped_sync_readback, stall_after_copy, prev_write != 0,
+              force_reseed, cvars::readback_resolve_sync, cpu_read_observed)) {
+        if (!mapped_sync_readback && (!prev_write || force_reseed)) {
           ++vk_frame_sync_stats_.rb_uma_first_use;
         }
         // Make the just-recorded write host-visible and drain to read it now
-        // (either first resolve / re-seed of this destination in UMA mode, or
-        // synchronous current-resolve readback in kAll/kFast mode without host
-        // import).
+        // (first resolve / re-seed or CPU-read synchronized resolve in UMA
+        // mode, or synchronous current-resolve readback in kAll/kFast mode
+        // without host import).
         // Guest shader stages included: in-pass resolves write shared memory
         // from the fragment stage, not just compute/transfer.
         PushBufferMemoryBarrier(
@@ -10990,8 +11001,10 @@ bool VulkanCommandProcessor::IssueCopy() {
           resolve_key, written_address, written_length, resolve_submission);
       uma_readbacks_in_submission_ = true;
       // Only hold guest signals for resolves the CPU has actually been
-      // observed reading; GPU-only resolves (e.g. < 256 KB unwatched targets)
-      // must never stall guest fences or trigger vkGetFenceStatus polling.
+      // observed reading; GPU-only resolves (e.g. unwatched targets) must never
+      // stall guest fences or trigger vkGetFenceStatus polling. When
+      // readback_resolve_sync=false, CPU-read resolves take this async path and
+      // still hold guest signals until the readback drains.
       if (AnyResolvePageRead(written_address, written_length)) {
         uma_readback_signal_submission_ =
             std::max(uma_readback_signal_submission_, resolve_submission);

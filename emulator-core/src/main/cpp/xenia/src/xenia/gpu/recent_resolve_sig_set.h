@@ -20,14 +20,15 @@ namespace draw_cuts {
 
 constexpr uint64_t kUmaReadbackStaleFrameGap = 16u;
 
-// 4-slot LRU cache of recent resolve signatures per (address, length) key.
+// 8-slot LRU cache of recent resolve signatures per (address, length) key.
 // Distinguishes one-shot aspect/format transitions (FIFA 19 #163: depth->color
 // or color A -> color B on a reused scratch buffer, which are absent from the
 // set and force a synchronous re-seed) from steady-state per-frame recurring
-// ping-pong (Forza Horizon: 2..4 signatures alternating every frame on the
-// same scratch range, all kept warm in the 4 slots with 0 re-seeds/frame).
+// ping-pong (Forza Horizon #65: up to 8 structural signatures alternating every
+// frame on the same scratch range, all kept warm in the 8 slots with 0
+// re-seeds/frame).
 struct RecentResolveSigSet {
-  static constexpr size_t kMaxSlots = 4u;
+  static constexpr size_t kMaxSlots = 8u;
 
   struct Slot {
     uint32_t sig = 0u;

@@ -577,13 +577,15 @@ void TestSourceContracts(const fs::path& repo_root) {
               std::string::npos);
   {
     // IssueCopy MUST arm read-watch at min(uma_unread_min_bytes, 64 KB) while
-    // keeping unread skipping strictly at uma_unread_min_bytes (min_kb * 1024),
-    // and sync CPU-read UMA resolves via draw_cuts::ShouldSyncUmaResolve without
-    // inflating rb_uma_first_use.
+    // keeping unread skipping and UMA force_reseed gating strictly at
+    // uma_unread_min_bytes (min_kb * 1024), evaluate aspect-scoped
+    // UmaReadWatchState via EvaluateUmaReadWatch, and sync CPU-read UMA
+    // resolves via draw_cuts::ShouldSyncUmaResolve without inflating
+    // rb_uma_first_use.
     const auto unread_decl =
         vk_cp_cc.find("const uint32_t uma_unread_min_bytes =");
     W7_3F_CHECK(unread_decl != std::string::npos);
-    const auto slice = vk_cp_cc.substr(unread_decl, 1800);
+    const auto slice = vk_cp_cc.substr(unread_decl, 3600);
     W7_3F_CHECK(slice.find("cvars::readback_resolve_uma_read_watch_min_kb") !=
                 std::string::npos);
     W7_3F_CHECK(slice.find("const uint32_t uma_arm_min_bytes =") !=
@@ -591,11 +593,17 @@ void TestSourceContracts(const fs::path& repo_root) {
     W7_3F_CHECK(
         slice.find("std::min(uma_unread_min_bytes, uint32_t(64u * 1024u))") !=
         std::string::npos);
+    W7_3F_CHECK(
+        slice.find("(mapped_sync_readback || written_length >= "
+                   "uma_unread_min_bytes)") != std::string::npos);
     W7_3F_CHECK(slice.find("written_length >= uma_arm_min_bytes") !=
                 std::string::npos);
-    W7_3F_CHECK(
-        slice.find("cpu_read_observed = AnyResolvePageRead(written_address, "
-                   "written_length);") != std::string::npos);
+    W7_3F_CHECK(slice.find("draw_cuts::EvaluateUmaReadWatch(") !=
+                std::string::npos);
+    W7_3F_CHECK(slice.find("cpu_read_observed = rw_decision.cpu_read_observed;") !=
+                std::string::npos);
+    W7_3F_CHECK(slice.find("ClearResolvePagesRead(written_address, written_length);") !=
+                std::string::npos);
     W7_3F_CHECK(slice.find("if (written_length >= uma_unread_min_bytes &&") !=
                 std::string::npos);
     W7_3F_CHECK(slice.find("draw_cuts::ShouldSyncUmaResolve(") !=
@@ -671,20 +679,18 @@ void TestSourceContracts(const fs::path& repo_root) {
   }
   {
     // IssueCopy MUST guard uma_readback_signal_submission_ updates with
-    // AnyResolvePageRead so GPU-only / unwatched resolves (< 256 KB) never
-    // hold guest signals or stall fences.
+    // aspect-scoped cpu_read_observed so GPU-only / unwatched resolves (< 256
+    // KB) and opposite-aspect reuse never hold guest signals or stall fences.
     const auto enqueue_pos =
         vk_cp_cc.find("pending_uma_readbacks_.EnqueueOrUpdate(");
     W7_3F_CHECK(enqueue_pos != std::string::npos);
     const auto assign_pos =
         vk_cp_cc.find("uma_readback_signal_submission_ =", enqueue_pos);
     W7_3F_CHECK(assign_pos != std::string::npos &&
-                assign_pos < enqueue_pos + 600);
+                assign_pos < enqueue_pos + 900);
     const std::string slice =
         vk_cp_cc.substr(enqueue_pos, assign_pos - enqueue_pos);
-    W7_3F_CHECK(
-        slice.find("if (AnyResolvePageRead(written_address, written_length))") !=
-        std::string::npos);
+    W7_3F_CHECK(slice.find("if (cpu_read_observed)") != std::string::npos);
   }
   {
     const auto take_pos = vk_cp_cc.find(
@@ -879,20 +885,21 @@ void TestDepthToColorTransitionAndStaleFrameGap() {
     }
   }
 
-  // (4) Cross-scene stale gap >= 16 frames on same signature -> force_reseed = true.
+  // (4) Cross-scene stale gap >= 64 frames on same signature -> force_reseed = true.
   {
+    W7_3F_CHECK(dc::kUmaReadbackStaleFrameGap == 64u);
     dc::RecentResolveSigSet s;
     W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 10u));
-    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 25u));  // delta=15
-    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_a, 41u));   // delta=16
-    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 42u));  // delta=1
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 73u));   // delta=63
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_a, 137u));   // delta=64
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 138u));  // delta=1
 
-    W7_3F_CHECK(s.RecordAndShouldReseed(sig_depth_a, 43u));
-    for (uint64_t f = 44u; f <= 70u; ++f) {
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_depth_a, 139u));
+    for (uint64_t f = 140u; f <= 205u; ++f) {
       W7_3F_CHECK(!s.RecordAndShouldReseed(sig_depth_a, f));
     }
-    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_a, 70u));  // delta=28 >= 16
-    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 71u));
+    W7_3F_CHECK(s.RecordAndShouldReseed(sig_color_a, 205u));  // delta=67 >= 64
+    W7_3F_CHECK(!s.RecordAndShouldReseed(sig_color_a, 206u));
   }
 
   // (5) 8-slot LRU eviction: 8 distinct signatures stay hot, 9th evicts LRU!
@@ -946,7 +953,9 @@ void TestDepthToColorTransitionAndStaleFrameGap() {
       const auto lw_it = last_write.find(key);
       const uint64_t prev_write = lw_it != last_write.end() ? lw_it->second : 0;
       const bool force_reseed =
-          recent_sigs[key].RecordAndShouldReseed(sig, frame);
+          (len >= unread_min_bytes)
+              ? recent_sigs[key].RecordAndShouldReseed(sig, frame)
+              : false;
       bool cpu_read_observed = false;
       if (len >= arm_min_bytes) {
         const bool first_watched = watched_keys.insert(key).second;
@@ -968,7 +977,7 @@ void TestDepthToColorTransitionAndStaleFrameGap() {
         return Outcome::kSyncCopy;
       }
       ++async_enqueues;
-      if (any_page_read) {
+      if (cpu_read_observed) {
         signal_submission = std::max(signal_submission, submission);
       }
       last_write[key] = submission;
@@ -1002,17 +1011,21 @@ void TestDepthToColorTransitionAndStaleFrameGap() {
     }
     W7_3F_CHECK(fifa.unread_skips == 19u);
 
-    // Depth -> Color A -> Color B + stale gap >= 16 frames all sync-seed.
+    // Depth -> Color A -> Color B + stale gap >= 64 frames all sync-seed,
+    // while periodic 33-frame reuse does NOT stale-reseed.
     W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_a, 21u, 40u,
                              false) == UmaUnreadModel::Outcome::kSyncCopy);
     W7_3F_CHECK(fifa.first_use_count == 2u);
     W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 22u, 41u,
                              false) == UmaUnreadModel::Outcome::kSyncCopy);
     W7_3F_CHECK(fifa.first_use_count == 3u);
-    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 38u, 60u,
+    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 55u, 59u,
+                             false) == UmaUnreadModel::Outcome::kUnreadSkip);
+    W7_3F_CHECK(fifa.first_use_count == 3u);
+    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 119u, 60u,
                              false) == UmaUnreadModel::Outcome::kSyncCopy);
     W7_3F_CHECK(fifa.first_use_count == 4u);
-    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 39u, 61u,
+    W7_3F_CHECK(fifa.Resolve(kScratchAddr, kScratchLen, sig_color_b, 120u, 61u,
                              false) == UmaUnreadModel::Outcome::kUnreadSkip);
 
     // FIFA 19 consecutive lightmap bakes (#2..#10) on CPU-read scratch buffers
@@ -1216,9 +1229,666 @@ void TestBoundedWaitColdShadowPipeline() {
   W7_3F_CHECK(!ShouldBoundedWaitColdPipeline(true, 0u, true));
 }
 
+// ============================================================================
+// 10. RC5 Part 1: In-pass & direct-host resolves ALWAYS initialize and
+//     populate copy_dest_info_out & written_scaled_out (zero stack garbage)
+// ============================================================================
+void TestInPassAndDirectResolvePopulateCopyDestInfoOut(
+    const fs::path& repo_root) {
+  const fs::path xe_src =
+      repo_root / "emulator-core/src/main/cpp/xenia/src/xenia";
+  const std::string vk_cp_cc =
+      ReadSourceText(xe_src / "gpu/vulkan/vulkan_command_processor.cc");
+  const std::string vk_rt_h =
+      ReadSourceText(xe_src / "gpu/vulkan/vulkan_render_target_cache.h");
+  const std::string vk_rt_cc =
+      ReadSourceText(xe_src / "gpu/vulkan/vulkan_render_target_cache.cc");
+
+  // IssueCopy MUST zero-initialize copy_dest_info and is_scaled on stack.
+  {
+    const auto issue_copy =
+        vk_cp_cc.find("bool VulkanCommandProcessor::IssueCopy()");
+    W7_3F_CHECK(issue_copy != std::string::npos);
+    const auto resolve_call =
+        vk_cp_cc.find("render_target_cache_->Resolve(", issue_copy);
+    W7_3F_CHECK(resolve_call != std::string::npos);
+    const std::string slice =
+        vk_cp_cc.substr(issue_copy, resolve_call - issue_copy);
+    W7_3F_CHECK(slice.find("reg::RB_COPY_DEST_INFO copy_dest_info = {};") !=
+                std::string::npos);
+    W7_3F_CHECK(slice.find("bool is_scaled = false;") != std::string::npos);
+  }
+
+  // TryDirectHostResolveCopy accepts written_scaled_out and propagates
+  // scaled_buffer_ready.
+  W7_3F_CHECK(vk_rt_h.find("bool* written_scaled_out = nullptr);") !=
+              std::string::npos);
+  {
+    const auto direct_pos = vk_rt_cc.find(
+        "bool VulkanRenderTargetCache::TryDirectHostResolveCopy(");
+    const auto resolve_pos =
+        vk_rt_cc.find("bool VulkanRenderTargetCache::Resolve(");
+    W7_3F_CHECK(direct_pos != std::string::npos &&
+                resolve_pos != std::string::npos && resolve_pos > direct_pos);
+    const std::string direct_body =
+        vk_rt_cc.substr(direct_pos, resolve_pos - direct_pos);
+    W7_3F_CHECK(direct_body.find("*written_scaled_out = scaled_buffer_ready;") !=
+                std::string::npos);
+  }
+
+  // VulkanRenderTargetCache::Resolve MUST zero-init copy_dest_info_out at entry
+  // AND populate both copy_dest_info_out and written_scaled_out right after
+  // TryInPassResolveCopy / TryDirectHostResolveCopy before DumpRenderTargets,
+  // as well as in the EDRAM-dump fallback path.
+  {
+    const auto resolve_pos =
+        vk_rt_cc.find("bool VulkanRenderTargetCache::Resolve(");
+    W7_3F_CHECK(resolve_pos != std::string::npos);
+    const auto dump_pos = vk_rt_cc.find("DumpRenderTargets(", resolve_pos);
+    W7_3F_CHECK(dump_pos != std::string::npos);
+    const auto try_direct_pos =
+        vk_rt_cc.find("TryDirectHostResolveCopy(", resolve_pos);
+    W7_3F_CHECK(try_direct_pos != std::string::npos &&
+                try_direct_pos < dump_pos);
+
+    const std::string entry_slice =
+        vk_rt_cc.substr(resolve_pos, try_direct_pos - resolve_pos);
+    W7_3F_CHECK(entry_slice.find("*copy_dest_info_out = {};") !=
+                std::string::npos);
+    W7_3F_CHECK(entry_slice.find("*written_scaled_out = false;") !=
+                std::string::npos);
+
+    const std::string fast_path_slice =
+        vk_rt_cc.substr(try_direct_pos, dump_pos - try_direct_pos);
+    W7_3F_CHECK(fast_path_slice.find("&direct_host_scaled") !=
+                std::string::npos);
+    W7_3F_CHECK(fast_path_slice.find("*copy_dest_info_out = "
+                                     "resolve_info.copy_dest_info;") !=
+                std::string::npos);
+    W7_3F_CHECK(fast_path_slice.find("*written_scaled_out = "
+                                     "direct_host_scaled;") !=
+                std::string::npos);
+
+    const auto edram_fallback_dest = vk_rt_cc.find(
+        "*copy_dest_info_out = resolve_info.copy_dest_info;", dump_pos);
+    W7_3F_CHECK(edram_fallback_dest != std::string::npos);
+  }
+}
+
+// ============================================================================
+// 11. RC5 Part 2: Cross-Alias Physical Read-Watch Protection on POSIX/Android
+//     (vA0000000 / vC0000000 / vE0000000 fallback to parent_heap_ on 4 KiB &
+//     16 KiB host pages, clean downgrade on read fault, clean unprotect on
+//     write fault, disarm before Decommit/Release)
+// ============================================================================
+void TestCrossAliasPhysicalReadWatchProtection(const fs::path& repo_root) {
+  // 1. Direct verification of ComputePhysicalSystemPageSpan across vA/vC/vE
+  //    for BOTH 4 KiB and 16 KiB host pages (Android ARM64).
+  {
+    uint32_t first = 0, last = 0;
+    // vA0000000 / vC0000000 (phys_off=0, host_off=0, size=512 MiB) at 4 KiB.
+    W7_3F_CHECK(xe::ComputePhysicalSystemPageSpan(
+        0x1D592u, 4096u, 12u, 0u, 0x20000000u, 0u, first, last));
+    W7_3F_CHECK(first == 0x1D592000u && last == 0x1D592FFFu);
+    // vA0000000 / vC0000000 at 16 KiB host pages.
+    W7_3F_CHECK(xe::ComputePhysicalSystemPageSpan(
+        0x7564u, 16384u, 14u, 0u, 0x20000000u, 0u, first, last));
+    W7_3F_CHECK(first == 0x1D590000u && last == 0x1D593FFFu);
+
+    // vE0000000 (phys_off=0x1000, size=0x1FD00000) at 4 KiB (host_off=0).
+    W7_3F_CHECK(xe::ComputePhysicalSystemPageSpan(
+        0u, 4096u, 12u, 0u, 0x1FD00000u, 0x1000u, first, last));
+    W7_3F_CHECK(first == 0x00001000u && last == 0x00001FFFu);
+    W7_3F_CHECK(xe::ComputePhysicalSystemPageSpan(
+        0x1D591u, 4096u, 12u, 0u, 0x1FD00000u, 0x1000u, first, last));
+    W7_3F_CHECK(first == 0x1D592000u && last == 0x1D592FFFu);
+    W7_3F_CHECK(xe::ComputePhysicalSystemPageSpan(
+        0x1FCFFu, 4096u, 12u, 0u, 0x1FD00000u, 0x1000u, first, last));
+    W7_3F_CHECK(first == 0x1FD00000u && last == 0x1FD00FFFu);
+    W7_3F_CHECK(!xe::ComputePhysicalSystemPageSpan(
+        0x1FD00u, 4096u, 12u, 0u, 0x1FD00000u, 0x1000u, first, last));
+
+    // vE0000000 at 16 KiB host pages (host_off=0x1000): page 0, page 1,
+    // interior FIFA 19 lightmap page, and tail page 0x7F40.
+    W7_3F_CHECK(xe::ComputePhysicalSystemPageSpan(
+        0u, 16384u, 14u, 0x1000u, 0x1FD00000u, 0x1000u, first, last));
+    W7_3F_CHECK(first == 0x00001000u && last == 0x00003FFFu);
+    W7_3F_CHECK(xe::ComputePhysicalSystemPageSpan(
+        1u, 16384u, 14u, 0x1000u, 0x1FD00000u, 0x1000u, first, last));
+    W7_3F_CHECK(first == 0x00004000u && last == 0x00007FFFu);
+    W7_3F_CHECK(xe::ComputePhysicalSystemPageSpan(
+        0x7564u, 16384u, 14u, 0x1000u, 0x1FD00000u, 0x1000u, first, last));
+    W7_3F_CHECK(first == 0x1D590000u && last == 0x1D593FFFu);
+    W7_3F_CHECK(xe::ComputePhysicalSystemPageSpan(
+        0x7F40u, 16384u, 14u, 0x1000u, 0x1FD00000u, 0x1000u, first, last));
+    W7_3F_CHECK(first == 0x1FD00000u && last == 0x1FD00FFFu);
+    W7_3F_CHECK(!xe::ComputePhysicalSystemPageSpan(
+        0x7F41u, 16384u, 14u, 0x1000u, 0x1FD00000u, 0x1000u, first, last));
+  }
+
+  // 2. End-to-end 3-alias POSIX physical heap model (vA, vC, vE + parent_heap):
+  //    proves cross-alias arming, read downgrade, concurrent read race,
+  //    write unprotect, and Release/Decommit disarm without orphaned PROT_NONE.
+  enum class Access : uint8_t { kNoAccess = 0, kReadOnly = 1, kReadWrite = 2 };
+  struct AliasView {
+    Access local_table = Access::kNoAccess;
+    Access host_prot = Access::kReadWrite;  // POSIX MapViews PROT_READ|WRITE
+    bool notify_on_invalidation = false;
+    bool notify_on_read = false;
+
+    Access ReadWatchAccess(Access parent_committed_access) const {
+      return local_table != Access::kNoAccess ? local_table
+                                              : parent_committed_access;
+    }
+    void EnableWriteWatch() {
+      if (local_table == Access::kReadWrite && !notify_on_invalidation) {
+        notify_on_invalidation = true;
+        if (!notify_on_read) {
+          host_prot = Access::kReadOnly;
+        }
+      }
+    }
+    void EnableReadWatch(Access parent_committed_access) {
+      if (!notify_on_read) {
+        const Access rw = ReadWatchAccess(parent_committed_access);
+        if (rw != Access::kNoAccess) {
+          notify_on_read = true;
+          host_prot = Access::kNoAccess;
+        }
+      }
+    }
+    bool TriggerRead(Access parent_committed_access, uint32_t& read_callbacks) {
+      if (!notify_on_read) {
+        return ReadWatchAccess(parent_committed_access) != Access::kNoAccess;
+      }
+      ++read_callbacks;
+      const Access guest = ReadWatchAccess(parent_committed_access);
+      if (guest == Access::kNoAccess) {
+        host_prot = Access::kNoAccess;
+      } else if (notify_on_invalidation) {
+        host_prot = Access::kReadOnly;
+      } else {
+        host_prot = guest;
+      }
+      notify_on_read = false;
+      return true;
+    }
+    bool TriggerWrite(Access parent_committed_access,
+                      uint32_t& inval_callbacks) {
+      if (!notify_on_invalidation && !notify_on_read) {
+        return ReadWatchAccess(parent_committed_access) == Access::kReadWrite;
+      }
+      ++inval_callbacks;
+      const Access access = notify_on_read
+                                ? ReadWatchAccess(parent_committed_access)
+                                : local_table;
+      if (access == Access::kReadWrite) {
+        host_prot = Access::kReadWrite;
+      }
+      notify_on_invalidation = false;
+      notify_on_read = false;
+      return true;
+    }
+    void DisarmReadWatch() {
+      if (!notify_on_read) {
+        return;
+      }
+      notify_on_read = false;
+      if (notify_on_invalidation) {
+        host_prot = Access::kReadOnly;
+      } else {
+        host_prot = local_table != Access::kNoAccess ? local_table
+                                                     : Access::kReadWrite;
+      }
+    }
+  };
+
+  // Allocate physical range in vE0000000 only (vA & vC page_table_ stay empty).
+  Access parent_access = Access::kReadWrite;
+  AliasView vA, vC, vE;
+  vE.local_table = Access::kReadWrite;
+  uint32_t read_cbs = 0;
+  uint32_t inval_cbs = 0;
+
+  // Hot write-watch path MUST touch ONLY owner vE (0 mprotect on vA / vC!).
+  vA.EnableWriteWatch();
+  vC.EnableWriteWatch();
+  vE.EnableWriteWatch();
+  W7_3F_CHECK(!vA.notify_on_invalidation && vA.host_prot == Access::kReadWrite);
+  W7_3F_CHECK(!vC.notify_on_invalidation && vC.host_prot == Access::kReadWrite);
+  W7_3F_CHECK(vE.notify_on_invalidation && vE.host_prot == Access::kReadOnly);
+
+  // Read-watch arming MUST protect ALL THREE aliases to kNoAccess.
+  vA.EnableReadWatch(parent_access);
+  vC.EnableReadWatch(parent_access);
+  vE.EnableReadWatch(parent_access);
+  W7_3F_CHECK(vA.notify_on_read && vA.host_prot == Access::kNoAccess);
+  W7_3F_CHECK(vC.notify_on_read && vC.host_prot == Access::kNoAccess);
+  W7_3F_CHECK(vE.notify_on_read && vE.host_prot == Access::kNoAccess);
+
+  // Cross-alias CPU read on vA0000000 (FIFA 19 cached read of vE buffer!):
+  // MUST trigger read callback and downgrade cleanly to kReadWrite.
+  W7_3F_CHECK(vA.TriggerRead(parent_access, read_cbs));
+  W7_3F_CHECK(read_cbs == 1u);
+  W7_3F_CHECK(!vA.notify_on_read && vA.host_prot == Access::kReadWrite);
+  // Concurrent second thread racing on vA after watch cleared MUST retry (true).
+  W7_3F_CHECK(vA.TriggerRead(parent_access, read_cbs));
+  W7_3F_CHECK(read_cbs == 1u);
+
+  // Cross-alias CPU write on vC0000000: MUST fire invalidation and unprotect to
+  // kReadWrite cleanly (zero infinite SIGSEGV!).
+  W7_3F_CHECK(vC.TriggerWrite(parent_access, inval_cbs));
+  W7_3F_CHECK(inval_cbs == 1u);
+  W7_3F_CHECK(!vC.notify_on_read && vC.host_prot == Access::kReadWrite);
+  // Concurrent write race on vC MUST retry (true).
+  W7_3F_CHECK(vC.TriggerWrite(parent_access, inval_cbs));
+  W7_3F_CHECK(inval_cbs == 1u);
+
+  // Re-arm all three, then Release/Decommit vE: DisarmPhysicalReadWatches runs
+  // BEFORE clearing parent_access so vA/vC return to kReadWrite and vE returns
+  // to kReadOnly (write-watch preserved until TriggerCallbacks) — ZERO orphaned
+  // kNoAccess pages on any alias!
+  vA.EnableReadWatch(parent_access);
+  vC.EnableReadWatch(parent_access);
+  vE.EnableReadWatch(parent_access);
+  vA.DisarmReadWatch();
+  vC.DisarmReadWatch();
+  vE.DisarmReadWatch();
+  parent_access = Access::kNoAccess;
+  W7_3F_CHECK(!vA.notify_on_read && vA.host_prot == Access::kReadWrite);
+  W7_3F_CHECK(!vC.notify_on_read && vC.host_prot == Access::kReadWrite);
+  W7_3F_CHECK(!vE.notify_on_read && vE.host_prot == Access::kReadOnly);
+  // Uncommitted address with no watch MUST report unhandled (false).
+  W7_3F_CHECK(!vA.TriggerRead(parent_access, read_cbs));
+  W7_3F_CHECK(!vA.TriggerWrite(parent_access, inval_cbs));
+
+  // 3. Source contracts on memory.h and memory.cc.
+  const fs::path xe_src =
+      repo_root / "emulator-core/src/main/cpp/xenia/src/xenia";
+  const std::string mem_h = ReadSourceText(xe_src / "memory.h");
+  const std::string mem_cc = ReadSourceText(xe_src / "memory.cc");
+
+  W7_3F_CHECK(mem_h.find("QueryRangeMaxAccessLocked(") != std::string::npos);
+  W7_3F_CHECK(mem_h.find("SystemPageReadWatchGuestAccess(") !=
+              std::string::npos);
+  W7_3F_CHECK(mem_h.find("void DisarmReadWatches(") != std::string::npos);
+  W7_3F_CHECK(mem_h.find("void DisarmPhysicalReadWatches(") !=
+              std::string::npos);
+  W7_3F_CHECK(mem_cc.find("void Memory::DisarmPhysicalReadWatches(") !=
+              std::string::npos);
+  W7_3F_CHECK(mem_cc.find("void PhysicalHeap::DisarmReadWatches(") !=
+              std::string::npos);
+  // Decommit and Release MUST disarm physical read watches BEFORE calling
+  // parent_heap_->Decommit / parent_heap_->Release.
+  {
+    const auto dec_pos = mem_cc.find("bool PhysicalHeap::Decommit(");
+    const auto rel_pos = mem_cc.find("bool PhysicalHeap::Release(");
+    const auto prot_pos = mem_cc.find("bool PhysicalHeap::Protect(");
+    W7_3F_CHECK(dec_pos != std::string::npos && rel_pos != std::string::npos &&
+                prot_pos != std::string::npos);
+    const std::string dec_body = mem_cc.substr(dec_pos, rel_pos - dec_pos);
+    const auto dec_disarm = dec_body.find("DisarmPhysicalReadWatches(");
+    const auto dec_parent = dec_body.find("parent_heap_->Decommit(");
+    W7_3F_CHECK(dec_disarm != std::string::npos &&
+                dec_parent != std::string::npos && dec_disarm < dec_parent);
+
+    const std::string rel_body = mem_cc.substr(rel_pos, prot_pos - rel_pos);
+    const auto rel_disarm = rel_body.find("DisarmPhysicalReadWatches(");
+    const auto rel_parent = rel_body.find("parent_heap_->Release(");
+    W7_3F_CHECK(rel_disarm != std::string::npos &&
+                rel_parent != std::string::npos && rel_disarm < rel_parent);
+  }
+  // EnableAccessCallbacksInner, TriggerCallbacks, and ResetWriteWatches MUST
+  // use SystemPageReadWatchGuestAccess on read-watch paths.
+  W7_3F_CHECK(mem_cc.find("SystemPageReadWatchGuestAccess(i)") !=
+              std::string::npos);
+  W7_3F_CHECK(mem_cc.find("SystemPageReadWatchGuestAccess(system_page_first)") !=
+              std::string::npos);
+}
+
+// ============================================================================
+// 12. RC5 Part 3: Aspect-Scoped & Re-Armable CPU-Read Sync (UmaReadWatchState)
+//     - FIFA 19 4 MB color baking stays 100% synced across 11x 20-frame cycles
+//     - FIFA 19 depth gameplay reuse stays 0.0/fr cpu_read_sync (UNREAD_SKIP)
+//     - Same-aspect loading->gameplay reuse demotes cleanly after 120 + 32 fr
+//     - PendingUmaReadbackQueue preserves aspect across async drains
+// ============================================================================
+void TestAspectScopedCpuReadAndProbeDemotion(const fs::path& repo_root) {
+  namespace dc = xe::gpu::draw_cuts;
+
+  W7_3F_CHECK(dc::kUmaCpuReadProbeIntervalFrames == 120u);
+  W7_3F_CHECK(dc::kUmaCpuReadProbeGraceFrames == 32u);
+
+  // PendingUmaReadbackQueue preserves `aspect` and PeekAspect() across coalescing
+  // and DrainCompleted().
+  {
+    dc::PendingUmaReadbackQueue q(8u);
+    constexpr uint64_t kKey = 0x1D59200000400000ull;
+    W7_3F_CHECK(q.PeekAspect(kKey, 0u) == 0u);
+    q.EnqueueOrUpdate(kKey, 0x1D592000u, 4194304u, 10u, /*aspect=*/1u);
+    W7_3F_CHECK(q.PeekAspect(kKey, 0u) == 1u);
+    // Same submission update overwrites aspect to latest recorded resolve.
+    q.EnqueueOrUpdate(kKey, 0x1D592000u, 4194304u, 10u, /*aspect=*/0u);
+    W7_3F_CHECK(q.PeekAspect(kKey, 1u) == 0u);
+    uint8_t drained_aspect = 0xFFu;
+    W7_3F_CHECK(q.DrainCompleted(10u, [&](const dc::PendingUmaReadbackQueue::Entry& e) {
+      drained_aspect = e.aspect;
+    }) == 1u);
+    W7_3F_CHECK(drained_aspect == 0u);
+  }
+
+  // Scenario A: FIFA 19 Stamford Bridge 11x 20-frame lightmap baking cycles
+  // + Arena->Gameplay->Stamford Bridge->Gameplay transitions on 0x1D592000.
+  {
+    dc::UmaReadWatchState rw{};
+    bool raw_page_read = false;
+    bool watch_armed = true;
+    uint32_t rearm_count = 0;
+
+    auto cpu_reads_buffer = [&]() {
+      if (watch_armed) {
+        watch_armed = false;
+        raw_page_read = true;
+      }
+    };
+
+    auto step_resolve = [&](uint8_t aspect, uint64_t frame,
+                            bool force_reseed) -> bool {
+      const auto dec =
+          dc::EvaluateUmaReadWatch(rw, aspect, raw_page_read, frame, true);
+      if (dec.clear_and_rearm) {
+        raw_page_read = false;
+        watch_armed = true;
+        ++rearm_count;
+      }
+      const bool copied = force_reseed || dec.cpu_read_observed;
+      if (copied) {
+        // Updated ONLY when bytes are actually copied (never on UNREAD_SKIP!).
+        rw.last_copied_aspect = aspect;
+      }
+      return copied;
+    };
+
+    // Arena baking at fr=1931: color seeded, CPU reads color -> bit 0 credited.
+    W7_3F_CHECK(step_resolve(0u, 1931u, /*force_reseed=*/true));
+    cpu_reads_buffer();
+    W7_3F_CHECK(step_resolve(0u, 1932u, false));
+    W7_3F_CHECK((rw.cpu_read_aspects & 1u) != 0u);
+    W7_3F_CHECK((rw.cpu_read_aspects & 2u) == 0u);
+
+    // Arm a probe right before Arena finishes (fr=2052 = 1932 + 120) so we
+    // also exercise the cross-aspect probe-pending transition!
+    W7_3F_CHECK(step_resolve(0u, 2052u, false));
+    W7_3F_CHECK(rw.probe_active);
+
+    // Arena gameplay (fr=2059..3864): depth reuse every frame -> depth is
+    // synced ONLY on initial force_reseed (2059), then 0 cpu_read_syncs!
+    W7_3F_CHECK(step_resolve(1u, 2059u, /*force_reseed=*/true));
+    W7_3F_CHECK(rw.last_copied_aspect == 1u);
+    uint32_t arena_depth_copies = 0;
+    for (uint64_t f = 2060u; f <= 3864u; ++f) {
+      if (step_resolve(1u, f, false)) {
+        ++arena_depth_copies;
+      }
+    }
+    W7_3F_CHECK(arena_depth_copies == 0u);
+
+    // Stamford Bridge 11x 20-frame cycles (fr=3865..4084):
+    // Days 1..15 color (CPU reads after Day 15), Days 16..20 depth.
+    // ALL 11/11 Day-15 color resolves MUST sync copy (4/4 Pitch + 7/7 Stands)!
+    uint32_t day15_synced = 0;
+    uint32_t baking_depth_cpu_syncs = 0;
+    for (uint32_t cycle = 0u; cycle < 11u; ++cycle) {
+      const uint64_t base_f = 3865u + uint64_t(cycle) * 20u;
+      for (uint32_t day = 0u; day < 15u; ++day) {
+        const bool synced =
+            step_resolve(0u, base_f + day, /*force_reseed=*/(cycle == 0u && day == 0u));
+        W7_3F_CHECK(synced);
+        if (day == 14u) {
+          ++day15_synced;
+          cpu_reads_buffer();
+        }
+      }
+      for (uint32_t day = 15u; day < 20u; ++day) {
+        if (step_resolve(1u, base_f + day, false)) {
+          ++baking_depth_cpu_syncs;
+        }
+      }
+    }
+    W7_3F_CHECK(day15_synced == 11u);
+    W7_3F_CHECK(baking_depth_cpu_syncs == 0u);
+
+    // Match gameplay (fr=6700..8220, 1,521 frames of GPU-only depth shadow
+    // resolves on the exact same 4 MB buffer): STRICTLY 0 cpu_read_syncs!
+    uint32_t gameplay_cpu_syncs = 0;
+    for (uint64_t f = 6700u; f <= 8220u; ++f) {
+      const auto dec =
+          dc::EvaluateUmaReadWatch(rw, 1u, raw_page_read, f, true);
+      if (dec.clear_and_rearm) {
+        raw_page_read = false;
+        watch_armed = true;
+      }
+      if (dec.cpu_read_observed) {
+        ++gameplay_cpu_syncs;
+      }
+    }
+    W7_3F_CHECK(gameplay_cpu_syncs == 0u);
+    W7_3F_CHECK(rearm_count > 0u);
+  }
+
+  // Scenario B: Same-aspect loading -> gameplay reuse (color CPU-read during
+  // loading, then GPU-only color every frame in gameplay): MUST demote cleanly
+  // after 120 + 32 = 152 frames and immediately re-promote if CPU reads again!
+  {
+    dc::UmaReadWatchState rw{};
+    rw.last_copied_aspect = 0u;
+    bool raw_page_read = true;   // CPU read color on frame 100
+    bool watch_armed = false;
+
+    // Frame 100: first credit anchors probe_rearm_frame = 100.
+    auto dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, 100u, true);
+    W7_3F_CHECK(dec.cpu_read_observed && !dec.clear_and_rearm);
+    W7_3F_CHECK(rw.probe_rearm_frame == 100u && !rw.probe_active);
+
+    // Frames 101..219: raw_page_read is still sticky true, MUST NOT reset
+    // probe_rearm_frame!
+    for (uint64_t f = 101u; f <= 219u; ++f) {
+      dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, f, true);
+      W7_3F_CHECK(dec.cpu_read_observed && !dec.clear_and_rearm);
+      W7_3F_CHECK(!rw.probe_active);
+    }
+
+    // Frame 220 (100 + 120): periodic probe arms (clear_and_rearm = true)!
+    dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, 220u, true);
+    W7_3F_CHECK(dec.cpu_read_observed && dec.clear_and_rearm);
+    W7_3F_CHECK(rw.probe_active && rw.probe_rearm_frame == 220u);
+    raw_page_read = false;
+    watch_armed = true;
+
+    // Frames 221..251 (grace window 1..31 frames, no CPU reads): stays synced.
+    for (uint64_t f = 221u; f <= 251u; ++f) {
+      dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, f, true);
+      W7_3F_CHECK(dec.cpu_read_observed && !dec.clear_and_rearm);
+      W7_3F_CHECK(rw.probe_active);
+    }
+
+    // Frame 252 (220 + 32): grace window expires -> demotes back to UNREAD_SKIP!
+    dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, 252u, true);
+    W7_3F_CHECK(!dec.cpu_read_observed && !dec.clear_and_rearm);
+    W7_3F_CHECK((rw.cpu_read_aspects & 1u) == 0u && !rw.probe_active);
+    W7_3F_CHECK(watch_armed);
+
+    // If CPU reads the buffer again later (e.g. next loading screen at fr=400),
+    // watch is still armed -> immediately re-promotes back to cpu_read_observed!
+    raw_page_read = true;
+    watch_armed = false;
+    dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, 400u, true);
+    W7_3F_CHECK(dec.cpu_read_observed && !dec.clear_and_rearm);
+    W7_3F_CHECK((rw.cpu_read_aspects & 1u) != 0u);
+  }
+
+  // Source contracts for Part 3.
+  const fs::path xe_src =
+      repo_root / "emulator-core/src/main/cpp/xenia/src/xenia";
+  const std::string rw_inc =
+      ReadSourceText(xe_src / "gpu/command_processor_resolve_readwatch.inc");
+  const std::string vk_cp_h =
+      ReadSourceText(xe_src / "gpu/vulkan/vulkan_command_processor.h");
+  const std::string vk_cp_cc =
+      ReadSourceText(xe_src / "gpu/vulkan/vulkan_command_processor.cc");
+
+  W7_3F_CHECK(rw_inc.find("void ClearResolvePagesRead(") != std::string::npos);
+  W7_3F_CHECK(rw_inc.find("fetch_and(") != std::string::npos);
+  W7_3F_CHECK(vk_cp_h.find("struct UmaReadWatchState") != std::string::npos);
+  W7_3F_CHECK(vk_cp_h.find("uma_readback_read_watch_state_") !=
+              std::string::npos);
+  W7_3F_CHECK(vk_cp_h.find("uint8_t aspect = 0;") != std::string::npos);
+  // Both XSAV Restore and ShutdownContext MUST clear uma_readback_read_watch_state_.
+  {
+    const auto first_clear =
+        vk_cp_cc.find("uma_readback_read_watch_state_.clear();");
+    W7_3F_CHECK(first_clear != std::string::npos);
+    W7_3F_CHECK(vk_cp_cc.find("uma_readback_read_watch_state_.clear();",
+                              first_clear + 1) != std::string::npos);
+  }
+  W7_3F_CHECK(vk_cp_cc.find("uma_readback_read_watch_state_.erase(evicted_key);") !=
+              std::string::npos);
+  // DrainCompletedUmaReadbacks, sync copy, and prior-resolve copy MUST update
+  // last_copied_aspect.
+  {
+    const std::string pat = "last_copied_aspect =";
+    const auto p1 = vk_cp_cc.find(pat);
+    W7_3F_CHECK(p1 != std::string::npos);
+    const auto p2 = vk_cp_cc.find(pat, p1 + 1);
+    W7_3F_CHECK(p2 != std::string::npos);
+    const auto p3 = vk_cp_cc.find(pat, p2 + 1);
+    W7_3F_CHECK(p3 != std::string::npos);
+  }
+}
+
+// ============================================================================
+// 13. RC5 Part 4: Forza Horizon < 256 KB force_reseed Gating & Stale Gap = 64u
+//     - 36 round-robin 16 KB tiles updated every 23 frames -> 0 force_reseed
+//     - Periodic 32-33 frame >= 256 KB target -> 0 stale_gap reseeds under 64u
+//     - Genuine >= 64 frame cross-scene reuse on >= 256 KB -> force_reseed=true
+//     - 64 KB target still arms read-watch (uma_arm_min_bytes) and syncs on CPU
+//       read without unread-skipping or force_reseed
+// ============================================================================
+void TestForzaSmallTargetReseedGatingAndStaleGap64() {
+  namespace dc = xe::gpu::draw_cuts;
+  W7_3F_CHECK(dc::kUmaReadbackStaleFrameGap == 64u);
+
+  constexpr uint32_t kUmaUnreadMinBytes = 256u * 1024u;
+  constexpr uint32_t kUmaArmMinBytes =
+      std::min(kUmaUnreadMinBytes, uint32_t(64u * 1024u));
+  W7_3F_CHECK(kUmaArmMinBytes == 64u * 1024u);
+
+  std::unordered_map<uint64_t, dc::RecentResolveSigSet> recent_sigs;
+  std::unordered_map<uint64_t, uint64_t> last_write;
+  uint32_t steady_small_reseeds = 0;
+  uint32_t steady_large_reseeds = 0;
+  uint32_t steady_large_unread_skips = 0;
+
+  const uint32_t sig_color = dc::MakeResolveSignature(0u, 0x00000302u);
+  const uint32_t sig_alt = dc::MakeResolveSignature(0u, 0x00000402u);
+
+  auto eval_uma = [&](uint32_t addr, uint32_t len, uint32_t sig, uint64_t frame,
+                      bool mapped_sync_readback, bool cpu_read_observed) {
+    const uint64_t key = (uint64_t(addr) << 32) | len;
+    const bool prev_write = last_write.count(key) != 0u;
+    const bool force_reseed =
+        (mapped_sync_readback || len >= kUmaUnreadMinBytes)
+            ? recent_sigs[key].RecordAndShouldReseed(sig, frame)
+            : false;
+    last_write[key] = frame;
+    const bool unread_skip = !mapped_sync_readback &&
+                             len >= kUmaUnreadMinBytes && !force_reseed &&
+                             prev_write && !cpu_read_observed;
+    return std::pair<bool, bool>{force_reseed, unread_skip};
+  };
+
+  // Seed 36 round-robin 16 KB tiles + one 3,680 KB target (0x1C4E1000) on fr=1.
+  for (uint32_t t = 0u; t < 36u; ++t) {
+    const auto r =
+        eval_uma(0x15EB3000u + t * 0x4000u, 16u * 1024u, sig_color, 1u, false, false);
+    W7_3F_CHECK(!r.first && !r.second);
+  }
+  {
+    const auto r = eval_uma(0x1C4E1000u, 3680u * 1024u, sig_color, 1u, false, false);
+    W7_3F_CHECK(!r.first && !r.second);
+  }
+
+  // Steady gameplay (frames 2..500):
+  // - Each of the 36 16 KB tiles updates every 23 frames (alternating sigs too)
+  //   -> STRICTLY 0 force_reseed!
+  // - 3,680 KB target updates every 32-33 frames -> STRICTLY 0 force_reseed and
+  //   100% UNREAD_SKIP!
+  uint64_t next_large_frame = 33u;
+  uint32_t large_step = 0u;
+  for (uint64_t f = 2u; f <= 500u; ++f) {
+    for (uint32_t t = 0u; t < 36u; ++t) {
+      if ((f - 1u) % 23u == (t % 23u)) {
+        const uint32_t sig = ((f + t) & 1u) ? sig_color : sig_alt;
+        const auto r = eval_uma(0x15EB3000u + t * 0x4000u, 16u * 1024u, sig, f,
+                                false, false);
+        if (r.first) {
+          ++steady_small_reseeds;
+        }
+        W7_3F_CHECK(!r.second);  // < 256 KB NEVER unread-skipped
+      }
+    }
+    if (f == next_large_frame) {
+      const auto r =
+          eval_uma(0x1C4E1000u, 3680u * 1024u, sig_color, f, false, false);
+      if (r.first) {
+        ++steady_large_reseeds;
+      }
+      if (r.second) {
+        ++steady_large_unread_skips;
+      }
+      next_large_frame += (large_step++ & 1u) ? 32u : 33u;
+    }
+  }
+  W7_3F_CHECK(steady_small_reseeds == 0u);
+  W7_3F_CHECK(steady_large_reseeds == 0u);
+  W7_3F_CHECK(steady_large_unread_skips >= 14u);
+
+  // Genuine >= 64 frame cross-scene reuse on 3,680 KB target MUST still reseed!
+  {
+    const auto r =
+        eval_uma(0x1C4E1000u, 3680u * 1024u, sig_color, 600u, false, false);
+    W7_3F_CHECK(r.first && !r.second);
+  }
+
+  // mapped_sync_readback = true (kFast / kAll fallback) MUST still evaluate
+  // RecordAndShouldReseed even for < 256 KB targets!
+  {
+    const auto r1 =
+        eval_uma(0x16000000u, 16u * 1024u, sig_color, 10u, true, false);
+    W7_3F_CHECK(!r1.first);
+    const auto r2 =
+        eval_uma(0x16000000u, 16u * 1024u, sig_alt, 11u, true, false);
+    W7_3F_CHECK(r2.first);
+  }
+
+  // 64 KB lightmap target (>= uma_arm_min_bytes, < uma_unread_min_bytes):
+  // never force_reseed and never unread_skip, yet qualifies for arming & sync
+  // on CPU read!
+  {
+    constexpr uint32_t kLm64Len = 64u * 1024u;
+    W7_3F_CHECK(kLm64Len >= kUmaArmMinBytes && kLm64Len < kUmaUnreadMinBytes);
+    const auto r1 = eval_uma(0x16700000u, kLm64Len, sig_color, 10u, false, false);
+    const auto r2 = eval_uma(0x16700000u, kLm64Len, sig_alt, 100u, false, true);
+    W7_3F_CHECK(!r1.first && !r1.second);
+    W7_3F_CHECK(!r2.first && !r2.second);
+    W7_3F_CHECK(dc::ShouldSyncUmaResolve(false, false, true, false, true, true));
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  const fs::path repo_root = ResolveRepoRoot(argc, argv);
   TestPhysicalReadWatchBitmap();
   TestClampSystemPageRangeAvoidingReadWatch();
   TestResolveReadWatchRearmAfterCpuWrite();
@@ -1228,7 +1898,11 @@ int main(int argc, char** argv) {
   TestDepthToColorTransitionAndStaleFrameGap();
   TestHeldGuestSignalWaitsForPendingUmaReadbackDrain();
   TestBoundedWaitColdShadowPipeline();
-  TestSourceContracts(ResolveRepoRoot(argc, argv));
+  TestInPassAndDirectResolvePopulateCopyDestInfoOut(repo_root);
+  TestCrossAliasPhysicalReadWatchProtection(repo_root);
+  TestAspectScopedCpuReadAndProbeDemotion(repo_root);
+  TestForzaSmallTargetReseedGatingAndStaleGap64();
+  TestSourceContracts(repo_root);
   std::printf("wave7_onda3f_readback_fix_test: PASS\n");
   return 0;
 }

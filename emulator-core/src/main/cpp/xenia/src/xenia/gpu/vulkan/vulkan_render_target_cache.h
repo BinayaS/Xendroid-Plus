@@ -1926,7 +1926,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       draw_util::ResolveCopyShaderIndex copy_shader, uint32_t dump_base,
       uint32_t dump_row_length_used, uint32_t dump_rows, uint32_t dump_pitch,
       VulkanSharedMemory& shared_memory, VulkanTextureCache& texture_cache,
-      uint32_t& written_address_out, uint32_t& written_length_out);
+      uint32_t& written_address_out, uint32_t& written_length_out,
+      bool* written_scaled_out = nullptr);
 
   // Writes contents of host render targets within rectangles from
   // ResolveInfo::GetCopyEdramTileSpan to edram_buffer_ - with the plain 1x1

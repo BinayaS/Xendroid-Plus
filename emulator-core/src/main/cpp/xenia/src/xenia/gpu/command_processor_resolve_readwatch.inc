@@ -77,15 +77,40 @@ bool AnyResolvePageRead(uint32_t base, uint32_t length) const {
   return false;
 }
 
+// Clears the guest pages in [base, base + length) from the CPU-read bitset
+// before re-arming physical read watches (e.g. on aspect mismatch or periodic
+// probe). Atomic fetch_and matches MarkResolvePagesRead's fetch_or.
+void ClearResolvePagesRead(uint32_t base, uint32_t length) {
+  if (!resolve_read_pages_ || !length) {
+    return;
+  }
+  const uint32_t page_count = SharedMemory::kBufferSize >> 12;
+  uint32_t first_page = base >> 12;
+  if (first_page >= page_count) {
+    return;
+  }
+  uint32_t last_page = static_cast<uint32_t>(std::min<uint64_t>(
+      (uint64_t(base) + length - 1u) >> 12, page_count - 1u));
+  for (uint32_t page = first_page; page <= last_page; ++page) {
+    resolve_read_pages_[page >> 6].fetch_and(~(uint64_t(1) << (page & 63)),
+                                             std::memory_order_seq_cst);
+  }
+}
+
 // Arms a resolve range for read watching if not already armed, evicting the
 // oldest key past the cap. Also re-arms when a prior CPU write cleared
 // notify_on_read on any page of an unread range (#163). Returns true if this is
 // the first resolve of the range; sets *out_rearmed = true (if non-null) when a
-// previously tracked unread range had to be re-armed after a CPU write.
+// previously tracked unread range had to be re-armed after a CPU write; sets
+// *out_evicted_key (if non-null) to the evicted key when capacity is exceeded.
 bool TryArmResolveReadWatch(uint64_t resolve_key, uint32_t address,
-                            uint32_t length, bool* out_rearmed = nullptr) {
+                            uint32_t length, bool* out_rearmed = nullptr,
+                            uint64_t* out_evicted_key = nullptr) {
   if (out_rearmed) {
     *out_rearmed = false;
+  }
+  if (out_evicted_key) {
+    *out_evicted_key = 0;
   }
   if (!resolve_armed_keys_.insert(resolve_key).second) {
     // Already tracked by an earlier resolve of this range. If the CPU has not
@@ -109,6 +134,9 @@ bool TryArmResolveReadWatch(uint64_t resolve_key, uint32_t address,
     resolve_armed_keys_.erase(evicted_key);
     resolve_armed_recent_sigs_.erase(evicted_key);
     resolve_armed_key_order_.pop_front();
+    if (out_evicted_key) {
+      *out_evicted_key = evicted_key;
+    }
   }
   memory_->EnablePhysicalMemoryAccessCallbacks(address, length, false, true);
   return true;

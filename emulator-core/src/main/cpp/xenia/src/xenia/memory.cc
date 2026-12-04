@@ -1088,6 +1088,17 @@ void Memory::EnablePhysicalMemoryAccessCallbacks(
   }
 }
 
+void Memory::DisarmPhysicalReadWatches(uint32_t physical_address,
+                                       uint32_t length) {
+  if (!length) {
+    return;
+  }
+  heaps_.vA0000000.DisarmReadWatches(physical_address, length);
+  heaps_.vC0000000.DisarmReadWatches(physical_address, length);
+  heaps_.vE0000000.DisarmReadWatches(physical_address, length);
+  ClearPhysicalReadWatchArmed(physical_address, length);
+}
+
 void Memory::SetPhysicalAliasSkipHostProtect(bool skip) {
   heaps_.physical.set_skip_host_protect(skip);
 }
@@ -3590,6 +3601,11 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
   auto global_lock = global_critical_region_.Acquire();
 
   uint32_t parent_address = GetPhysicalAddress(address);
+  // Disarm cross-alias read watches across vA/vC/vE BEFORE decommitting in
+  // parent_heap_ so no alias view retains orphaned PROT_NONE pages.
+  if (memory_ && size) {
+    memory_->DisarmPhysicalReadWatches(parent_address, size);
+  }
   if (!parent_heap_->Decommit(parent_address, size)) {
     XELOGE("PhysicalHeap::Decommit failed due to parent heap failure");
     return false;
@@ -3605,7 +3621,14 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
 bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   auto global_lock = global_critical_region_.Acquire();
 
+  uint32_t region_size = 0;
+  const bool has_region = QuerySize(base_address, &region_size);
   uint32_t parent_base_address = GetPhysicalAddress(base_address);
+  // Disarm cross-alias read watches across vA/vC/vE BEFORE releasing in
+  // parent_heap_ so no alias view retains orphaned PROT_NONE pages.
+  if (memory_ && has_region && region_size) {
+    memory_->DisarmPhysicalReadWatches(parent_base_address, region_size);
+  }
   if (!parent_heap_->Release(parent_base_address, out_region_size)) {
     XELOGE("PhysicalHeap::Release failed due to parent heap failure");
     return false;
@@ -3619,8 +3642,7 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // state of the allocator as of February 24th, 2020). If memory is invalidated
   // in Alloc instead, Alloc won't be aware of callbacks enabled in other heaps,
   // thus callback handlers will keep considering this range valid forever.
-  uint32_t region_size;
-  if (QuerySize(base_address, &region_size)) {
+  if (has_region) {
     TriggerCallbacks(std::move(global_lock), base_address, region_size, true,
                      true, true, true);
   }
@@ -3823,23 +3845,31 @@ XE_NOINLINE void PhysicalHeap::EnableAccessCallbacksInner(
     // Don't do anything with inaccessible pages - don't protect, don't enable
     // callbacks - because real access violations are needed there. And don't
     // enable invalidation notifications for read-only pages for the same
-    // reason.
-    if (current_page_access != xe::memory::PageAccess::kNoAccess) {
-      if constexpr (enable_invalidation_notifications) {
-        if (current_page_access != xe::memory::PageAccess::kReadOnly &&
-            (page_flags_block.notify_on_invalidation & page_flags_bit) == 0) {
-          page_flags_block.notify_on_invalidation |= page_flags_bit;
-          // A read-watched page is already protected no-access, stricter than
-          // read-only, so don't loosen it here.
-          if ((page_flags_block.notify_on_read & page_flags_bit) == 0) {
-            protect_system_page = true;
-          }
+    // reason. Keep the hot write-watch path strictly on SystemPageGuestAccess
+    // (zero extra mprotect overhead).
+    if constexpr (enable_invalidation_notifications) {
+      if (current_page_access == xe::memory::PageAccess::kReadWrite &&
+          (page_flags_block.notify_on_invalidation & page_flags_bit) == 0) {
+        page_flags_block.notify_on_invalidation |= page_flags_bit;
+        // A read-watched page is already protected no-access, stricter than
+        // read-only, so don't loosen it here.
+        if ((page_flags_block.notify_on_read & page_flags_bit) == 0) {
+          protect_system_page = true;
         }
       }
-      if constexpr (enable_data_providers) {
-        // Read watches protect the page no-access, so an accessible page not
-        // yet read-watched needs protecting.
-        if ((page_flags_block.notify_on_read & page_flags_bit) == 0) {
+    }
+    if constexpr (enable_data_providers) {
+      // Read watches protect the page no-access, so an accessible page not
+      // yet read-watched needs protecting. On POSIX/Android, check
+      // parent_heap_ via SystemPageReadWatchGuestAccess so cross-alias reads
+      // (e.g. cached 0xA0000000 for memory allocated in 0xE0000000/0xC0000000)
+      // also receive PROT_NONE and trigger read callbacks (#163).
+      if ((page_flags_block.notify_on_read & page_flags_bit) == 0) {
+        const xe::memory::PageAccess rw_access =
+            current_page_access != xe::memory::PageAccess::kNoAccess
+                ? current_page_access
+                : SystemPageReadWatchGuestAccess(i);
+        if (rw_access != xe::memory::PageAccess::kNoAccess) {
           protect_system_page = true;
           page_flags_block.notify_on_read |= page_flags_bit;
         }
@@ -3935,8 +3965,9 @@ bool PhysicalHeap::TriggerCallbacks(
       // No read watch here. If the guest mapping is accessible this is a race
       // with another thread that cleared the watch, so retry. If it is
       // no-access it is a genuine access violation, so propagate. Checked via
-      // the page table to stay signal safe.
-      return SystemPageGuestAccess(system_page_first) !=
+      // the page table (and parent_heap_ on POSIX cross-alias views) to stay
+      // signal safe.
+      return SystemPageReadWatchGuestAccess(system_page_first) !=
              xe::memory::PageAccess::kNoAccess;
     }
     uint32_t physical_address_offset = GetPhysicalAddress(heap_base_);
@@ -3965,7 +3996,8 @@ bool PhysicalHeap::TriggerCallbacks(
         if (!(flags.notify_on_read & bit)) {
           continue;
         }
-        xe::memory::PageAccess guest_access = SystemPageGuestAccess(i);
+        xe::memory::PageAccess guest_access =
+            SystemPageReadWatchGuestAccess(i);
         xe::memory::PageAccess target;
         if (guest_access == xe::memory::PageAccess::kNoAccess) {
           target = xe::memory::PageAccess::kNoAccess;
@@ -3974,8 +4006,9 @@ bool PhysicalHeap::TriggerCallbacks(
         } else {
           target = guest_access;
         }
-        xe::memory::Protect(protect_base + (i << system_page_shift_),
-                            system_page_size_, target);
+        xe::memory::Protect(
+            protect_base + (size_t(i) << system_page_shift_),
+            system_page_size_, target);
         CountAccessCallbackProtect(true, 1);
       }
     }
@@ -4019,7 +4052,7 @@ bool PhysicalHeap::TriggerCallbacks(
     // MMIOHandler::ExceptionCallback. If the guest doesn't permit the write
     // either, retrying it faults forever, so report it unhandled and let the
     // violation surface.
-    return SystemPageGuestAccess(system_page_first) ==
+    return SystemPageReadWatchGuestAccess(system_page_first) ==
            xe::memory::PageAccess::kReadWrite;
   }
 
@@ -4105,7 +4138,13 @@ bool PhysicalHeap::TriggerCallbacks(
     if (coalesce && !invalidate_unwatched) {
       bool all_writable = true;
       for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
-        if (SystemPageGuestAccess(i) != xe::memory::PageAccess::kReadWrite) {
+        const bool has_read_watch =
+            (system_page_flags_[i >> 6].notify_on_read &
+             (uint64_t(1) << (i & 63))) != 0;
+        const xe::memory::PageAccess page_access =
+            has_read_watch ? SystemPageReadWatchGuestAccess(i)
+                           : SystemPageGuestAccess(i);
+        if (page_access != xe::memory::PageAccess::kReadWrite) {
           all_writable = false;
           break;
         }
@@ -4126,10 +4165,11 @@ bool PhysicalHeap::TriggerCallbacks(
       for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
         // Check if need to allow writing to this page. Read-watched pages are
         // unprotected here too so a write to one doesn't re-fault.
+        const uint64_t bit = uint64_t(1) << (i & 63);
+        const SystemPageFlagsBlock& flags = system_page_flags_[i >> 6];
+        const bool has_read_watch = (flags.notify_on_read & bit) != 0;
         bool unprotect_page =
-            ((system_page_flags_[i >> 6].notify_on_invalidation |
-              system_page_flags_[i >> 6].notify_on_read) &
-             (uint64_t(1) << (i & 63))) != 0;
+            ((flags.notify_on_invalidation | flags.notify_on_read) & bit) != 0;
         // Bridge across unwatched guest-writable gaps to avoid splitting runs.
         if (!unprotect_page && coalesce &&
             unprotect_system_page_first != UINT32_MAX &&
@@ -4137,7 +4177,10 @@ bool PhysicalHeap::TriggerCallbacks(
           unprotect_page = true;
         }
         if (unprotect_page) {
-          if (SystemPageGuestAccess(i) != xe::memory::PageAccess::kReadWrite) {
+          const xe::memory::PageAccess page_access =
+              has_read_watch ? SystemPageReadWatchGuestAccess(i)
+                             : SystemPageGuestAccess(i);
+          if (page_access != xe::memory::PageAccess::kReadWrite) {
             unprotect_page = false;
           }
         }
@@ -4217,6 +4260,88 @@ uint32_t PhysicalHeap::GetPhysicalAddress(uint32_t address) const {
   return address;
 }
 
+void PhysicalHeap::DisarmReadWatches(uint32_t physical_address,
+                                     uint32_t length) {
+  if (!length) {
+    return;
+  }
+  uint32_t physical_address_offset = GetPhysicalAddress(heap_base_);
+  if (physical_address < physical_address_offset) {
+    if (physical_address_offset - physical_address >= length) {
+      return;
+    }
+    length -= physical_address_offset - physical_address;
+    physical_address = physical_address_offset;
+  }
+  uint32_t heap_relative_address = physical_address - physical_address_offset;
+  if (heap_relative_address >= heap_size_) {
+    return;
+  }
+  length = std::min(length, heap_size_ - heap_relative_address);
+  if (length == 0) {
+    return;
+  }
+
+  uint32_t system_page_first =
+      (heap_relative_address + host_address_offset()) >> system_page_shift_;
+  uint32_t system_page_last =
+      (heap_relative_address + length - 1 + host_address_offset()) >>
+      system_page_shift_;
+  system_page_last = std::min(system_page_last, system_page_count_ - 1);
+  assert_true(system_page_first <= system_page_last);
+
+  auto global_lock = global_critical_region_.Acquire();
+  uint8_t* protect_base = membase_ + heap_base_;
+  uint32_t run_start = UINT32_MAX;
+  xe::memory::PageAccess run_access = xe::memory::PageAccess::kNoAccess;
+  for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
+    SystemPageFlagsBlock& blk = system_page_flags_[i >> 6];
+    const uint64_t bit = uint64_t(1) << (i & 63);
+    if (blk.notify_on_read & bit) {
+      blk.notify_on_read &= ~bit;
+      if (!skip_host_protect_) {
+        xe::memory::PageAccess access;
+        if (blk.notify_on_invalidation & bit) {
+          access = xe::memory::PageAccess::kReadOnly;
+        } else {
+#if XE_PLATFORM_WIN32
+          access = SystemPageGuestAccess(i);
+#else
+          const xe::memory::PageAccess local_access = SystemPageGuestAccess(i);
+          access = local_access != xe::memory::PageAccess::kNoAccess
+                       ? local_access
+                       : xe::memory::PageAccess::kReadWrite;
+#endif
+        }
+        if (run_start == UINT32_MAX) {
+          run_start = i;
+          run_access = access;
+        } else if (access != run_access) {
+          xe::memory::Protect(
+              protect_base + (size_t(run_start) << system_page_shift_),
+              size_t(i - run_start) << system_page_shift_, run_access);
+          CountAccessCallbackProtect(true, i - run_start);
+          run_start = i;
+          run_access = access;
+        }
+      }
+    } else if (run_start != UINT32_MAX) {
+      xe::memory::Protect(
+          protect_base + (size_t(run_start) << system_page_shift_),
+          size_t(i - run_start) << system_page_shift_, run_access);
+      CountAccessCallbackProtect(true, i - run_start);
+      run_start = UINT32_MAX;
+    }
+  }
+  if (run_start != UINT32_MAX) {
+    xe::memory::Protect(
+        protect_base + (size_t(run_start) << system_page_shift_),
+        size_t(system_page_last + 1 - run_start) << system_page_shift_,
+        run_access);
+    CountAccessCallbackProtect(true, system_page_last + 1 - run_start);
+  }
+}
+
 void PhysicalHeap::ResetWriteWatches() {
   bool any_read_watch = false;
   if (skip_host_protect_) {
@@ -4242,12 +4367,20 @@ void PhysicalHeap::ResetWriteWatches() {
     const bool watched =
         ((blk.notify_on_invalidation | blk.notify_on_read) & bit) != 0;
     if (watched) {
-      if (blk.notify_on_read & bit) {
+      const bool had_read_watch = (blk.notify_on_read & bit) != 0;
+      if (had_read_watch) {
         any_read_watch = true;
       }
       blk.notify_on_invalidation &= ~bit;
       blk.notify_on_read &= ~bit;
-      const xe::memory::PageAccess access = SystemPageGuestAccess(i);
+      xe::memory::PageAccess access =
+          had_read_watch ? SystemPageReadWatchGuestAccess(i)
+                         : SystemPageGuestAccess(i);
+#if !XE_PLATFORM_WIN32
+      if (had_read_watch && access == xe::memory::PageAccess::kNoAccess) {
+        access = xe::memory::PageAccess::kReadWrite;
+      }
+#endif
       if (run_start == UINT32_MAX) {
         run_start = i;
         run_access = access;

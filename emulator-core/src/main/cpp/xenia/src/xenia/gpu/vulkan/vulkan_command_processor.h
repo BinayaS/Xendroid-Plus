@@ -624,13 +624,14 @@ class PendingUmaReadbackQueue {
     uint32_t address = 0;
     uint32_t length = 0;
     uint64_t submission = 0;
+    uint8_t aspect = 0;
   };
 
   explicit PendingUmaReadbackQueue(size_t max_entries = kDefaultMaxEntries)
       : max_entries_(max_entries ? max_entries : 1u) {}
 
   void EnqueueOrUpdate(uint64_t key, uint32_t address, uint32_t length,
-                       uint64_t submission) {
+                       uint64_t submission, uint8_t aspect = 0) {
     if (!length || !submission) {
       return;
     }
@@ -638,8 +639,9 @@ class PendingUmaReadbackQueue {
     if (it != entries_.end()) {
       it->second.address = address;
       it->second.length = length;
-      if (submission > it->second.submission) {
+      if (submission >= it->second.submission) {
         it->second.submission = submission;
+        it->second.aspect = aspect;
       }
       return;
     }
@@ -652,7 +654,12 @@ class PendingUmaReadbackQueue {
       }
       entries_.erase(oldest);
     }
-    entries_.emplace(key, Entry{key, address, length, submission});
+    entries_.emplace(key, Entry{key, address, length, submission, aspect});
+  }
+
+  uint8_t PeekAspect(uint64_t key, uint8_t fallback = 0) const {
+    auto it = entries_.find(key);
+    return it != entries_.end() ? it->second.aspect : fallback;
   }
 
   void Cancel(uint64_t key) { entries_.erase(key); }
@@ -716,6 +723,91 @@ inline bool ShouldSyncUmaResolve(bool mapped_sync_readback,
       !mapped_sync_readback && readback_resolve_sync && cpu_read_observed;
   return (mapped_sync_readback && stall_after_copy) || !prev_write ||
          force_reseed || cpu_read_sync;
+}
+
+// Aspect-scoped and re-armable CPU-read tracking for UMA resolve readback
+// (#163): credits a CPU read fault strictly to `last_copied_aspect` (updated
+// only when bytes are actually copied to guest RAM, never on UNREAD_SKIP), so
+// FIFA 19's color lightmap baking stays 100% synced while gameplay reuse of
+// the same 4 MiB buffers as GPU-only depth shadow maps stays at 0 sync stalls.
+// A periodic re-arm probe (interval 120 frames, grace 32 frames — strictly
+// wider than FIFA 19's 20-frame lightmap cycle) also demotes same-aspect
+// loading->gameplay reuse back to UNREAD_SKIP once CPU reads stop.
+constexpr uint64_t kUmaCpuReadProbeIntervalFrames = 120u;
+constexpr uint64_t kUmaCpuReadProbeGraceFrames = 32u;
+
+struct UmaReadWatchState {
+  uint8_t last_copied_aspect = 0xFFu;
+  uint8_t cpu_read_aspects = 0u;
+  uint64_t probe_rearm_frame = 0u;
+  bool probe_active = false;
+};
+
+struct UmaReadWatchDecision {
+  bool cpu_read_observed = false;
+  bool clear_and_rearm = false;
+};
+
+inline UmaReadWatchDecision EvaluateUmaReadWatch(
+    UmaReadWatchState& state, uint8_t aspect, bool raw_page_read,
+    uint64_t current_frame, bool eligible_for_probe) {
+  UmaReadWatchDecision decision{};
+  const uint8_t cur_aspect = aspect & 1u;
+  const uint8_t aspect_bit = uint8_t(1u << cur_aspect);
+
+  if (raw_page_read) {
+    const uint8_t credited_aspect =
+        (state.last_copied_aspect <= 1u) ? state.last_copied_aspect : cur_aspect;
+    const uint8_t credited_bit = uint8_t(1u << credited_aspect);
+    const bool first_credit = (state.cpu_read_aspects & credited_bit) == 0u;
+    state.cpu_read_aspects |= credited_bit;
+    if (first_credit || state.probe_active) {
+      // Fresh CPU read fault observed (first read for this aspect, or a new
+      // fault after a probe cleared resolve_read_pages_ and re-armed). Do not
+      // advance probe_rearm_frame on sticky already-credited raw_page_read bits
+      // while probe_active is false, or the 120-frame interval would never
+      // elapse.
+      state.probe_active = false;
+      state.probe_rearm_frame = current_frame;
+    }
+  }
+
+  decision.cpu_read_observed = (state.cpu_read_aspects & aspect_bit) != 0u;
+
+  if (raw_page_read && !decision.cpu_read_observed) {
+    // Fault belonged to the other aspect; clear shared read-page bits and
+    // re-arm the physical read watch so the current aspect stays watched.
+    decision.clear_and_rearm = true;
+    return decision;
+  }
+
+  if (decision.cpu_read_observed && eligible_for_probe) {
+    if (!state.probe_active) {
+      if (state.probe_rearm_frame == 0u) {
+        state.probe_rearm_frame = current_frame;
+      } else if (current_frame >= state.probe_rearm_frame &&
+                 (current_frame - state.probe_rearm_frame) >=
+                     kUmaCpuReadProbeIntervalFrames) {
+        state.probe_active = true;
+        state.probe_rearm_frame = current_frame;
+        decision.clear_and_rearm = true;
+      }
+    } else if (state.last_copied_aspect <= 1u &&
+               state.last_copied_aspect != cur_aspect) {
+      // The other aspect occupied guest RAM while the probe was pending;
+      // re-anchor the grace window now that cur_aspect is active again.
+      state.probe_rearm_frame = current_frame;
+      decision.clear_and_rearm = true;
+    } else if (current_frame >= state.probe_rearm_frame &&
+               (current_frame - state.probe_rearm_frame) >=
+                   kUmaCpuReadProbeGraceFrames) {
+      state.cpu_read_aspects &= uint8_t(~aspect_bit);
+      state.probe_active = false;
+      state.probe_rearm_frame = current_frame;
+      decision.cpu_read_observed = false;
+    }
+  }
+  return decision;
 }
 
 // Bounded cold-pipeline wait gate: waits on color-writing draws and on the
@@ -3041,6 +3133,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // signatures skip with 0 reseeds/frame (Forza Horizon #65).
   std::unordered_map<uint64_t, draw_cuts::RecentResolveSigSet>
       uma_readback_recent_sigs_;
+  // Aspect-scoped and re-armable CPU-read watch state per UMA resolve key
+  // (#163) so cross-aspect and loading->gameplay buffer reuse stays free of
+  // permanent sync stalls.
+  std::unordered_map<uint64_t, draw_cuts::UmaReadWatchState>
+      uma_readback_read_watch_state_;
   // Pending async UMA resolves waiting for submission retirement (#163).
   draw_cuts::PendingUmaReadbackQueue pending_uma_readbacks_;
   // True when the open submission recorded at least one pending UMA resolve

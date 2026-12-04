@@ -18,7 +18,7 @@ namespace xe {
 namespace gpu {
 namespace draw_cuts {
 
-constexpr uint64_t kUmaReadbackStaleFrameGap = 16u;
+constexpr uint64_t kUmaReadbackStaleFrameGap = 64u;
 
 // 8-slot LRU cache of recent resolve signatures per (address, length) key.
 // Distinguishes one-shot aspect/format transitions (FIFA 19 #163: depth->color

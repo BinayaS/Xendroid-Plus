@@ -3577,7 +3577,8 @@ bool VulkanRenderTargetCache::TryDirectHostResolveCopy(
     draw_util::ResolveCopyShaderIndex copy_shader, uint32_t dump_base,
     uint32_t dump_row_length_used, uint32_t dump_rows, uint32_t dump_pitch,
     VulkanSharedMemory& shared_memory, VulkanTextureCache& texture_cache,
-    uint32_t& written_address_out, uint32_t& written_length_out) {
+    uint32_t& written_address_out, uint32_t& written_length_out,
+    bool* written_scaled_out) {
   if (GetPath() != Path::kHostRenderTargets ||
       !direct_host_resolve_constants_pool_) {
     return false;
@@ -4568,6 +4569,9 @@ bool VulkanRenderTargetCache::TryDirectHostResolveCopy(
 
   written_address_out = resolve_info.copy_dest_extent_start;
   written_length_out = resolve_info.copy_dest_extent_length;
+  if (written_scaled_out) {
+    *written_scaled_out = scaled_buffer_ready;
+  }
   return true;
 }
 
@@ -4579,6 +4583,9 @@ bool VulkanRenderTargetCache::Resolve(
   SCOPE_profile_cpu_f("gpu");
   written_address_out = 0;
   written_length_out = 0;
+  if (copy_dest_info_out) {
+    *copy_dest_info_out = {};
+  }
   if (written_scaled_out) {
     *written_scaled_out = false;
   }
@@ -4794,12 +4801,14 @@ bool VulkanRenderTargetCache::Resolve(
           }
         }
       }
+      bool direct_host_scaled = false;
       if (!copied && cvars::vulkan_direct_host_resolve &&
           copy_shader != draw_util::ResolveCopyShaderIndex::kUnknown) {
         copied = TryDirectHostResolveCopy(
             resolve_info, copy_shader_constants, copy_shader, dump_base,
             dump_row_length_used, dump_rows, dump_pitch, shared_memory,
-            texture_cache, written_address_out, written_length_out);
+            texture_cache, written_address_out, written_length_out,
+            &direct_host_scaled);
         direct_host_used = copied;
         // vulkan_resolve_dest_diag: what a resolve the direct path refused
         // looks like (once per resolve kind), to tell which condition failed.
@@ -4826,6 +4835,14 @@ bool VulkanRenderTargetCache::Resolve(
               uint32_t(
                   resolve_info.copy_dest_coordinate_info.copy_sample_select),
               uint32_t(copy_shader), dump_row_length_used, dump_rows);
+        }
+      }
+      if (copied) {
+        if (copy_dest_info_out) {
+          *copy_dest_info_out = resolve_info.copy_dest_info;
+        }
+        if (written_scaled_out) {
+          *written_scaled_out = direct_host_scaled;
         }
       }
       if (!copied || cvars::vulkan_in_pass_resolve_debug_dump) {

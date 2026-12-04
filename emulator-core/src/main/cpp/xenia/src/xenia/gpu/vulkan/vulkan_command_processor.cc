@@ -1434,6 +1434,7 @@ bool VulkanCommandProcessor::Restore(ByteStream* stream) {
   uma_readback_last_write_.clear();
   uma_readback_last_copied_.clear();
   uma_readback_recent_sigs_.clear();
+  uma_readback_read_watch_state_.clear();
   uma_readback_last_read_frame_.clear();
   uma_readbacks_in_submission_ = false;
   uma_readback_signal_submission_ = 0;
@@ -3276,6 +3277,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   uma_readback_last_write_.clear();
   uma_readback_last_copied_.clear();
   uma_readback_recent_sigs_.clear();
+  uma_readback_read_watch_state_.clear();
   uma_readback_last_read_frame_.clear();
   uma_readbacks_in_submission_ = false;
   uma_readback_signal_submission_ = 0;
@@ -10570,6 +10572,8 @@ void VulkanCommandProcessor::DrainCompletedUmaReadbacks(
           last_copied = entry.submission;
         }
         uma_readback_last_read_frame_[entry.key] = frame_current_;
+        uma_readback_read_watch_state_[entry.key].last_copied_aspect =
+            entry.aspect;
       });
 }
 
@@ -10778,9 +10782,9 @@ bool VulkanCommandProcessor::IssueCopy() {
     }
   }
 
-  uint32_t written_address, written_length;
-  reg::RB_COPY_DEST_INFO copy_dest_info;
-  bool is_scaled;
+  uint32_t written_address = 0, written_length = 0;
+  reg::RB_COPY_DEST_INFO copy_dest_info = {};
+  bool is_scaled = false;
   // merge_tiling_bands: a later band is resolved from its rows.
   render_target_cache_->SetTilingBandResolveRows(
       tiling_band_merge_active() && tiling_band() > 0 &&
@@ -10880,9 +10884,8 @@ bool VulkanCommandProcessor::IssueCopy() {
       const auto lw_it = uma_readback_last_write_.find(resolve_key);
       const uint64_t prev_write =
           lw_it != uma_readback_last_write_.end() ? lw_it->second : 0;
-      const bool force_reseed =
-          uma_readback_recent_sigs_[resolve_key].RecordAndShouldReseed(
-              resolve_sig, frame_current_);
+      const uint8_t aspect =
+          uint8_t(copy_control.copy_src_select >= 4u ? 1u : 0u);
       // readback_resolve_uma_read_watch: a range seeded before is copied
       // again only once the CPU has read it (UMA mode only;
       // DecideResolveHostCopy already handled kFast/kAll). If a prior CPU write
@@ -10890,27 +10893,53 @@ bool VulkanCommandProcessor::IssueCopy() {
       // rearmed=true so this resolve still seeds guest RAM asynchronously.
       // Arm read-watching down to min(uma_unread_min_bytes, 64 KB) so CPU-read
       // scratch bakes >= 64 KB (e.g. FIFA 19 #163 128x128 DXT4_5 lightmaps) are
-      // detected and synced, while unread skipping stays strictly at
-      // written_length >= uma_unread_min_bytes (256 KB default) so < 256 KB
-      // targets (e.g. NFS:MW auto-exposure) are never unread-skipped.
+      // detected and synced, while unread skipping and force_reseed gating stay
+      // strictly at written_length >= uma_unread_min_bytes (256 KB default) so
+      // < 256 KB targets (e.g. Forza Horizon 16 KB decal tiles and NFS:MW
+      // auto-exposure) never unread-skip or trigger wasted synchronous
+      // force_reseed pipeline drains.
       // Unseen aspect/format transitions (depth <-> color or color A -> color B
       // on a reused scratch buffer, #163) and stale cross-scene reuse
-      // (>= 16 frames) set force_reseed so unread skipping never leaves stale
-      // bytes in guest RAM, while up to 8 steady-state per-frame recurring
-      // signatures stay warm with 0 reseeds/frame (Forza Horizon #65).
+      // (>= kUmaReadbackStaleFrameGap frames) set force_reseed so unread
+      // skipping never leaves stale bytes in guest RAM, while up to 8
+      // steady-state per-frame recurring signatures stay warm with 0
+      // reseeds/frame (Forza Horizon #65).
       const uint32_t uma_unread_min_bytes =
           uint32_t(
               std::max(cvars::readback_resolve_uma_read_watch_min_kb, 0)) *
           1024u;
       const uint32_t uma_arm_min_bytes =
           std::min(uma_unread_min_bytes, uint32_t(64u * 1024u));
+      const bool force_reseed =
+          (mapped_sync_readback || written_length >= uma_unread_min_bytes)
+              ? uma_readback_recent_sigs_[resolve_key].RecordAndShouldReseed(
+                    resolve_sig, frame_current_)
+              : false;
       bool cpu_read_observed = false;
       if (!mapped_sync_readback && cvars::readback_resolve_uma_read_watch &&
           written_length >= uma_arm_min_bytes) {
         bool rearmed = false;
+        uint64_t evicted_key = 0;
         const bool first_watched = TryArmResolveReadWatch(
-            resolve_key, written_address, written_length, &rearmed);
-        cpu_read_observed = AnyResolvePageRead(written_address, written_length);
+            resolve_key, written_address, written_length, &rearmed,
+            &evicted_key);
+        if (evicted_key) {
+          uma_readback_read_watch_state_.erase(evicted_key);
+        }
+        const bool raw_page_read =
+            AnyResolvePageRead(written_address, written_length);
+        auto& rw = uma_readback_read_watch_state_[resolve_key];
+        const draw_cuts::UmaReadWatchDecision rw_decision =
+            draw_cuts::EvaluateUmaReadWatch(
+                rw, aspect, raw_page_read, frame_current_,
+                written_length >= uma_unread_min_bytes);
+        cpu_read_observed = rw_decision.cpu_read_observed;
+        if (rw_decision.clear_and_rearm) {
+          ClearResolvePagesRead(written_address, written_length);
+          memory_->EnablePhysicalMemoryAccessCallbacks(written_address,
+                                                       written_length, false,
+                                                       true);
+        }
         if (written_length >= uma_unread_min_bytes && !first_watched &&
             !rearmed && !force_reseed && prev_write && !cpu_read_observed) {
           ++vk_frame_sync_stats_.rb_uma_unread;
@@ -10924,6 +10953,8 @@ bool VulkanCommandProcessor::IssueCopy() {
           PopDebugMarker();
           return true;
         }
+      } else if (mapped_sync_readback) {
+        cpu_read_observed = AnyResolvePageRead(written_address, written_length);
       }
       if (draw_cuts::ShouldSyncUmaResolve(
               mapped_sync_readback, stall_after_copy, prev_write != 0,
@@ -10959,6 +10990,7 @@ bool VulkanCommandProcessor::IssueCopy() {
         uma_readback_last_copied_[resolve_key] = resolve_submission;
         uma_readback_last_read_frame_[resolve_key] = frame_current_;
         uma_readback_last_write_[resolve_key] = resolve_submission;
+        uma_readback_read_watch_state_[resolve_key].last_copied_aspect = aspect;
         PopDebugMarker();
         return true;
       }
@@ -10991,21 +11023,27 @@ bool VulkanCommandProcessor::IssueCopy() {
                   updated_copied < prev_write;
       }
       if (do_read) {
+        const uint8_t prev_aspect =
+            pending_uma_readbacks_.PeekAspect(resolve_key, aspect);
         InsertDebugMarker("Resolve Readback (uma): 0x%08X, %u bytes",
                           written_address, written_length);
         CopyUmaResolveToGuestRam(written_address, written_length);
         uma_readback_last_copied_[resolve_key] = prev_write;
         uma_readback_last_read_frame_[resolve_key] = frame_current_;
+        uma_readback_read_watch_state_[resolve_key].last_copied_aspect =
+            prev_aspect;
       }
-      pending_uma_readbacks_.EnqueueOrUpdate(
-          resolve_key, written_address, written_length, resolve_submission);
+      pending_uma_readbacks_.EnqueueOrUpdate(resolve_key, written_address,
+                                             written_length, resolve_submission,
+                                             aspect);
       uma_readbacks_in_submission_ = true;
       // Only hold guest signals for resolves the CPU has actually been
-      // observed reading; GPU-only resolves (e.g. unwatched targets) must never
-      // stall guest fences or trigger vkGetFenceStatus polling. When
-      // readback_resolve_sync=false, CPU-read resolves take this async path and
-      // still hold guest signals until the readback drains.
-      if (AnyResolvePageRead(written_address, written_length)) {
+      // observed reading for this aspect; GPU-only resolves (e.g. unwatched
+      // targets or opposite-aspect reuse) must never stall guest fences or
+      // trigger vkGetFenceStatus polling. When readback_resolve_sync=false,
+      // CPU-read resolves take this async path and still hold guest signals
+      // until the readback drains.
+      if (cpu_read_observed) {
         uma_readback_signal_submission_ =
             std::max(uma_readback_signal_submission_, resolve_submission);
       }

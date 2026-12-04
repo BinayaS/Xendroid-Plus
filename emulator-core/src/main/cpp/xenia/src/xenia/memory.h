@@ -226,6 +226,37 @@ inline constexpr uint64_t ComputePrimaryMappingSize(
   return ((raw_size + gran - 1u) / gran) * gran;
 }
 
+// Computes the inclusive guest physical byte span [out_phys_first,
+// out_phys_last] covered by `system_page_number` in a physical alias heap
+// (accounting for `host_address_offset` and `physical_address_offset`, e.g.
+// 0x1000 on vE0000000 for both 4 KiB and 16 KiB host pages). Returns false
+// when the system page does not overlap [0, heap_size).
+inline bool ComputePhysicalSystemPageSpan(
+    uint32_t system_page_number, uint32_t system_page_size,
+    uint32_t system_page_shift, uint32_t host_address_offset,
+    uint32_t heap_size, uint32_t physical_address_offset,
+    uint32_t& out_phys_first, uint32_t& out_phys_last) {
+  if (!system_page_size || !heap_size) {
+    return false;
+  }
+  const uint32_t system_base = system_page_number << system_page_shift;
+  const uint32_t system_last = system_base + (system_page_size - 1u);
+  if (system_last < host_address_offset) {
+    return false;
+  }
+  const uint32_t rel_first = system_base > host_address_offset
+                                 ? (system_base - host_address_offset)
+                                 : 0u;
+  if (rel_first >= heap_size) {
+    return false;
+  }
+  const uint32_t rel_last =
+      std::min(system_last - host_address_offset, heap_size - 1u);
+  out_phys_first = physical_address_offset + rel_first;
+  out_phys_last = physical_address_offset + rel_last;
+  return true;
+}
+
 }  // namespace xe
 
 #if !defined(XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY)
@@ -458,6 +489,40 @@ class BaseHeap {
   xe::memory::PageAccess QueryRangeAccess(uint32_t low_address,
                                           uint32_t high_address);
 
+  // Lock-free / async-signal-safe query returning the most permissive access
+  // across committed pages in [low_address, high_address]. Caller must hold
+  // global_critical_region_.
+  xe::memory::PageAccess QueryRangeMaxAccessLocked(
+      uint32_t low_address, uint32_t high_address) const {
+    if (low_address > high_address || low_address < heap_base_ ||
+        (high_address - heap_base_) >= heap_size_) {
+      return xe::memory::PageAccess::kNoAccess;
+    }
+    const uint32_t low_page = (low_address - heap_base_) >> page_size_shift_;
+    const uint32_t high_page = (high_address - heap_base_) >> page_size_shift_;
+    if (low_page >= page_table_.size()) {
+      return xe::memory::PageAccess::kNoAccess;
+    }
+    const uint32_t clamped_high =
+        std::min(high_page, uint32_t(page_table_.size()) - 1u);
+    xe::memory::PageAccess max_access = xe::memory::PageAccess::kNoAccess;
+    for (uint32_t i = low_page; i <= clamped_high; ++i) {
+      const PageEntry& entry = page_table_[i];
+      if (!(entry.state & kMemoryAllocationCommit)) {
+        continue;
+      }
+      const xe::memory::PageAccess page_access =
+          ToPageAccess(entry.current_protect);
+      if (page_access == xe::memory::PageAccess::kReadWrite) {
+        return xe::memory::PageAccess::kReadWrite;
+      }
+      if (page_access == xe::memory::PageAccess::kReadOnly) {
+        max_access = xe::memory::PageAccess::kReadOnly;
+      }
+    }
+    return max_access;
+  }
+
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
   bool SavePageTable(ByteStream* stream);
@@ -592,6 +657,12 @@ class PhysicalHeap : public BaseHeap {
   // physical view to match guest page_table_ permissions.
   void ResetWriteWatches();
 
+  // Clears notify_on_read for [physical_address, physical_address + length) on
+  // this physical view and restores host protection (kReadOnly if write-watched,
+  // otherwise guest/base POSIX protection). Used on Decommit/Release so freed
+  // physical ranges never leave orphaned PROT_NONE pages on alias views.
+  void DisarmReadWatches(uint32_t physical_address, uint32_t length);
+
   uint32_t SystemPagenumToGuestPagenum(uint32_t num) const {
     uint32_t system_base = num << system_page_shift_;
     uint32_t offset = host_address_offset();
@@ -635,6 +706,33 @@ class PhysicalHeap : public BaseHeap {
         access = xe::memory::PageAccess::kReadOnly;
       }
     }
+    return access;
+  }
+
+  // Effective guest access for physical read-watch arming/downgrading on this
+  // view. Uses this heap's own page_table_ first; on POSIX/Android where all
+  // three physical alias views (vA0000000, vC0000000, vE0000000) are mapped
+  // PROT_READ|PROT_WRITE over the same 512 MiB physical mapping while
+  // allocations only populate one alias page_table_, falls back to
+  // parent_heap_ (lock-free, caller holds global_critical_region_) so
+  // cross-alias CPU reads still fault and downgrade cleanly (#163).
+  xe::memory::PageAccess SystemPageReadWatchGuestAccess(
+      uint32_t system_page_number) const {
+    xe::memory::PageAccess access = SystemPageGuestAccess(system_page_number);
+#if !XE_PLATFORM_WIN32
+    if (access != xe::memory::PageAccess::kNoAccess || !parent_heap_) {
+      return access;
+    }
+    uint32_t phys_first = 0;
+    uint32_t phys_last = 0;
+    if (!ComputePhysicalSystemPageSpan(
+            system_page_number, system_page_size_, system_page_shift_,
+            host_address_offset(), heap_size_, GetPhysicalAddress(heap_base_),
+            phys_first, phys_last)) {
+      return xe::memory::PageAccess::kNoAccess;
+    }
+    access = parent_heap_->QueryRangeMaxAccessLocked(phys_first, phys_last);
+#endif
     return access;
   }
 
@@ -890,6 +988,11 @@ class Memory {
   void EnablePhysicalMemoryAccessCallbacks(
       uint32_t physical_address, uint32_t length,
       bool enable_invalidation_notifications, bool enable_data_providers);
+
+  // Disarms physical read watches across all three physical alias views
+  // (vA0000000, vC0000000, vE0000000) and clears physical_read_watch_armed_
+  // before a physical range is decommitted or released.
+  void DisarmPhysicalReadWatches(uint32_t physical_address, uint32_t length);
 
   // Lock-free query: returns true iff every 4 KiB physical page in
   // [physical_address, physical_address + length) still has its read-watch

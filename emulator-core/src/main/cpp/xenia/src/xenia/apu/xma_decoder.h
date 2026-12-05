@@ -166,6 +166,9 @@ class XmaDecoder {
   uint32_t AllocateContext();
   void ReleaseContext(uint32_t guest_ptr);
   bool BlockOnContext(uint32_t guest_ptr, bool poll);
+  bool TryCancelPendingKicksIfDisabled(uint32_t guest_ptr);
+  XmaKickHandshake::ScopedFiberWaiter EnterFiberWaitOnContext(
+      uint32_t guest_ptr);
 
   uint32_t ReadRegister(uint32_t addr);
   void WriteRegister(uint32_t addr, uint32_t value);
@@ -211,6 +214,7 @@ class XmaDecoder {
   XmaPauseCoordinator pause_coord_;
 
   XmaRegisterFile register_file_;
+  std::atomic<uint32_t> next_context_index_{1};
 
   static const uint32_t kContextCount = kXmaContextCount;
   XmaContext* contexts_[kContextCount];

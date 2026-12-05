@@ -1669,6 +1669,9 @@ bool A64Emitter::TryEmitInlineHleSync(const GuestFunction* extern_function,
   constexpr int32_t r3_off = static_cast<int32_t>(offsetof(ppc::PPCContext, r[3]));
   constexpr int32_t r4_off = static_cast<int32_t>(offsetof(ppc::PPCContext, r[4]));
   constexpr int32_t r13_off = static_cast<int32_t>(offsetof(ppc::PPCContext, r[13]));
+  static_assert(offsetof(ppc::PPCContext, preempt_requested) < 4096);
+  constexpr uint32_t preempt_off =
+      static_cast<uint32_t>(offsetof(ppc::PPCContext, preempt_requested));
   const bool gran_shift_guard = xe::memory::allocation_granularity() > 0x1000;
 
   Label slow;
@@ -1711,6 +1714,7 @@ bool A64Emitter::TryEmitInlineHleSync(const GuestFunction* extern_function,
       break;
     }
     case InlineHleSyncKind::kKfLowerIrql: {
+      Label fast_store;
       ldrb(w0, ptr(x20, r3_off));
       ldr(w1, ptr(x20, r13_off));
       emit_guest_ptr_guard(w1, false, slow);
@@ -1718,6 +1722,16 @@ bool A64Emitter::TryEmitInlineHleSync(const GuestFunction* extern_function,
       ldrb(w2, ptr(x3, kKpcrCurrentIrqlOffset));
       cmp(w0, w2);
       b_near(HI, slow);
+      // Lowering IRQL from >= DISPATCH_LEVEL (2) to < 2 while a preemption is
+      // pending must divert to the slow-path (KfLowerIrql_entry) before writing
+      // current_irql so xeKfLowerIrql dispatches the deferred preemption.
+      cmp(w2, 2);
+      b_near(LO, fast_store);
+      cmp(w0, 2);
+      b_near(HS, fast_store);
+      ldrb(w16, ptr(x20, preempt_off));
+      cbnz_near(w16, slow);
+      L(fast_store);
       strb(w0, ptr(x3, kKpcrCurrentIrqlOffset));
       b(done);
       break;
@@ -1890,6 +1904,7 @@ bool A64Emitter::TryEmitInlineHleSync(const GuestFunction* extern_function,
       b_near(NE, slow);
 
       if (change_irql) {
+        Label release_fast;
         ldr(w4, ptr(x20, r4_off));
         cmp(w4, 2);
         b_near(HS, skip_irql);
@@ -1897,6 +1912,14 @@ bool A64Emitter::TryEmitInlineHleSync(const GuestFunction* extern_function,
         ldrb(w14, ptr(x3, kKpcrCurrentIrqlOffset));
         cmp(w4, w14);
         b_near(HI, slow);
+        // When dropping IRQL from >= 2 to < 2 with a deferred preemption
+        // pending, divert to KfReleaseSpinLock_entry before releasing the lock
+        // so xeKeKfReleaseSpinLock releases and dispatches preemption cleanly.
+        cmp(w14, 2);
+        b_near(LO, release_fast);
+        ldrb(w16, ptr(x20, preempt_off));
+        cbnz_near(w16, slow);
+        L(release_fast);
         stlr(wzr, ptr(x2));
         strb(w4, ptr(x3, kKpcrCurrentIrqlOffset));
         b(done);

@@ -1291,13 +1291,13 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
       ctx->TranslateVirtualGPR<X_KPCR*>(our_pcr)->prcb_data.current_cpu;
 
   // Lock.
+  uint32_t remote_spin_iters = 0;
   while (
       !xe::atomic_cas(0, xe::byte_swap(our_pcr), &lock->prcb_of_owner.value)) {
     // Under the cooperative scheduler the holder may be a fiber queued behind
     // us on this dispatch thread, so it can only run if we yield the fiber. A
-    // holder on another dispatch thread runs there. Like the console at
-    // DISPATCH_LEVEL, this spins until it releases and yields only the host
-    // thread.
+    // holder on another dispatch thread runs there, so spin briefly before
+    // yielding cooperatively to break cross-CPU dependency inversions.
     if (XThread::GetCurrentFiberThread()) {
       uint32_t owner_pcr_be = lock->prcb_of_owner.value;
       if (!owner_pcr_be) {
@@ -1306,11 +1306,13 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
       auto* owner_kpcr =
           ctx->TranslateVirtual<X_KPCR*>(xe::byte_swap(owner_pcr_be));
       auto* scheduler = ctx->kernel_state->guest_scheduler();
+      const bool remote_owner =
+          scheduler->DispatchCpuOf(owner_kpcr->prcb_data.current_cpu) !=
+          scheduler->DispatchCpuOf(our_cpu);
       // Teardown needs the fiber back at its dispatch loop, which a holder
       // stopped with its own dispatch thread would never allow.
-      if (scheduler->DispatchCpuOf(owner_kpcr->prcb_data.current_cpu) !=
-              scheduler->DispatchCpuOf(our_cpu) &&
-          !scheduler->shutting_down()) {
+      if (!ShouldSpinLockYieldFiber(remote_owner, scheduler->shutting_down(),
+                                    remote_spin_iters)) {
         volatile uint32_t* owner_raw = &lock->prcb_of_owner.value;
         for (int i = 0; i < kRemoteHolderSpinTries && *owner_raw; ++i) {
           SpinPause();
@@ -1443,13 +1445,17 @@ DECLARE_XBOXKRNL_EXPORT2(KeRaiseIrqlToDpcLevel, kThreading, kImplemented,
 void xeKfLowerIrql(PPCContext* ctx, unsigned char new_irql) {
   X_KPCR* kpcr = ctx->TranslateVirtualGPR<X_KPCR*>(ctx->r[13]);
 
-  if (new_irql > kpcr->current_irql) {
+  const uint8_t old_irql = kpcr->current_irql;
+  if (new_irql > old_irql) {
     XELOGE("KfLowerIrql : new_irql > kpcr->current_irql!");
   }
   kpcr->current_irql = new_irql;
-  if (new_irql < 2) {
-    // the called function does a ton of other stuff including changing the
-    // irql and interrupt_related
+  if (ShouldDispatchDeferredPreemptOnLowerIrql(old_irql, new_irql,
+                                               ctx->preempt_requested)) {
+    if (XThread::GetCurrentFiberThread()) {
+      ctx->preempt_requested = 0;
+      GuestScheduler::DispatchDeferredPreempt(ctx);
+    }
   }
 }
 // irql is supposed to be per thread afaik...

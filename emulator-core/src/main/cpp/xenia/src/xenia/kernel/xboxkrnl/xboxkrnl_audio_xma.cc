@@ -7,7 +7,10 @@
  ******************************************************************************
  */
 
+#include <atomic>
+
 #include "xenia/apu/audio_system.h"
+#include "xenia/apu/xma_context_atomic.h"
 #include "xenia/apu/xma_decoder.h"
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
@@ -204,32 +207,45 @@ DECLARE_XBOXKRNL_EXPORT2(XMAInitializeContext, kAudio, kImplemented,
 
 dword_result_t XMASetLoopData_entry(lpvoid_t context_ptr,
                                     pointer_t<XMA_LOOP_DATA> loop_data) {
-  XMA_CONTEXT_DATA context(context_ptr);
-
-  context.loop_start = loop_data->loop_start;
-  context.loop_end = loop_data->loop_end;
-  context.loop_count = loop_data->loop_count;
-  context.loop_subframe_end = loop_data->loop_subframe_end;
-  context.loop_subframe_skip = loop_data->loop_subframe_skip;
-
-  context.Store(context_ptr);
+  xe::apu::AtomicUpdateXmaDword(
+      context_ptr, 3, xe::apu::kXmaDword3LoopStartMask,
+      static_cast<uint32_t>(loop_data->loop_start)
+          << xe::apu::kXmaDword3LoopStartShift);
+  xe::apu::AtomicUpdateXmaDword(
+      context_ptr, 4, xe::apu::kXmaDword4LoopEndMask,
+      static_cast<uint32_t>(loop_data->loop_end)
+          << xe::apu::kXmaDword4LoopEndShift);
+  xe::apu::AtomicUpdateXmaDword(
+      context_ptr, 0, xe::apu::kXmaDword0LoopCountMask,
+      static_cast<uint32_t>(loop_data->loop_count)
+          << xe::apu::kXmaDword0LoopCountShift);
+  xe::apu::AtomicUpdateXmaDword(
+      context_ptr, 1,
+      xe::apu::kXmaDword1LoopSubframeEndMask |
+          xe::apu::kXmaDword1LoopSubframeSkipMask,
+      (static_cast<uint32_t>(loop_data->loop_subframe_end)
+       << xe::apu::kXmaDword1LoopSubframeEndShift) |
+          (static_cast<uint32_t>(loop_data->loop_subframe_skip)
+           << xe::apu::kXmaDword1LoopSubframeSkipShift));
 
   return 0;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMASetLoopData, kAudio, kImplemented, kHighFrequency);
 
 dword_result_t XMAGetInputBufferReadOffset_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_read_offset;
+  return (xe::apu::AtomicLoadXmaDword(context_ptr, 2) &
+          xe::apu::kXmaDword2InputBufferReadOffsetMask) >>
+         xe::apu::kXmaDword2InputBufferReadOffsetShift;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMAGetInputBufferReadOffset, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMASetInputBufferReadOffset_entry(lpvoid_t context_ptr,
                                                  dword_t value) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.input_buffer_read_offset = value;
-  context.Store(context_ptr);
+  xe::apu::AtomicUpdateXmaDword(
+      context_ptr, 2, xe::apu::kXmaDword2InputBufferReadOffsetMask,
+      static_cast<uint32_t>(value)
+          << xe::apu::kXmaDword2InputBufferReadOffsetShift);
 
   return 0;
 }
@@ -248,12 +264,12 @@ dword_result_t XMASetInputBuffer0_entry(lpvoid_t context_ptr, lpvoid_t buffer,
     return X_E_FALSE;
   }
 
-  XMA_CONTEXT_DATA context(context_ptr);
-
-  context.input_buffer_0_ptr = buffer_physical_address;
-  context.input_buffer_0_packet_count = packet_count;
-
-  context.Store(context_ptr);
+  xe::apu::AtomicStoreXmaDword(context_ptr, xe::apu::kXmaDwordInputBuffer0Ptr,
+                               buffer_physical_address);
+  xe::apu::AtomicUpdateXmaDword(
+      context_ptr, 0, xe::apu::kXmaDword0InputBuffer0PacketCountMask,
+      static_cast<uint32_t>(packet_count)
+          << xe::apu::kXmaDword0InputBuffer0PacketCountShift);
 
   return 0;
 }
@@ -261,16 +277,17 @@ DECLARE_XBOXKRNL_EXPORT2(XMASetInputBuffer0, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMAIsInputBuffer0Valid_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_0_valid;
+  return (xe::apu::AtomicLoadXmaDword(context_ptr, 0) &
+          xe::apu::kXmaDword0InputBuffer0ValidMask) >>
+         xe::apu::kXmaDword0InputBuffer0ValidShift;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMAIsInputBuffer0Valid, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMASetInputBuffer0Valid_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.input_buffer_0_valid = 1;
-  context.Store(context_ptr);
+  xe::apu::AtomicUpdateXmaDword(context_ptr, 0,
+                                xe::apu::kXmaDword0InputBuffer0ValidMask,
+                                xe::apu::kXmaDword0InputBuffer0ValidMask);
 
   // Wake up the worker thread so it can process the new input data.
   auto audio_system = kernel_state()->emulator()->audio_system();
@@ -295,12 +312,12 @@ dword_result_t XMASetInputBuffer1_entry(lpvoid_t context_ptr, lpvoid_t buffer,
     return X_E_FALSE;
   }
 
-  XMA_CONTEXT_DATA context(context_ptr);
-
-  context.input_buffer_1_ptr = buffer_physical_address;
-  context.input_buffer_1_packet_count = packet_count;
-
-  context.Store(context_ptr);
+  xe::apu::AtomicStoreXmaDword(context_ptr, xe::apu::kXmaDwordInputBuffer1Ptr,
+                               buffer_physical_address);
+  xe::apu::AtomicUpdateXmaDword(
+      context_ptr, 1, xe::apu::kXmaDword1InputBuffer1PacketCountMask,
+      static_cast<uint32_t>(packet_count)
+          << xe::apu::kXmaDword1InputBuffer1PacketCountShift);
 
   return 0;
 }
@@ -308,16 +325,17 @@ DECLARE_XBOXKRNL_EXPORT2(XMASetInputBuffer1, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMAIsInputBuffer1Valid_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_1_valid;
+  return (xe::apu::AtomicLoadXmaDword(context_ptr, 0) &
+          xe::apu::kXmaDword0InputBuffer1ValidMask) >>
+         xe::apu::kXmaDword0InputBuffer1ValidShift;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMAIsInputBuffer1Valid, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMASetInputBuffer1Valid_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.input_buffer_1_valid = 1;
-  context.Store(context_ptr);
+  xe::apu::AtomicUpdateXmaDword(context_ptr, 0,
+                                xe::apu::kXmaDword0InputBuffer1ValidMask,
+                                xe::apu::kXmaDword0InputBuffer1ValidMask);
 
   // Wake up the worker thread so it can process the new input data.
   auto audio_system = kernel_state()->emulator()->audio_system();
@@ -331,16 +349,18 @@ DECLARE_XBOXKRNL_EXPORT2(XMASetInputBuffer1Valid, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMAIsOutputBufferValid_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_valid;
+  return (xe::apu::AtomicLoadXmaDword(context_ptr, 1) &
+          xe::apu::kXmaDword1OutputBufferValidMask) >>
+         xe::apu::kXmaDword1OutputBufferValidShift;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMAIsOutputBufferValid, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMASetOutputBufferValid_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.output_buffer_valid = 1;
-  context.Store(context_ptr);
+  xe::apu::AtomicUpdateXmaDword(context_ptr, 1,
+                                xe::apu::kXmaDword1OutputBufferValidMask,
+                                xe::apu::kXmaDword1OutputBufferValidMask,
+                                std::memory_order_seq_cst);
 
   return 0;
 }
@@ -348,17 +368,20 @@ DECLARE_XBOXKRNL_EXPORT2(XMASetOutputBufferValid, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMAGetOutputBufferReadOffset_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_read_offset;
+  return (xe::apu::AtomicLoadXmaDword(context_ptr, 9) &
+          xe::apu::kXmaDword9OutputBufferReadOffsetMask) >>
+         xe::apu::kXmaDword9OutputBufferReadOffsetShift;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMAGetOutputBufferReadOffset, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMASetOutputBufferReadOffset_entry(lpvoid_t context_ptr,
                                                   dword_t value) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.output_buffer_read_offset = value;
-  context.Store(context_ptr);
+  xe::apu::AtomicUpdateXmaDword(
+      context_ptr, 9, xe::apu::kXmaDword9OutputBufferReadOffsetMask,
+      static_cast<uint32_t>(value)
+          << xe::apu::kXmaDword9OutputBufferReadOffsetShift,
+      std::memory_order_seq_cst);
 
   return 0;
 }
@@ -366,15 +389,17 @@ DECLARE_XBOXKRNL_EXPORT2(XMASetOutputBufferReadOffset, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMAGetOutputBufferWriteOffset_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_write_offset;
+  return (xe::apu::AtomicLoadXmaDword(context_ptr, 0) &
+          xe::apu::kXmaDword0OutputBufferWriteOffsetMask) >>
+         xe::apu::kXmaDword0OutputBufferWriteOffsetShift;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMAGetOutputBufferWriteOffset, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMAGetPacketMetadata_entry(lpvoid_t context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.packet_metadata;
+  return (xe::apu::AtomicLoadXmaDword(context_ptr, 4) &
+          xe::apu::kXmaDword4PacketMetadataMask) >>
+         xe::apu::kXmaDword4PacketMetadataShift;
 }
 DECLARE_XBOXKRNL_EXPORT1(XMAGetPacketMetadata, kAudio, kImplemented);
 
@@ -393,20 +418,27 @@ void BlockWhileContextInUse(uint32_t context_ptr) {
     return;
   }
   // Retry the non-blocking form, since taking the decoder lock would stall
-  // every guest thread sharing this dispatch thread.
+  // every guest thread sharing this dispatch thread. Register as a fiber waiter
+  // so PublishDone() wakes this CPU immediately once Work() completes.
+  auto waiter_guard = decoder->EnterFiberWaitOnContext(context_ptr);
+  uint32_t spins = 0;
   while (!decoder->BlockOnContext(context_ptr, true)) {
-    GuestScheduler::SpinYield(std::chrono::milliseconds(1));
+    GuestScheduler::SpinYield(spins > 0 ? std::chrono::milliseconds(1)
+                                        : std::chrono::milliseconds(0));
+    ++spins;
   }
 }
 
 dword_result_t XMADisableContext_entry(lpvoid_t context_ptr, dword_t wait) {
   StoreXmaContextIndexedRegister(kernel_state(), 0x1A40, context_ptr);
+  auto* decoder = kernel_state()->emulator()->audio_system()->xma_decoder();
   if (wait) {
     BlockWhileContextInUse(context_ptr);
+    decoder->TryCancelPendingKicksIfDisabled(context_ptr);
     return X_E_SUCCESS;
   }
-  auto* decoder = kernel_state()->emulator()->audio_system()->xma_decoder();
-  return decoder->BlockOnContext(context_ptr, true) ? X_E_SUCCESS : X_E_FALSE;
+  return decoder->TryCancelPendingKicksIfDisabled(context_ptr) ? X_E_SUCCESS
+                                                               : X_E_FALSE;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMADisableContext, kAudio, kImplemented,
                          kHighFrequency);

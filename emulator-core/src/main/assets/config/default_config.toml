@@ -7,7 +7,7 @@ apu_performance_hint = false                      	# Register an ADPF performanc
 enable_xmp = true                                 	# Enables Music Player playback.
 ffmpeg_verbose = false                            	# Verbose FFmpeg output (debug and above)
 mute = false                                      	# Mutes all audio output.
-use_dedicated_xma_thread = true                   	# Enables XMA decoding on separate thread. Disabled should produce better results, but decrease performance a bit.
+use_dedicated_xma_thread = false                  	# Enables XMA decoding on a separate thread. Disabled (default) decodes inline on the kicking thread, eliminating cross-thread futex/wakeup overhead on most titles.
 xma_decoder = "new"                               	# Decoder version used to process XMA audio. Use: [fake, master, old, new]. 'old' has an edge-case stall on some streams; 'new' is the maintained default.
 
 

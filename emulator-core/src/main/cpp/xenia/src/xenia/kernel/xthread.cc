@@ -1432,14 +1432,18 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
         const uint32_t sleep_us =
             delay0_backoff_.NextSleepUs(now_ns, /*nothing_else_to_run=*/true);
         if (sleep_us > 0) {
-          xe::threading::NanoSleep(static_cast<int64_t>(sleep_us) * 1000);
-          const uint64_t after_ns = static_cast<uint64_t>(
-              std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::steady_clock::now().time_since_epoch())
-                  .count());
-          const uint64_t actual_ns =
-              after_ns >= now_ns ? (after_ns - now_ns) : 0;
-          delay0_backoff_.RecordSleepResult(after_ns, sleep_us, actual_ns);
+          const bool woken_early = scheduler->IdleWaitOnFiber(sleep_us);
+          if (woken_early) {
+            delay0_backoff_.Reset();
+          } else {
+            const uint64_t after_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            const uint64_t actual_ns =
+                after_ns >= now_ns ? (after_ns - now_ns) : 0;
+            delay0_backoff_.RecordSleepResult(after_ns, sleep_us, actual_ns);
+          }
         }
       } else {
         delay0_backoff_.Reset();

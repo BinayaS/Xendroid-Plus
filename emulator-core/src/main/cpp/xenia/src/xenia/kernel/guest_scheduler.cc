@@ -25,6 +25,7 @@
 #include <sys/system_properties.h>
 #endif
 
+#include "xenia/apu/xma_context_atomic.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
@@ -220,7 +221,8 @@ uint64_t GuestScheduler::ready_wait_us(XThread* thread) const {
 
 // Counts one starvation promotion, naming the pair the first time per runner.
 void GuestScheduler::NoteStarvation(int cpu_index, XThread* runner,
-                                    XThread* victim, uint32_t spun) {
+                                    XThread* victim, uint32_t spun,
+                                    bool by_spin_quanta_cvar) {
   stats_.starvation_yields.fetch_add(1, std::memory_order_relaxed);
   stats_.yield_downs.fetch_add(1, std::memory_order_relaxed);
   auto& links = runner->scheduler_links();
@@ -231,16 +233,27 @@ void GuestScheduler::NoteStarvation(int cpu_index, XThread* runner,
   // A safepoint yield records the pc, so last_safepoint_pc names the loop the
   // runner is stuck in when log_safepoint_pc is on.
   auto* context = runner->thread_state()->context();
-  XELOGW(
-      "GuestScheduler: guest_scheduler_spin_quanta broke priority order on CPU "
-      "{}: ran tid={:08X} '{}' prio={} after {} us ready, ahead of tid={:08X} "
-      "'{}' prio={} which held the CPU {} slices without waiting or yielding "
-      "at last_safepoint={:08X} lr={:08X}. The console would not have run it. "
-      "Once per thread, see the stats counter for the rate.",
-      cpu_index, victim->thread_id(), victim->thread_name(),
-      victim->scheduler_links().queued_prio, ready_wait_us(victim),
-      runner->thread_id(), runner->thread_name(), links.queued_prio, spun,
-      uint32_t(context->last_safepoint_pc), uint32_t(context->lr));
+  if (by_spin_quanta_cvar) {
+    XELOGW(
+        "GuestScheduler: guest_scheduler_spin_quanta broke priority order on "
+        "CPU {}: ran tid={:08X} '{}' prio={} after {} us ready, ahead of "
+        "tid={:08X} '{}' prio={} which held the CPU {} slices without waiting "
+        "or yielding at last_safepoint={:08X} lr={:08X}. The console would not "
+        "have run it. Once per thread, see the stats counter for the rate.",
+        cpu_index, victim->thread_id(), victim->thread_name(),
+        victim->scheduler_links().queued_prio, ready_wait_us(victim),
+        runner->thread_id(), runner->thread_name(), links.queued_prio, spun,
+        uint32_t(context->last_safepoint_pc), uint32_t(context->lr));
+  } else {
+    XELOGI(
+        "GuestScheduler: real-time starvation guard on CPU {}: promoted "
+        "tid={:08X} '{}' prio={} after {} us ready ahead of prio={} tid={:08X} "
+        "'{}' (unyielded_quanta={}, last_safepoint={:08X}, lr={:08X})",
+        cpu_index, victim->thread_id(), victim->thread_name(),
+        victim->scheduler_links().queued_prio, ready_wait_us(victim),
+        links.queued_prio, runner->thread_id(), runner->thread_name(), spun,
+        uint32_t(context->last_safepoint_pc), uint32_t(context->lr));
+  }
 }
 
 // Priority levels selectable during a background-scheduling window, verbatim
@@ -263,13 +276,36 @@ static bool TakeHeadRequeue(XThread::SchedulerLinks& links) {
   return at_head;
 }
 
-// Safepoints a guest at DISPATCH_LEVEL may decline before one is forced
-// through, only while guest CPUs share dispatch threads. A spin there passes
-// safepoints at about the loop rate, so this is a short wait in wall-clock
-// terms.
-static constexpr uint32_t kMaxIrqlPreemptDefers = 4096;
 // Reporting threshold for the lock case.
 static constexpr uint32_t kLockPreemptDeferReport = 65536;
+
+// Cooperative XMA fiber hooks registered with xenia-apu so XmaContext never
+// blocks a dispatch thread and xenia-apu needs no link dependency on
+// xenia-kernel.
+static std::mutex g_xma_wake_mutex;
+static GuestScheduler* g_xma_wake_scheduler = nullptr;
+
+static bool XmaIsOnCooperativeFiber() {
+  return XThread::GetCurrentFiberThread() != nullptr;
+}
+
+static void XmaYieldCooperativeFiber(bool park) {
+  GuestScheduler::SpinYield(park ? std::chrono::milliseconds(1)
+                                 : std::chrono::milliseconds(0));
+}
+
+static void XmaWakeCooperativeWaiters() {
+  std::lock_guard<std::mutex> lock(g_xma_wake_mutex);
+  if (g_xma_wake_scheduler) {
+    g_xma_wake_scheduler->WakeAll();
+  }
+}
+
+static const xe::apu::XmaFiberHooks kGuestSchedulerXmaFiberHooks = {
+    &XmaIsOnCooperativeFiber,
+    &XmaYieldCooperativeFiber,
+    &XmaWakeCooperativeWaiters,
+};
 
 // The IRQL a watchdog report shows for a running thread, read from its KPCR
 // unless it runs user code, where r13 is not the KPCR.
@@ -317,25 +353,24 @@ static void PreemptCurrentFiber(void* /*raw_context*/) {
   // User code runs at PASSIVE_LEVEL and its r13 is not the KPCR.
   const bool in_user_code =
       self->user_mode() && self->user_mode()->in_user_code;
+  const bool shutting_down =
+      self->kernel_state()->guest_scheduler()->shutting_down();
+  const IrqlPreemptDecision irql_decision = EvaluateIrqlPreemptDefer(
+      in_user_code, kpcr->current_irql, shutting_down,
+      links.preempt_defers_irql);
   bool forced_at_irql = false;
-  if (!in_user_code && kpcr->current_irql >= 2 &&
-      !self->kernel_state()->guest_scheduler()->shutting_down()) {
-    // The console runs the other CPUs' threads in parallel, so a spin here on
-    // one of them ends. With guest CPUs sharing dispatch threads, that thread
-    // may be queued behind this one, so only then is the defer bounded.
-    if (++links.preempt_defers_irql < kMaxIrqlPreemptDefers ||
-        !GuestScheduler::DispatchThreadsShared()) {
-      context->preempt_requested = 1;
-      return;
-    }
+  if (irql_decision == IrqlPreemptDecision::kDefer) {
+    context->preempt_requested = 1;
+    return;
+  }
+  if (irql_decision == IrqlPreemptDecision::kForcePreempt) {
     forced_at_irql = true;
     self->kernel_state()->guest_scheduler()->NoteForcedPreempt();
     if (!links.forced_preempt_logged) {
       links.forced_preempt_logged = true;
       XELOGW(
           "GuestScheduler: forcing preemption of tid={:08X} '{}' at IRQL {} "
-          "after {} declined safepoints, guest CPUs sharing dispatch threads "
-          "(first time for this thread)",
+          "after {} declined safepoints (first time for this thread)",
           self->thread_id(), self->thread_name(), uint32_t(kpcr->current_irql),
           links.preempt_defers_irql);
     }
@@ -354,6 +389,30 @@ static void PreemptCurrentFiber(void* /*raw_context*/) {
   if (in_user_code) {
     self->RestoreInterruptedUserCr();
   }
+}
+
+void GuestScheduler::DispatchDeferredPreempt(void* /*raw_context*/) {
+  XThread* self = XThread::GetCurrentFiberThread();
+  if (!self) {
+    return;
+  }
+  auto* context = self->thread_state()->context();
+  if (xe::global_critical_region::is_held_by_current_thread()) {
+    context->preempt_requested = 1;
+    return;
+  }
+  auto* kpcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
+  const bool in_user_code =
+      self->user_mode() && self->user_mode()->in_user_code;
+  if (!in_user_code && kpcr->current_irql >= 2) {
+    context->preempt_requested = 1;
+    return;
+  }
+  self->scheduler_links().preempt_defers_irql = 0;
+  // Uncheckpointable because xeKfLowerIrql may be reached from C++ kernel
+  // helpers (e.g. xeKeKfReleaseSpinLock) with live host stack frames.
+  XThread::ScopedUncheckpointableYield unckpt(self);
+  self->kernel_state()->guest_scheduler()->YieldCurrentThread(true, false);
 }
 
 // Spin-backoff hook. A collapsed guest spin-wait calls this instead of
@@ -492,11 +551,18 @@ void GuestScheduler::EnsureStarted() {
   }
   xe::cpu::backend::preempt_yield_handler = &PreemptCurrentFiber;
   xe::cpu::backend::spin_backoff_yield_handler = &SpinBackoffYieldFiber;
+  {
+    std::lock_guard<std::mutex> lock(g_xma_wake_mutex);
+    g_xma_wake_scheduler = this;
+  }
+  xe::apu::SetXmaFiberHooks(&kGuestSchedulerXmaFiberHooks);
   // Not in the ctor, which runs before per-title cvar overrides are applied.
   double ticks_per_us = CalibrateTicksPerUs();
   ticks_per_us_ = ticks_per_us;
   quantum_ticks_ =
       static_cast<uint64_t>(ticks_per_us * cvars::guest_scheduler_quantum_us);
+  realtime_starvation_wait_ticks_ =
+      static_cast<uint64_t>(ticks_per_us * kRealtimeStarvationWaitUs);
   background_ticks_ = static_cast<uint64_t>(ticks_per_us * kBackgroundWindowUs);
   background_period_ticks_ =
       static_cast<uint64_t>(ticks_per_us * kBackgroundPeriodUs);
@@ -541,6 +607,13 @@ void GuestScheduler::Shutdown() {
     return;
   }
   shutting_down_.store(true);
+  xe::apu::SetXmaFiberHooks(nullptr);
+  {
+    std::lock_guard<std::mutex> lock(g_xma_wake_mutex);
+    if (g_xma_wake_scheduler == this) {
+      g_xma_wake_scheduler = nullptr;
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(pause_mutex_);
     stop_world_requested_.store(false, std::memory_order_release);
@@ -549,10 +622,8 @@ void GuestScheduler::Shutdown() {
     world_paused_.store(false, std::memory_order_release);
   }
   pause_cv_.notify_all();
-  for (Cpu& cpu : cpus_) {
-    if (cpu.ready_event) {
-      cpu.ready_event->Set();
-    }
+  for (int i = 0; i < kMaxCpus; ++i) {
+    WakeCpu(i);
   }
   if (io_event_) {
     io_event_->Set();
@@ -586,9 +657,7 @@ void GuestScheduler::Shutdown() {
         }
       }
       for (int i = 0; i < kMaxCpus; ++i) {
-        if (cpus_[i].ready_event) {
-          cpus_[i].ready_event->Set();
-        }
+        WakeCpu(i);
       }
       waited_ms += 50;
       if (waited_ms % 2000 == 0) {
@@ -675,6 +744,16 @@ void GuestScheduler::Shutdown() {
   stopped_.store(true);
 }
 
+void GuestScheduler::WakeCpu(int cpu_index) {
+  Cpu& cpu = cpus_[cpu_index];
+  if (cpu.idle_waiting.load(std::memory_order_acquire)) {
+    cpu.idle_waiter.Notify();
+  }
+  if (cpu.ready_event) {
+    cpu.ready_event->Set();
+  }
+}
+
 void GuestScheduler::EnqueueReady(XThread* thread, int cpu_index,
                                   bool yield_to_other) {
   {
@@ -701,9 +780,9 @@ void GuestScheduler::EnqueueReady(XThread* thread, int cpu_index,
       cpus_[cpu_index].yield_to_other = thread;
     }
   }
-  // Only a parked dispatch thread needs the syscall.
-  if (cpus_[cpu_index].parked.load() && cpus_[cpu_index].ready_event) {
-    cpus_[cpu_index].ready_event->Set();
+  // Only a parked dispatch thread needs the wake.
+  if (cpus_[cpu_index].parked.load()) {
+    WakeCpu(cpu_index);
   }
 }
 
@@ -813,6 +892,7 @@ XThread* GuestScheduler::DequeueReady(int cpu_index) {
       stats_.ready_wait_count.fetch_add(1, std::memory_order_relaxed);
       AccumulateMax(stats_.ready_wait_max_ticks, waited);
     }
+    links.ready_since_tick = 0;
     return picked;
   };
 
@@ -840,12 +920,15 @@ XThread* GuestScheduler::DequeueReady(int cpu_index) {
   // Highest set bit = highest ready priority.
   int level = 31 - xe::lzcnt(summary);
   XThread* thread = cpu.ready_head[level];
-  // HACK with no console analogue, off unless guest_scheduler_spin_quanta is
-  // set. The console starves this case too, so anything promoted here is a
-  // thread the hardware would not have run. Background mode above is the real
-  // mechanism - this only keeps a title moving whose defect is still unfound.
+  // Anti-starvation promotion:
+  // 1) Explicit opt-in guest_scheduler_spin_quanta (any priority).
+  // 2) Universal real-time (prio >= 18) protection: threads >= 18 do not decay
+  //    in OnQuantumEnd() and stay enabled in kBackgroundReadyMask, so a heavy
+  //    audio/DAC burst or spin on CPU 4 could starve lower-priority game fibers
+  //    for tens of milliseconds without a bounded promotion rule.
   uint32_t lower = summary & ((uint32_t(1) << level) - 1);
-  if (lower && cvars::guest_scheduler_spin_quanta) {
+  const uint32_t spin_quanta_cvar = cvars::guest_scheduler_spin_quanta;
+  if (lower && (spin_quanta_cvar > 0 || level >= kRealtimePriorityFloor)) {
     // Oldest across every lower level, not just the highest one - promoting
     // the highest would leave anything under it starving past the bound. Only
     // each level's head is checked, so a thread sitting behind a peer that
@@ -862,21 +945,24 @@ XThread* GuestScheduler::DequeueReady(int cpu_index) {
       }
     }
     if (victim_level >= 0) {
-      uint64_t waited = Clock::host_tick_count_raw() - oldest;
-      uint32_t spun = thread->scheduler_links().unyielded_quanta;
-      // Slices burned before the victim was ready are not ones it was passed
-      // over in, so make it sit out a full pass before it counts.
-      if (spun >= cvars::guest_scheduler_spin_quanta &&
-          waited >= quantum_ticks_) {
+      const uint64_t now_ticks = Clock::host_tick_count_raw();
+      const uint64_t waited = now_ticks > oldest ? (now_ticks - oldest) : 0;
+      const uint32_t spun = thread->scheduler_links().unyielded_quanta;
+      if (ShouldPromoteStarvedReadyFiber(level, spun, waited, quantum_ticks_,
+                                         spin_quanta_cvar,
+                                         realtime_starvation_wait_ticks_)) {
         XThread* victim = cpu.ready_head[victim_level];
-        NoteStarvation(cpu_index, thread, victim, spun);
+        const bool by_cvar =
+            spin_quanta_cvar > 0 && spun >= spin_quanta_cvar &&
+            waited >= quantum_ticks_;
+        NoteStarvation(cpu_index, thread, victim, spun, by_cvar);
         // Charge the promotion to the runner, so a fiber that keeps spinning
         // burns the full count again before the next one.
         thread->scheduler_links().unyielded_quanta = 0;
         cpu.ready_head[victim_level] = victim->scheduler_links().ready_next;
         if (!cpu.ready_head[victim_level]) {
           cpu.ready_tail[victim_level] = nullptr;
-          cpu.ready_summary &= ~(uint32_t(1) << victim_level);
+          ClearReadyLevel(cpu, victim_level);
         }
         // An unconsumed yield still owes a turn, unless the yielder is what we
         // just promoted.
@@ -933,12 +1019,10 @@ void GuestScheduler::LinkReadyLocked(Cpu& cpu, XThread* thread, bool at_head) {
   int prio = ClampPriority(thread->priority());
   links.queued_prio = prio;
   links.ready_next = nullptr;
-  // Only the stats counters and the spin_quanta hack read this, so a default
-  // build does not pay a tick read on every enqueue.
-  links.ready_since_tick =
-      (cvars::guest_scheduler_stats || cvars::guest_scheduler_spin_quanta)
-          ? Clock::host_tick_count_raw()
-          : 0;
+  // Always stamp ready-queue entry tick (~2 ns cntvct_el0 on ARM64) so
+  // real-time (prio >= 18) starvation protection and stats have exact wait
+  // durations.
+  links.ready_since_tick = Clock::host_tick_count_raw();
   if (at_head) {
     LinkHeadLocked(cpu.ready_head[prio], cpu.ready_tail[prio], thread);
   } else {
@@ -1015,8 +1099,8 @@ void GuestScheduler::MigrateForAffinity(XThread* thread) {
     links.cpu = target;
     LinkReadyLocked(cpus_[target], thread, TakeHeadRequeue(links));
   }
-  if (cpus_[target].parked.load() && cpus_[target].ready_event) {
-    cpus_[target].ready_event->Set();
+  if (cpus_[target].parked.load()) {
+    WakeCpu(target);
   }
 }
 
@@ -1117,9 +1201,8 @@ bool GuestScheduler::TerminateThread(XThread* thread) {
     // A queued thread diverts at its resume point, and one that already
     // exited or crashed is the dispatcher's to reclaim.
   }
-  if (wake_cpu >= 0 && cpus_[wake_cpu].parked.load() &&
-      cpus_[wake_cpu].ready_event) {
-    cpus_[wake_cpu].ready_event->Set();
+  if (wake_cpu >= 0 && cpus_[wake_cpu].parked.load()) {
+    WakeCpu(wake_cpu);
   }
   return false;
 }
@@ -1351,6 +1434,61 @@ bool GuestScheduler::NothingElseToRun(XThread* self) const {
   const Cpu& cpu = cpus_[t_current_cpu];
   return cpu.ready_summary.load(std::memory_order_relaxed) == 0 &&
          !cpu.repoll_now.load(std::memory_order_relaxed);
+}
+
+bool GuestScheduler::IdleWaitOnFiber(uint32_t sleep_us) {
+  if (sleep_us == 0 || !OnDispatchThread("IdleWaitOnFiber")) {
+    return false;
+  }
+  XThread* self = XThread::GetCurrentThread();
+  if (!self) {
+    return false;
+  }
+  const int cpu_index = t_current_cpu;
+  Cpu& cpu = cpus_[cpu_index];
+  if (!NothingElseToRun(self) ||
+      stop_world_requested_.load(std::memory_order_acquire) ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    YieldCurrentThread(false);
+    return true;
+  }
+  // Arm parked=true and idle_waiting=true BEFORE re-checking the queues under
+  // lock_ so any concurrent MarkReady / WakeForSignal / WakeAll that sees
+  // parked==false is observed by our lock_ check, and any that arrives after
+  // sees parked==true and immediately wakes idle_waiter.
+  cpu.idle_waiter.Reset();
+  cpu.idle_waiting.store(true, std::memory_order_seq_cst);
+  cpu.parked.store(true, std::memory_order_seq_cst);
+  bool can_wait = false;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    const bool has_ready =
+        cpu.ready_summary.load(std::memory_order_relaxed) != 0;
+    const bool repoll_due =
+        cpu.repoll_now.load(std::memory_order_relaxed) ||
+        (cpu.blocked_head != nullptr &&
+         Clock::QueryHostUptimeMillis() >= cpu.next_timed_repoll_ms);
+    if (repoll_due) {
+      cpu.repoll_now.store(true, std::memory_order_relaxed);
+    }
+    can_wait = !has_ready && !repoll_due &&
+               !self->scheduler_links().preempted &&
+               self->suspend_count() == 0 &&
+               !self->thread_state()->context()->preempt_requested &&
+               !stop_world_requested_.load(std::memory_order_acquire) &&
+               !shutting_down_.load(std::memory_order_acquire);
+  }
+  bool woken_early = false;
+  if (can_wait) {
+    woken_early = cpu.idle_waiter.WaitForMicros(sleep_us);
+  }
+  cpu.parked.store(false, std::memory_order_release);
+  cpu.idle_waiting.store(false, std::memory_order_release);
+  if (woken_early || !can_wait) {
+    YieldCurrentThread(false);
+    return true;
+  }
+  return false;
 }
 
 void GuestScheduler::SpinYield(std::chrono::milliseconds host_sleep) {
@@ -1609,8 +1747,8 @@ void GuestScheduler::WakeAll() {
   }
   for (int i = 0; i < kMaxCpus; ++i) {
     if (cpus_[i].has_blocked.load(std::memory_order_relaxed) &&
-        cpus_[i].parked.load() && cpus_[i].ready_event) {
-      cpus_[i].ready_event->Set();
+        cpus_[i].parked.load()) {
+      WakeCpu(i);
     }
   }
 }
@@ -1674,8 +1812,8 @@ void GuestScheduler::WakeForSignal(const XObject* object) {
     }
   }
   for (int i = 0; i < kMaxCpus; ++i) {
-    if (wake[i] && cpus_[i].parked.load() && cpus_[i].ready_event) {
-      cpus_[i].ready_event->Set();
+    if (wake[i] && cpus_[i].parked.load()) {
+      WakeCpu(i);
     }
   }
 }
@@ -1951,9 +2089,8 @@ void GuestScheduler::RereadyBlocked(int cpu_index, bool poked) {
   }
   // Wake any other dispatch thread that received a ready fiber (this one runs).
   for (int i = 0; i < kMaxCpus; ++i) {
-    if ((wake_mask & (uint32_t(1) << i)) && cpus_[i].parked.load() &&
-        cpus_[i].ready_event) {
-      cpus_[i].ready_event->Set();
+    if ((wake_mask & (uint32_t(1) << i)) && cpus_[i].parked.load()) {
+      WakeCpu(i);
     }
   }
 }
@@ -2027,8 +2164,8 @@ void GuestScheduler::RunLoop(int cpu_index) {
           links.cpu = home;
           LinkReadyLocked(cpus_[home], next, TakeHeadRequeue(links));
         }
-        if (cpus_[home].parked.load() && cpus_[home].ready_event) {
-          cpus_[home].ready_event->Set();
+        if (cpus_[home].parked.load()) {
+          WakeCpu(home);
         }
         XELOGD("GuestScheduler: migrated tid={:08X} to CPU {}",
                next->thread_id(), home);
@@ -2568,9 +2705,7 @@ void GuestScheduler::Pause() {
       }
     }
     for (int i = 0; i < kMaxCpus; ++i) {
-      if (cpus_[i].ready_event) {
-        cpus_[i].ready_event->Set();
-      }
+      WakeCpu(i);
     }
   };
 
@@ -2619,9 +2754,7 @@ void GuestScheduler::Pause() {
       stop_world_requested_.store(false, std::memory_order_release);
       pause_cv_.notify_all();
       for (int i = 0; i < kMaxCpus; ++i) {
-        if (cpus_[i].ready_event) {
-          cpus_[i].ready_event->Set();
-        }
+        WakeCpu(i);
       }
       xe::threading::Sleep(std::chrono::milliseconds(1));
       stop_world_requested_.store(true, std::memory_order_release);
@@ -2688,9 +2821,7 @@ void GuestScheduler::Resume() {
     watchdog_event_->Set();
   }
   for (int i = 0; i < kMaxCpus; ++i) {
-    if (cpus_[i].ready_event) {
-      cpus_[i].ready_event->Set();
-    }
+    WakeCpu(i);
   }
   if (started_.load() && !shutting_down_.load()) {
     std::unique_lock<std::mutex> pause_lock(pause_mutex_);

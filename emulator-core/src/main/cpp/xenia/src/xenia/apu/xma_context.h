@@ -18,6 +18,7 @@
 #include <mutex>
 #include <queue>
 
+#include "xenia/apu/xma_context_atomic.h"
 #include "xenia/base/threading.h"
 #include "xenia/memory.h"
 #include "xenia/xbox.h"
@@ -114,15 +115,15 @@ struct XMA_CONTEXT_DATA {
   uint32_t unk_dwords_10_15[6];  // reserved?
 
   explicit XMA_CONTEXT_DATA(const void* ptr) {
-    xe::copy_and_swap(reinterpret_cast<uint32_t*>(this),
-                      reinterpret_cast<const uint32_t*>(ptr),
-                      sizeof(XMA_CONTEXT_DATA) / 4);
+    uint32_t words[kXmaContextDwordCount];
+    AtomicLoadXmaContextDwords(ptr, words);
+    std::memcpy(this, words, sizeof(words));
   }
 
-  void Store(void* ptr) {
-    xe::copy_and_swap(reinterpret_cast<uint32_t*>(ptr),
-                      reinterpret_cast<const uint32_t*>(this),
-                      sizeof(XMA_CONTEXT_DATA) / 4);
+  void Store(void* ptr) const {
+    uint32_t words[kXmaContextDwordCount];
+    std::memcpy(words, this, sizeof(words));
+    AtomicStoreXmaContextDwords(ptr, words);
   }
 
   bool IsInputBufferValid(uint8_t buffer_index) const {
@@ -208,13 +209,32 @@ class XmaContext {
       if (poll) {
         return false;
       }
-      lock.lock();
+      auto coop_lock = LockCooperative();
+      (void)coop_lock;
     }
     return true;
   }
   virtual void Clear() {};
   virtual void Disable() {};
   virtual void Release() {};
+
+  // Non-blocking check used after Context*Lock / BlockWhileContextInUse:
+  // resolves any pending kicks only when no Work() is in flight and the
+  // context is disabled, without blocking a cooperative fiber or wait==0.
+  bool TryCancelPendingKicksIfDisabled() {
+    std::unique_lock<xe_mutex> lock(lock_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return false;
+    }
+    if (!is_enabled()) {
+      CancelPendingKicks();
+    }
+    return true;
+  }
+
+  XmaKickHandshake::ScopedFiberWaiter EnterFiberWait() {
+    return XmaKickHandshake::ScopedFiberWaiter(&kick_handshake_);
+  }
 
   Memory* memory() const { return memory_; }
 
@@ -245,11 +265,11 @@ class XmaContext {
   // or strand one. A kick is resolved either by the worker servicing it or by
   // the guest cancelling it through Lock/Clear/Release.
 
-  // Guest, before waking the worker. Bumping ahead of the arm is required:
-  // Work() consumes the arm with an acquire load, so an armed context always
-  // sees at least this sequence.
+  // Guest, before waking the worker. Bumping ahead of the arm with acq_rel
+  // guarantees all prior XMA_CONTEXT_DATA writes happen-before Work()'s
+  // ConsumeKick() acquire load on ARM64.
   uint64_t BeginKick() {
-    const uint64_t seq = kick_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t seq = kick_handshake_.BeginKick();
     Enable();
     return seq;
   }
@@ -258,42 +278,61 @@ class XmaContext {
   // cleared and under lock_, or the snapshot can miss a concurrent kick.
   void ConsumeKick() {
     set_is_enabled(false);
-    serviced_kick_seq_.store(kick_seq_.load(std::memory_order_acquire),
-                             std::memory_order_relaxed);
+    kick_handshake_.ConsumeKick();
   }
 
   // Worker, after the decoded context data has been written back.
   void CompleteConsumedKick() {
-    PublishDone(serviced_kick_seq_.load(std::memory_order_relaxed));
+    PublishDone(kick_handshake_.serviced_kick_seq());
   }
 
   // Guest, after Disable()+Block() proved no Work() is in flight. A kick the
   // guest itself disabled is resolved by cancellation; without this the
   // sequence wait would hang instead of merely drifting.
-  void CancelPendingKicks() {
-    PublishDone(kick_seq_.load(std::memory_order_acquire));
-  }
+  void CancelPendingKicks() { PublishDone(kick_handshake_.kick_seq()); }
 
-  // Guest, after BeginKick. The timeout is a backstop: one auto-reset event
-  // with several waiters on different targets can drop a wake, and polling
-  // beats a frozen guest thread.
+  // Guest, after BeginKick. On a cooperative fiber, yields to GuestScheduler
+  // via XmaFiberHooks so the dispatch thread stays responsive; off a fiber,
+  // waits on work_completion_event_ with a 2 ms backstop.
   void WaitForKick(uint64_t target) {
-    uint32_t waited_ms = 0;
-    while (done_seq_.load(std::memory_order_acquire) < target) {
-      if (!work_completion_event_) {
-        return;
-      }
-      xe::threading::Wait(work_completion_event_.get(), false,
-                          std::chrono::milliseconds(2));
-      waited_ms += 2;
-      if (waited_ms == 100) {
-        XELOGW("XmaContext {}: kick {} still unserviced after 100ms", id_,
-               target);
-      }
-    }
+    kick_handshake_.WaitForKick(
+        target,
+        [this]() {
+          if (!work_completion_event_) {
+            return false;
+          }
+          xe::threading::Wait(work_completion_event_.get(), false,
+                              std::chrono::milliseconds(2));
+          return true;
+        },
+        [this, target]() {
+          XELOGW("XmaContext {}: kick {} still unserviced after 100ms", id_,
+                 target);
+        });
   }
 
  protected:
+  // Acquires lock_ cooperatively when called on a GuestScheduler fiber so
+  // Clear()/Release()/Block() never stall co-resident fibers on the dispatch
+  // thread.
+  std::unique_lock<xe_mutex> LockCooperative() {
+    std::unique_lock<xe_mutex> lock(lock_, std::try_to_lock);
+    if (lock.owns_lock()) {
+      return lock;
+    }
+    if (IsOnXmaCooperativeFiber()) {
+      XmaKickHandshake::ScopedFiberWaiter waiter_guard(&kick_handshake_);
+      uint32_t spins = 0;
+      while (!lock.try_lock()) {
+        YieldXmaCooperativeFiber(/*park=*/spins > 0);
+        ++spins;
+      }
+      return lock;
+    }
+    lock.lock();
+    return lock;
+  }
+
   static void DumpRaw(AVFrame* frame, int id);
   // Convert sample format and swap bytes
   static void ConvertFrame(const uint8_t** samples, bool is_two_channel,
@@ -313,20 +352,14 @@ class XmaContext {
   // Monotonic: a cancellation must never be regressed by a Work() that
   // finishes late carrying an older snapshot.
   void PublishDone(uint64_t seq) {
-    uint64_t seen = done_seq_.load(std::memory_order_relaxed);
-    while (seen < seq &&
-           !done_seq_.compare_exchange_weak(seen, seq,
-                                            std::memory_order_release,
-                                            std::memory_order_relaxed)) {
-    }
-    if (work_completion_event_) {
-      work_completion_event_->Set();
-    }
+    kick_handshake_.PublishDone(seq, [this]() {
+      if (work_completion_event_) {
+        work_completion_event_->Set();
+      }
+    });
   }
 
-  std::atomic<uint64_t> kick_seq_{0};
-  std::atomic<uint64_t> done_seq_{0};
-  std::atomic<uint64_t> serviced_kick_seq_{0};
+  XmaKickHandshake kick_handshake_;
 
   // ffmpeg structures
   AVPacket* av_packet_ = nullptr;

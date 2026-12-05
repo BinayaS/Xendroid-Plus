@@ -66,6 +66,7 @@ struct kPendingAdvance {
   bool loop_jump_ = false;
   // The pass being written stops here.
   bool ends_pass_ = false;
+  bool pending_buffer_start_ = false;
   uint32_t offset_ = 0;
   uint32_t buffers_consumed_ = 0;
 };
@@ -76,6 +77,9 @@ struct kNextFrame {
   // Input buffers finished on the way: the current one, then the other one
   // when the stream has no frame start left in it either.
   uint32_t buffers_consumed_ = 0;
+  // True when the target buffer wasn't valid yet so GetPacketFrameOffset()
+  // must be resolved once that buffer arrives.
+  bool pending_buffer_start_ = false;
 };
 
 static constexpr int kIdToSampleRate[4] = {24000, 32000, 44100, 48000};
@@ -111,6 +115,7 @@ class XmaContextNew : public XmaContext {
 
  private:
   void ClearLocked(XMA_CONTEXT_DATA* data);
+  void ResetHostStateLocked();
   void FlushDecoder();
   static void SwapInputBuffer(XMA_CONTEXT_DATA* data);
   // Convert sampling rate from ID to frequency.
@@ -170,7 +175,8 @@ class XmaContextNew : public XmaContext {
   // A loop jump ends the pass, and so does leaving a buffer between frames.
   void AdvanceAfterFrame(XMA_CONTEXT_DATA* data, uint32_t offset,
                          uint32_t buffers_consumed, bool loop_jump,
-                         bool ends_pass = false);
+                         bool ends_pass = false,
+                         bool pending_buffer_start = false);
   void ApplyAdvance(XMA_CONTEXT_DATA* data);
   // Leaves the read offset and decode_subframe at the position inside a frame
   // that is part way out, and keeps them to tell a later seek.
@@ -215,6 +221,9 @@ class XmaContextNew : public XmaContext {
   uint32_t held_offset_ = 0;
   uint32_t held_subframe_ = 0;
   uint32_t held_buffer_ = 0;
+  // True after switching to an invalid buffer whose first-frame packet header
+  // could not be inspected yet; resolved when Decode() sees that buffer valid.
+  bool pending_buffer_start_ = false;
 };
 
 }  // namespace apu

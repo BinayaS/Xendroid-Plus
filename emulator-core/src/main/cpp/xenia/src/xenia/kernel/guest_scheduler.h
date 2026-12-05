@@ -157,6 +157,130 @@ inline bool EvaluateWatchdogCpuStallTick(bool suspended, bool has_running,
   return true;
 }
 
+// Safepoints a guest at DISPATCH_LEVEL (IRQL >= 2) may decline before one is
+// forced through. Bounded regardless of dispatch CPU count so a fiber stuck at
+// elevated IRQL can never freeze switch_seq indefinitely.
+inline constexpr uint32_t kMaxIrqlPreemptDefers = 4096;
+
+enum class IrqlPreemptDecision : uint8_t {
+  kAllowNormal = 0,
+  kDefer,
+  kForcePreempt,
+};
+
+inline IrqlPreemptDecision EvaluateIrqlPreemptDefer(
+    bool in_user_code, uint8_t current_irql, bool shutting_down,
+    uint32_t& preempt_defers_irql,
+    uint32_t max_defers = kMaxIrqlPreemptDefers) noexcept {
+  if (in_user_code || current_irql < 2 || shutting_down) {
+    preempt_defers_irql = 0;
+    return IrqlPreemptDecision::kAllowNormal;
+  }
+  if (++preempt_defers_irql < max_defers) {
+    return IrqlPreemptDecision::kDefer;
+  }
+  return IrqlPreemptDecision::kForcePreempt;
+}
+
+// Remote spinlock iterations a fiber may spin before yielding cooperatively to
+// break cross-CPU dependency inversions.
+inline constexpr uint32_t kMaxRemoteSpinLockIters = 64;
+
+inline bool ShouldSpinLockYieldFiber(
+    bool remote_owner, bool shutting_down, uint32_t& remote_spin_iters,
+    uint32_t max_remote_iters = kMaxRemoteSpinLockIters) noexcept {
+  if (!remote_owner || shutting_down) {
+    remote_spin_iters = 0;
+    return true;
+  }
+  if (++remote_spin_iters >= max_remote_iters) {
+    remote_spin_iters = 0;
+    return true;
+  }
+  return false;
+}
+
+// Returns true when lowering IRQL from >= DISPATCH_LEVEL (2) to < 2 with a
+// deferred preemption pending, so the fiber dispatches preemption immediately.
+inline constexpr bool ShouldDispatchDeferredPreemptOnLowerIrql(
+    uint8_t old_irql, uint8_t new_irql, uint8_t preempt_requested) noexcept {
+  return old_irql >= 2 && new_irql < 2 && preempt_requested != 0;
+}
+
+// Anti-starvation thresholds for real-time guest priorities (>= 18), which do
+// not decay in OnQuantumEnd() and remain enabled in kBackgroundReadyMask.
+inline constexpr int kRealtimePriorityFloor = 18;
+inline constexpr uint32_t kRealtimeStarvationQuanta = 8;
+inline constexpr uint64_t kRealtimeStarvationWaitUs = 8000;
+
+inline constexpr bool ShouldPromoteStarvedReadyFiber(
+    int runner_prio, uint32_t runner_unyielded_quanta,
+    uint64_t victim_waited_ticks, uint64_t quantum_ticks,
+    uint32_t spin_quanta_override,
+    uint64_t realtime_starvation_wait_ticks) noexcept {
+  if (spin_quanta_override > 0 &&
+      runner_unyielded_quanta >= spin_quanta_override &&
+      victim_waited_ticks >= quantum_ticks) {
+    return true;
+  }
+  if (runner_prio >= kRealtimePriorityFloor) {
+    if (runner_unyielded_quanta >= kRealtimeStarvationQuanta &&
+        victim_waited_ticks >= quantum_ticks) {
+      return true;
+    }
+    if (realtime_starvation_wait_ticks > 0 &&
+        victim_waited_ticks >= realtime_starvation_wait_ticks) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Microsecond-resolution interruptible wait primitive used by
+// GuestScheduler::IdleWaitOnFiber() so Delay(0) backoff sleeps on a dispatch
+// CPU wake immediately on MarkReady / WakeForSignal / WakeAll / Pause /
+// Shutdown instead of stalling in an uninterruptible NanoSleep().
+class InterruptibleIdleWaiter {
+ public:
+  void Notify() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      signaled_ = true;
+    }
+    cv_.notify_one();
+  }
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    signaled_ = false;
+  }
+
+  // Waits up to |timeout_us| microseconds or until Notify() is called.
+  // Returns true if woken early by Notify(), false if timed out.
+  bool WaitForMicros(uint32_t timeout_us) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (signaled_) {
+      signaled_ = false;
+      return true;
+    }
+    if (timeout_us == 0) {
+      return false;
+    }
+    const bool woken =
+        cv_.wait_for(lock, std::chrono::microseconds(timeout_us),
+                     [this]() { return signaled_; });
+    if (woken) {
+      signaled_ = false;
+    }
+    return woken;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool signaled_ = false;
+};
+
 #if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 
 // Cooperative, in-kernel scheduler for guest threads.
@@ -215,6 +339,17 @@ class GuestScheduler {
   // next ready fiber, since a co-resident holder can only run if we yield.
   // Off the fiber path it yields (or briefly sleeps) the host thread.
   static void SpinYield(std::chrono::milliseconds host_sleep = {});
+
+  // Dispatches a preemption that was deferred while running at IRQL >= 2 once
+  // IRQL drops below DISPATCH_LEVEL (called from xeKfLowerIrql).
+  static void DispatchDeferredPreempt(void* raw_context);
+
+  // Interruptible microsecond backoff wait for Delay(0) on a fiber. Arms
+  // cpu.parked=true under lock_ and waits on the CPU's idle waiter so
+  // MarkReady / WakeForSignal / WakeAll wake this dispatch CPU immediately
+  // instead of stalling in an uninterruptible NanoSleep(). Returns true if
+  // woken early by new work or a signal.
+  bool IdleWaitOnFiber(uint32_t sleep_us);
 
   // Pokes every dispatch thread with a blocked waiter so it re-polls now rather
   // than waiting out the backoff, flagging its running fiber to yield at the
@@ -392,6 +527,8 @@ class GuestScheduler {
     std::atomic<uint32_t> host_tid{0};
     std::unique_ptr<xe::threading::Fiber> idle_fiber;
     std::unique_ptr<xe::threading::Event> ready_event;
+    InterruptibleIdleWaiter idle_waiter;
+    std::atomic<bool> idle_waiting{false};
     // Hint read lock-free by WakeAll so it only wakes CPUs with a parked
     // waiter. A stale value costs a spurious wake or one backoff interval.
     std::atomic<bool> has_blocked{false};
@@ -486,9 +623,12 @@ class GuestScheduler {
   }
   // Out-of-line so the yield fast path stays a single relaxed bool load.
   void ReportGlobalLockHazard();
+  // Signals both ready_event and idle_waiter (if a Delay(0) fiber is parked
+  // inside IdleWaitOnFiber) on |cpu_index|.
+  void WakeCpu(int cpu_index);
   // Counts and reports one starvation promotion on |cpu_index|.
   void NoteStarvation(int cpu_index, XThread* runner, XThread* victim,
-                      uint32_t spun);
+                      uint32_t spun, bool by_spin_quanta_cvar);
   // Microseconds |thread| has spent in a ready list, 0 if never stamped.
   uint64_t ready_wait_us(XThread* thread) const;
 
@@ -496,6 +636,9 @@ class GuestScheduler {
 
   // Preemption timeslice in raw host ticks, calibrated once in EnsureStarted.
   uint64_t quantum_ticks_ = 0;
+  // Wait threshold (8 ms in raw host ticks) for promoting starved ready fibers
+  // behind real-time (prio >= 18) fibers.
+  uint64_t realtime_starvation_wait_ticks_ = 0;
   // Length of a background-scheduling window, in raw host ticks.
   uint64_t background_ticks_ = 0;
   // Minimum spacing between windows, in raw host ticks.

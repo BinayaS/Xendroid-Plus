@@ -180,6 +180,19 @@ if (Test-Path $Onda2cSrc) {
   $Passed++
 }
 
+# RC 0.5.0 root fix: XmaContextNew concurrency/atomics/parser & GuestScheduler XMA fiber fairness (#66/#167/COD).
+foreach ($XmaSchedName in @("xma_context_concurrency_test", "guest_scheduler_fairness_xma_test")) {
+  $XmaSchedSrc = Join-Path $TestDir "$XmaSchedName.cc"
+  if (Test-Path $XmaSchedSrc) {
+    $XmaSchedExe = Join-Path $BuildDir "$XmaSchedName.exe"
+    & $Compiler @CommonFlags "-pthread" $XmaSchedSrc -o $XmaSchedExe
+    if ($LASTEXITCODE -ne 0) { throw "Compile failed for $XmaSchedName" }
+    & $XmaSchedExe $Cpp
+    if ($LASTEXITCODE -ne 0) { throw "Test failed: $XmaSchedName" }
+    $Passed++
+  }
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

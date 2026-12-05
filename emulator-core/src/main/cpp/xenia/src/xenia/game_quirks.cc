@@ -566,6 +566,20 @@ static const Quirk kQuirks[] = {
      "white triangle artifacts resolved with host rounding (#149)"},
     {0x53450839, "spirv_nonfinite_safe_fmul", false,
      "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    // DiRT 3: Turnip's sysmem intra-submission cache-flush hazard blows out
+    // HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30.03 FPS
+    // under default readback_resolve="uma" (POCO F7 hardware isolation,
+    // 2026-12-05). Proprietary Qualcomm/Mali drivers ignore TU_DEBUG.
+    {0x434D083D, "turnip_debug", "sysmem,flushall",
+     "Turnip sysmem intra-submission cache-flush hazard blows out HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30 FPS under default uma"},
+    // Marvel: Ultimate Alliance 2: VSM shadow maps (k_16_16, exponent bias +10)
+    // resolve as signed integers and sample depth moments as integers,
+    // eliminating the black plaza shadow carpet (unsigned_fraction_warn 4->0,
+    // scaling_suppressed 8->0; POCO F7, 2026-12-05).
+    {0x4156082F, "resolve_fixed16_bias_copies_integers", true,
+     "VSM shadow maps (k_16_16, bias +10) resolve as signed integers"},
+    {0x4156082F, "texture_integer_num_format", true,
+     "VSM shadow maps sample depth moments as integers"},
 };
 
 // Same path/priority as a per-game config file.

@@ -178,6 +178,21 @@ void TestGameQuirksFixes(const std::filesystem::path& cpp_dir) {
                std::string::npos);
   HOTFIX_CHECK(content.find("{0x4D5307F1, \"clear_memory_page_state\"") ==
                std::string::npos);
+
+  // DiRT 3 (0x434D083D): Turnip sysmem,flushall quirk fixes HDR rays/bloom on
+  // Adreno under default uma.
+  HOTFIX_CHECK(
+      content.find("{0x434D083D, \"turnip_debug\", \"sysmem,flushall\",") !=
+      std::string::npos);
+
+  // Marvel: Ultimate Alliance 2 (0x4156082F): VSM shadow map quirks.
+  HOTFIX_CHECK(
+      content.find(
+          "{0x4156082F, \"resolve_fixed16_bias_copies_integers\", true,") !=
+      std::string::npos);
+  HOTFIX_CHECK(
+      content.find("{0x4156082F, \"texture_integer_num_format\", true,") !=
+      std::string::npos);
 }
 
 // Mirrors xe::cpu::Function::MarkUndefinedExternLogged() lock-free semantics.

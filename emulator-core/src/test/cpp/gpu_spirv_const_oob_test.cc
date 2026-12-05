@@ -170,13 +170,24 @@ void TestSpirvOobSourceContract(const fs::path& cpp_dir) {
   OOB_CHECK(end_pos != std::string::npos);
   const std::string body = translator_cc.substr(case_pos, end_pos - case_pos);
 
-  // Guard applies only to relative addressing (a0 / aL), leaving kAbsolute
-  // static constant accesses zero-overhead.
+  // Guard applies only to relative addressing (a0 / aL) and exposes the
+  // default-true spirv_bounds_check_float_constants kill-switch, leaving
+  // kAbsolute static constant accesses zero-overhead.
+  const auto cvar_guard =
+      body.find("cvars::spirv_bounds_check_float_constants");
+  OOB_CHECK(cvar_guard != std::string::npos);
   const auto rel_guard =
-      body.find("operand.storage_addressing_mode !=");
+      body.find("operand.storage_addressing_mode !=", cvar_guard);
   OOB_CHECK(rel_guard != std::string::npos);
   OOB_CHECK(body.find("InstructionStorageAddressingMode::kAbsolute",
                       rel_guard) != std::string::npos);
+
+  const std::string gpu_flags_h = ReadNormalizedFile(gpu_dir / "gpu_flags.h");
+  const std::string gpu_flags_cc = ReadNormalizedFile(gpu_dir / "gpu_flags.cc");
+  OOB_CHECK(gpu_flags_h.find("DECLARE_bool(spirv_bounds_check_float_constants);") !=
+            std::string::npos);
+  OOB_CHECK(gpu_flags_cc.find("spirv_bounds_check_float_constants, true,") !=
+            std::string::npos);
 
   // Uses actual UBO array length (constant_register_map().float_count).
   OOB_CHECK(body.find("current_shader().constant_register_map().float_count") !=

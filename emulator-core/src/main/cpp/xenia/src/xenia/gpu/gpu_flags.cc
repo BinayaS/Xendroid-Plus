@@ -388,3 +388,11 @@ DEFINE_bool(
     "by the host GPU, working around missing skyboxes or clipped viewmodels "
     "in titles that push geometry slightly outside [0, 1] depth.",
     "GPU");
+
+DEFINE_bool(
+    spirv_bounds_check_float_constants, true,
+    "Bounds-check dynamically indexed float constant UBO loads (a0/aL) in "
+    "SPIR-V against constant_register_map().float_count, clamping OOB accesses "
+    "to index 0 and selecting vec4(0.0) to match Xenos/D3D12 CBV semantics "
+    "(fixes WWE 2K15 #174). Kill-switch for A/B shader diagnostics.",
+    "GPU");

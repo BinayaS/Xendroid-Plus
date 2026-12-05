@@ -8723,12 +8723,21 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         (uint32_t(do_exp) << 2) | (uint32_t(do_iscale) << 3) |
         (uint32_t(check_num_format) << 4) | (uint32_t(check_point_snap) << 5);
     const bool bindings_ready = pixel_shader->bindings_ready();
-    const uint32_t used_mask =
-        bindings_ready ? pixel_shader->GetUsedTextureMaskAfterTranslation()
-                       : UINT32_MAX;
-    if (bindings_ready &&
-        xendroid::EvaluatePixelSpecCacheHit(pixel_spec_cache_, pixel_shader,
-                                            spec_flags, used_mask)) {
+    if (!bindings_ready) {
+      // Pixel shader has not finished translating yet so texture_bindings() is
+      // empty: keep conservative specialization defaults so the pipeline does
+      // not fold away runtime exp_adjust or integer scaling before bindings are
+      // known.
+      const wave7_spirv::PixelTextureSpecDefaults spec_defaults =
+          wave7_spirv::ComputeInitialPixelTextureSpecDefaults(
+              /*bindings_ready=*/false, do_exp, do_iscale);
+      texture_exp_adjust_zero = spec_defaults.exp_adjust_zero;
+      texture_integer_scale_used = spec_defaults.integer_scale_used;
+      pixel_spec_cache_.shader = nullptr;
+      pixel_spec_cache_.fetch_up_to_date = 0;
+    } else if (xendroid::EvaluatePixelSpecCacheHit(
+                   pixel_spec_cache_, pixel_shader, spec_flags,
+                   pixel_shader->GetUsedTextureMaskAfterTranslation())) {
       texture_sign_classes = current_pixel_spec_sign_classes_;
       texture_exp_adjust_zero = current_pixel_spec_exp_adjust_zero_;
       texture_integer_scale_used = current_pixel_spec_iscale_used_;
@@ -8739,10 +8748,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         SpirvShaderTranslator::GetTextureSignClassSlots(
             *pixel_shader, do_sign_used, current_pixel_spec_sign_slots_);
       }
-      texture_exp_adjust_zero = do_exp;
-      if (do_iscale) {
-        texture_integer_scale_used = 0;
-      }
+      const wave7_spirv::PixelTextureSpecDefaults spec_defaults =
+          wave7_spirv::ComputeInitialPixelTextureSpecDefaults(
+              /*bindings_ready=*/true, do_exp, do_iscale);
+      texture_exp_adjust_zero = spec_defaults.exp_adjust_zero;
+      texture_integer_scale_used = spec_defaults.integer_scale_used;
       const bool need_iscale_loop =
           do_iscale && (check_num_format || check_point_snap);
       if (do_sign || do_exp || need_iscale_loop) {
@@ -8751,14 +8761,17 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
           const uint32_t fetch_constant = texture_binding.fetch_constant;
           const xenos::xe_gpu_texture_fetch_t fetch =
               regs.GetTextureFetch(fetch_constant);
+          uint8_t swizzled_signs = 0;
+          if (do_sign || (need_iscale_loop && check_num_format)) {
+            swizzled_signs = texture_util::SwizzleSigns(fetch);
+          }
           if (do_sign) {
             const uint32_t slot =
                 current_pixel_spec_sign_slots_[fetch_constant];
             if (slot <
                 SpirvShaderTranslator::kTextureSignClassFetchConstantCount) {
               texture_sign_classes |=
-                  SpirvShaderTranslator::GetTextureSignClass(
-                      texture_util::SwizzleSigns(fetch))
+                  SpirvShaderTranslator::GetTextureSignClass(swizzled_signs)
                   << (2 * slot);
             }
           }
@@ -8766,39 +8779,33 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             texture_exp_adjust_zero = false;
           }
           if (need_iscale_loop) {
-            bool slot_used = false;
+            bool format_fixed = false;
             if (check_num_format) {
               const FormatInfo* fmt_info = FormatInfo::Get(fetch.format);
-              if (fmt_info && fmt_info->type == FormatType::kUncompressed) {
-                slot_used = true;
-              }
+              format_fixed = fmt_info && fmt_info->fixed;
             }
-            if (!slot_used && check_point_snap) {
-              if (fetch.mag_filter == xenos::TextureFilter::kPoint &&
-                  fetch.min_filter == xenos::TextureFilter::kPoint &&
-                  (fetch.mip_filter == xenos::TextureFilter::kPoint ||
-                   fetch.mip_filter == xenos::TextureFilter::kBaseMap) &&
-                  fetch.aniso_filter == xenos::AnisoFilter::kDisabled) {
-                slot_used = true;
-              }
-            }
-            if (slot_used) {
+            const bool point_snap_filter_match =
+                check_point_snap &&
+                fetch.mag_filter == xenos::TextureFilter::kPoint &&
+                fetch.min_filter == xenos::TextureFilter::kPoint &&
+                (fetch.mip_filter == xenos::TextureFilter::kPoint ||
+                 fetch.mip_filter == xenos::TextureFilter::kBaseMap) &&
+                fetch.aniso_filter == xenos::AnisoFilter::kDisabled;
+            if (wave7_spirv::ShouldMarkTextureIntegerScaleSlotUsed(
+                    check_num_format, format_fixed, fetch.num_format,
+                    swizzled_signs, check_point_snap,
+                    point_snap_filter_match)) {
               texture_integer_scale_used |= UINT32_C(1) << fetch_constant;
             }
           }
         }
       }
-      if (bindings_ready) {
-        pixel_spec_cache_.shader = pixel_shader;
-        pixel_spec_cache_.flags_key = spec_flags;
-        pixel_spec_cache_.fetch_up_to_date = ~uint32_t(0);
-        current_pixel_spec_sign_classes_ = texture_sign_classes;
-        current_pixel_spec_exp_adjust_zero_ = texture_exp_adjust_zero;
-        current_pixel_spec_iscale_used_ = texture_integer_scale_used;
-      } else {
-        pixel_spec_cache_.shader = nullptr;
-        pixel_spec_cache_.fetch_up_to_date = 0;
-      }
+      pixel_spec_cache_.shader = pixel_shader;
+      pixel_spec_cache_.flags_key = spec_flags;
+      pixel_spec_cache_.fetch_up_to_date = ~uint32_t(0);
+      current_pixel_spec_sign_classes_ = texture_sign_classes;
+      current_pixel_spec_exp_adjust_zero_ = texture_exp_adjust_zero;
+      current_pixel_spec_iscale_used_ = texture_integer_scale_used;
     }
   }
   pipeline_cache_->SetTextureSignClasses(texture_sign_classes);

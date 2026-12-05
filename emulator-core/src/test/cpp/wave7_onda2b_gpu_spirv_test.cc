@@ -516,6 +516,151 @@ void TestTextureCacheMemoryBudgetEviction() {
       256 * kMiB + 1, 256, 384, 768, 5, 10, 99999, 100000, 30000));
 }
 
+void TestPixelTextureIscaleSpecializationAndBindingsFallback() {
+  // Load real Xenos FormatInfo metadata from texture_info_formats.inl so tests
+  // prove exact alignment with FormatType::kResolvable vs FormatInfo::fixed.
+  struct FormatMeta {
+    const char* name;
+    const char* type_name;
+    bool fixed;
+  };
+#define FORMAT_INFO(texture_format, format_type, bw, bh, bpp, c0, c1, c2, c3, \
+                    is_fixed)                                                 \
+  { #texture_format, #format_type, is_fixed }
+  static constexpr FormatMeta kFormats[] = {
+#include "xenia/gpu/texture_info_formats.inl"
+  };
+#undef FORMAT_INFO
+
+  auto find_format = [&](const char* name) -> const FormatMeta* {
+    for (const auto& f : kFormats) {
+      if (std::strcmp(f.name, name) == 0) {
+        return &f;
+      }
+    }
+    return nullptr;
+  };
+
+  constexpr uint8_t kSignsUnsigned = 0x00u;           // 00,00,00,00
+  constexpr uint8_t kSignsSigned = 0x55u;             // 01,01,01,01
+  constexpr uint8_t kSignsGamma = 0xFFu;              // 11,11,11,11
+  constexpr uint8_t kSignsUnsignedBiasedX = 0x02u;    // lane 0 = kUnsignedBiased (2)
+  constexpr uint8_t kSignsUnsignedBiasedY = 0x08u;    // lane 1 = kUnsignedBiased (2)
+  constexpr uint8_t kSignsUnsignedBiasedZ = 0x20u;    // lane 2 = kUnsignedBiased (2)
+  constexpr uint8_t kSignsUnsignedBiasedW = 0x80u;    // lane 3 = kUnsignedBiased (2)
+  constexpr uint8_t kSignsUnsignedBiasedAll = 0xAAu;  // 10,10,10,10
+
+  // Unsigned-biased sign lane detector across all 4 components.
+  EXPECT_FALSE(HasAnyUnsignedBiasedTextureSign(kSignsUnsigned));
+  EXPECT_FALSE(HasAnyUnsignedBiasedTextureSign(kSignsSigned));
+  EXPECT_FALSE(HasAnyUnsignedBiasedTextureSign(kSignsGamma));
+  EXPECT_FALSE(HasAnyUnsignedBiasedTextureSign(0xDFu));  // 11,01,11,11
+  EXPECT_TRUE(HasAnyUnsignedBiasedTextureSign(kSignsUnsignedBiasedX));
+  EXPECT_TRUE(HasAnyUnsignedBiasedTextureSign(kSignsUnsignedBiasedY));
+  EXPECT_TRUE(HasAnyUnsignedBiasedTextureSign(kSignsUnsignedBiasedZ));
+  EXPECT_TRUE(HasAnyUnsignedBiasedTextureSign(kSignsUnsignedBiasedW));
+  EXPECT_TRUE(HasAnyUnsignedBiasedTextureSign(kSignsUnsignedBiasedAll));
+
+  // Fixed-point kResolvable formats used by FM4/MUA2 (k_16_16), Crysis 3
+  // (k_2_10_10_10, k_10_11_11, k_16_16_16_16), and RotTR (k_8_8) MUST mark
+  // slot_used=true when num_format != 0 (previously broken by checking
+  // FormatType::kUncompressed!).
+  for (const char* fixed_resolvable_name :
+       {"k_16_16", "k_2_10_10_10", "k_10_11_11", "k_16_16_16_16", "k_8_8"}) {
+    const FormatMeta* fm = find_format(fixed_resolvable_name);
+    EXPECT_TRUE(fm != nullptr);
+    if (!fm) {
+      continue;
+    }
+    EXPECT_TRUE(std::strcmp(fm->type_name, "kResolvable") == 0);
+    EXPECT_TRUE(fm->fixed);
+    // Integer fetch (num_format == 1) -> slot_used = true.
+    EXPECT_TRUE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/true, fm->fixed, /*fetch_num_format=*/1u,
+        kSignsUnsigned, /*check_point_snap=*/false, false));
+    EXPECT_TRUE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/true, fm->fixed, /*fetch_num_format=*/1u,
+        kSignsSigned, /*check_point_snap=*/false, false));
+    // Normalized fetch (num_format == 0) without kUnsignedBiased -> false
+    // (preserves specialization dead-code elimination on regular textures).
+    EXPECT_FALSE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/true, fm->fixed, /*fetch_num_format=*/0u,
+        kSignsUnsigned, /*check_point_snap=*/false, false));
+    EXPECT_FALSE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/true, fm->fixed, /*fetch_num_format=*/0u,
+        kSignsGamma, /*check_point_snap=*/false, false));
+    // kUnsignedBiased with num_format == 0 -> STILL true for exact decode!
+    EXPECT_TRUE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/true, fm->fixed, /*fetch_num_format=*/0u,
+        kSignsUnsignedBiasedX, /*check_point_snap=*/false, false));
+    EXPECT_TRUE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/true, fm->fixed, /*fetch_num_format=*/0u,
+        kSignsUnsignedBiasedW, /*check_point_snap=*/false, false));
+    // Disabled check_num_format -> false (unless point snap matches).
+    EXPECT_FALSE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/false, fm->fixed, /*fetch_num_format=*/1u,
+        kSignsUnsignedBiasedAll, /*check_point_snap=*/false, false));
+  }
+
+  // Non-fixed formats (k_16_16_FLOAT, k_DXT1) have fixed=false -> false even
+  // when num_format == 1 or kUnsignedBiased (aligned with GetIntegerScaleBits).
+  for (const char* non_fixed_name : {"k_16_16_FLOAT", "k_DXT1"}) {
+    const FormatMeta* fm = find_format(non_fixed_name);
+    EXPECT_TRUE(fm != nullptr);
+    if (!fm) {
+      continue;
+    }
+    EXPECT_FALSE(fm->fixed);
+    EXPECT_FALSE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/true, fm->fixed, /*fetch_num_format=*/1u,
+        kSignsUnsigned, /*check_point_snap=*/false, false));
+    EXPECT_FALSE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/true, fm->fixed, /*fetch_num_format=*/0u,
+        kSignsUnsignedBiasedAll, /*check_point_snap=*/false, false));
+    // Point-snap override still marks slot_used=true when point filter matches.
+    EXPECT_TRUE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/false, fm->fixed, /*fetch_num_format=*/0u,
+        kSignsUnsigned, /*check_point_snap=*/true,
+        /*point_snap_filter_match=*/true));
+    EXPECT_FALSE(ShouldMarkTextureIntegerScaleSlotUsed(
+        /*check_num_format=*/false, fm->fixed, /*fetch_num_format=*/0u,
+        kSignsUnsigned, /*check_point_snap=*/true,
+        /*point_snap_filter_match=*/false));
+  }
+
+  // Conservative !bindings_ready fallback: never specialize exp_adjust_zero or
+  // clear integer_scale_used before PS translation populates texture_bindings().
+  {
+    const PixelTextureSpecDefaults unready =
+        ComputeInitialPixelTextureSpecDefaults(/*bindings_ready=*/false,
+                                               /*do_exp=*/true,
+                                               /*do_iscale=*/true);
+    EXPECT_FALSE(unready.exp_adjust_zero);
+    EXPECT_EQ(unready.integer_scale_used, UINT32_MAX);
+
+    const PixelTextureSpecDefaults unready_off =
+        ComputeInitialPixelTextureSpecDefaults(/*bindings_ready=*/false,
+                                               /*do_exp=*/false,
+                                               /*do_iscale=*/false);
+    EXPECT_FALSE(unready_off.exp_adjust_zero);
+    EXPECT_EQ(unready_off.integer_scale_used, UINT32_MAX);
+
+    const PixelTextureSpecDefaults ready_on =
+        ComputeInitialPixelTextureSpecDefaults(/*bindings_ready=*/true,
+                                               /*do_exp=*/true,
+                                               /*do_iscale=*/true);
+    EXPECT_TRUE(ready_on.exp_adjust_zero);
+    EXPECT_EQ(ready_on.integer_scale_used, 0u);
+
+    const PixelTextureSpecDefaults ready_off =
+        ComputeInitialPixelTextureSpecDefaults(/*bindings_ready=*/true,
+                                               /*do_exp=*/false,
+                                               /*do_iscale=*/false);
+    EXPECT_FALSE(ready_off.exp_adjust_zero);
+    EXPECT_EQ(ready_off.integer_scale_used, UINT32_MAX);
+  }
+}
+
 // -----------------------------------------------------------------------------
 // 6. Source-level policy, legal-boundary & safety contract checks
 // -----------------------------------------------------------------------------
@@ -704,6 +849,34 @@ void TestSourceContracts(const std::filesystem::path& repo_root) {
   EXPECT_TRUE(
       vk_cp_cc.find("!current_render_pass_minimal_rasterizer_discard_ &&") !=
       std::string::npos);
+  // Pixel shader iscale specialization uses fmt_info->fixed (NOT
+  // FormatType::kUncompressed) and conservative !bindings_ready defaults.
+  {
+    const size_t spec_pos =
+        vk_cp_cc.find("const bool do_iscale = cvars::spirv_texture_iscale_specialization;");
+    EXPECT_TRUE(spec_pos != std::string::npos);
+    if (spec_pos != std::string::npos) {
+      const size_t spec_end =
+          vk_cp_cc.find("pipeline_cache_->SetTextureIntegerScaleUsed(", spec_pos);
+      EXPECT_TRUE(spec_end != std::string::npos);
+      if (spec_end != std::string::npos) {
+        const std::string spec_body =
+            vk_cp_cc.substr(spec_pos, spec_end - spec_pos);
+        EXPECT_TRUE(spec_body.find("FormatType::kUncompressed") ==
+                    std::string::npos);
+        EXPECT_TRUE(spec_body.find("fmt_info && fmt_info->fixed") !=
+                    std::string::npos);
+        EXPECT_TRUE(
+            spec_body.find("ComputeInitialPixelTextureSpecDefaults(") !=
+            std::string::npos);
+        EXPECT_TRUE(
+            spec_body.find("ShouldMarkTextureIntegerScaleSlotUsed(") !=
+            std::string::npos);
+        EXPECT_TRUE(spec_body.find("if (!bindings_ready)") !=
+                    std::string::npos);
+      }
+    }
+  }
   // Guest SPIR-V shaders must never use COMBINED_IMAGE_SAMPLER (refuted on
   // Turnip/Adreno), and no PolyForm Shield kiwi_* symbols may be introduced.
   EXPECT_TRUE(spv_cc.find("OpTypeSampledImage") == std::string::npos ||
@@ -726,6 +899,7 @@ int main(int argc, char** argv) {
   TestSkipUnobservableDraws();
   TestRenderPassSubmissionSplit();
   TestTextureCacheMemoryBudgetEviction();
+  TestPixelTextureIscaleSpecializationAndBindingsFallback();
 
   std::filesystem::path repo_root =
       argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::current_path();

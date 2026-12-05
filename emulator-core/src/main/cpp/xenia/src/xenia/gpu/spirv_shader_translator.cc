@@ -5370,8 +5370,9 @@ spv::Id SpirvShaderTranslator::LoadOperandStorage(
       break;
     case InstructionStorageSource::kConstantFloat: {
       assert_true(uniform_float_constants_ != spv::NoResult);
-      if (operand.storage_addressing_mode !=
-          InstructionStorageAddressingMode::kAbsolute) {
+      if (cvars::spirv_bounds_check_float_constants &&
+          operand.storage_addressing_mode !=
+              InstructionStorageAddressingMode::kAbsolute) {
         // Xenos / D3D12 CBV hardware returns vec4(0.0) for out-of-bounds
         // dynamic float constant accesses (uint(index) >= float_count), which
         // can occur when storage_index + a0 exceeds 255 (e.g. c[76+a0] with

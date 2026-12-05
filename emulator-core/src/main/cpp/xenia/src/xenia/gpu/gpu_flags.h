@@ -105,6 +105,7 @@ DECLARE_bool(texture_point_snap);
 DECLARE_bool(force_depth_clamp);
 
 DECLARE_bool(spirv_texture_iscale_specialization);
+DECLARE_bool(spirv_bounds_check_float_constants);
 
 DECLARE_bool(vulkan_fable2_float24_depth);
 

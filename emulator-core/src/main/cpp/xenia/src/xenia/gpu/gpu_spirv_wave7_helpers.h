@@ -375,6 +375,67 @@ inline bool EvaluateDynamicFloatConstantIndex(int32_t storage_index,
   return in_bounds;
 }
 
+// -----------------------------------------------------------------------------
+// 8. Pixel shader texture specialization (iscale & !bindings_ready fallback).
+// -----------------------------------------------------------------------------
+
+// Returns true iff any of the 4 packed 2-bit TextureSign lanes in
+// swizzled_signs equals TextureSign::kUnsignedBiased (2).
+inline bool HasAnyUnsignedBiasedTextureSign(uint8_t swizzled_signs) {
+  const uint32_t xor_ub = uint32_t(swizzled_signs) ^ 0b10101010u;
+  return ((xor_ub | (xor_ub >> 1)) & 0b01010101u) != 0b01010101u;
+}
+
+// Initial pixel shader specialization values before scanning
+// pixel_shader->texture_bindings(). When !bindings_ready (first draw before PS
+// translation finishes and populates texture_bindings()), falls back
+// conservatively to exp_adjust_zero=false and integer_scale_used=UINT32_MAX so
+// pipelines never specialize away runtime exp_adjust or integer scaling before
+// bindings are known.
+struct PixelTextureSpecDefaults {
+  bool exp_adjust_zero = false;
+  uint32_t integer_scale_used = UINT32_MAX;
+};
+
+inline PixelTextureSpecDefaults ComputeInitialPixelTextureSpecDefaults(
+    bool bindings_ready, bool do_exp, bool do_iscale) {
+  PixelTextureSpecDefaults out;
+  if (!bindings_ready) {
+    out.exp_adjust_zero = false;
+    out.integer_scale_used = UINT32_MAX;
+    return out;
+  }
+  out.exp_adjust_zero = do_exp;
+  out.integer_scale_used = do_iscale ? 0u : UINT32_MAX;
+  return out;
+}
+
+// Decides whether a texture fetch constant slot requires non-zero
+// system_constants.texture_integer_scale_bits (kSpecIdTextureIntegerScaleUsed)
+// under spirv_texture_iscale_specialization:
+// - Fixed-point formats (FormatInfo::fixed, including FormatType::kResolvable
+//   such as k_16_16, k_2_10_10_10, k_10_11_11, k_16_16_16_16, k_8_8, as well as
+//   fixed kUncompressed / kCompressed formats) require the slot when
+//   check_num_format is active and either fetch_num_format != 0 (integer fetch)
+//   or any swizzled component uses TextureSign::kUnsignedBiased (exact
+//   offset-binary decode even when num_format == 0).
+// - Point-sampled fetches under draw resolution scaling require bit 26 when
+//   check_point_snap is active.
+inline bool ShouldMarkTextureIntegerScaleSlotUsed(
+    bool check_num_format, bool format_fixed, uint32_t fetch_num_format,
+    uint8_t swizzled_signs, bool check_point_snap,
+    bool point_snap_filter_match) {
+  if (check_num_format && format_fixed &&
+      (fetch_num_format != 0u ||
+       HasAnyUnsignedBiasedTextureSign(swizzled_signs))) {
+    return true;
+  }
+  if (check_point_snap && point_snap_filter_match) {
+    return true;
+  }
+  return false;
+}
+
 }  // namespace wave7_spirv
 }  // namespace gpu
 }  // namespace xe

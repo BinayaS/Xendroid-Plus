@@ -688,6 +688,194 @@ void TestNaturalLoopDetectionAndBudgeter() {
   }
 }
 
+void TestLoopFaultExactEbbMidBlockBranchDirtyIn() {
+  const xba::ContextLayout layout;
+  const uint32_t r5 = layout.r_offset + 5u * 8u;
+
+  auto find_slot_mask = [](const xba::LoopPlan& plan,
+                           uint32_t offset) -> uint32_t {
+    for (size_t s = 0; s < plan.promoted.size(); ++s) {
+      if (plan.promoted[s].offset == offset) {
+        return 1u << s;
+      }
+    }
+    return 0u;
+  };
+
+  // 1. Exact BioShock (#180) EBB regression:
+  //    B0(entry) -> B1(header): LoadContext(r5), BranchCond(exit B3), fallthrough -> B2
+  //    B2(body):  StoreContext(r5) -> BranchCond(B1) -> MemoryLoad -> Branch(B1)
+  //    B3(exit):  Return
+  //    Taking the mid-block BranchCond(B1) skips MemoryLoad while r5 is dirty,
+  //    so dirty_in[B1] MUST contain r5 and B1's exit branch MUST flush r5!
+  {
+    std::vector<xba::LoopBlock> blocks(4);
+    blocks[0].fallthrough_block = 1u;
+
+    // B1 (header): reads r5, conditionally exits to B3, else falls through to B2.
+    blocks[1].instrs = {
+        {xba::LoopInstrKind::kLoadContext, r5, 8u},
+        {xba::LoopInstrKind::kBranchCond, 0, 0, 3u, false, false},
+    };
+    blocks[1].fallthrough_block = 2u;
+
+    // B2 (body): StoreContext(r5) -> BranchTrue(header) -> MemoryLoad -> Branch(header)
+    blocks[2].instrs = {
+        {xba::LoopInstrKind::kStoreContext, r5, 8u},
+        {xba::LoopInstrKind::kBranchCond, 0, 0, 1u, false, false},
+        {xba::LoopInstrKind::kMemory, 0, 0, UINT32_MAX, false, false},
+        {xba::LoopInstrKind::kBranch, 0, 0, 1u, false, true},
+    };
+    blocks[2].fallthrough_block = 3u;
+
+    // B3 (exit)
+    blocks[3].instrs = {
+        {xba::LoopInstrKind::kReturn, 0, 0, UINT32_MAX, false, true},
+    };
+
+    xba::LoopAnalysisOptions opts;
+    opts.defer_stores_across_memory = false;
+    auto plans = xba::SelectPromotableLoops(blocks, layout, opts);
+    WAVE4_CHECK(plans.size() == 1u);
+    const auto& plan = plans[0];
+    WAVE4_CHECK(plan.header == 1u);
+    WAVE4_CHECK(plan.has_memory_ops);
+    const uint32_t r5_bit = find_slot_mask(plan, r5);
+    WAVE4_CHECK(r5_bit != 0u);
+
+    const auto dirty_plan =
+        xba::AnalyzeLoopFaultExactDirtyPlan(blocks, plan, /*fault_exact=*/true);
+    WAVE4_CHECK(dirty_plan.dirty_in.size() == 2u);
+    // Header is span 0 (plan.blocks[0] == 1): MUST have r5 dirty on entry!
+    WAVE4_CHECK((dirty_plan.dirty_in[0] & r5_bit) == r5_bit);
+    // Header's conditional exit branch (span 0, instr 1) MUST flush r5!
+    bool header_exit_flushes_r5 = false;
+    for (const auto& ep : dirty_plan.exit_flushes) {
+      if (ep.span_idx == 0u && ep.instr_idx == 1u &&
+          ep.is_cond_branch_trampoline && (ep.mask & r5_bit) == r5_bit) {
+        header_exit_flushes_r5 = true;
+      }
+    }
+    WAVE4_CHECK(header_exit_flushes_r5);
+    // Body's MemoryLoad (span 1, instr 2) MUST also flush r5 before the load!
+    bool body_mem_flushes_r5 = false;
+    for (const auto& fp : dirty_plan.memory_flushes) {
+      if (fp.span_idx == 1u && fp.instr_idx == 2u &&
+          (fp.mask & r5_bit) == r5_bit) {
+        body_mem_flushes_r5 = true;
+      }
+    }
+    WAVE4_CHECK(body_mem_flushes_r5);
+  }
+
+  // 2. Extended-block fall-through exit in header:
+  //    B1(header): LoadContext(r5) -> BranchCond(B2) [end_i] -> Return (post-loop)
+  //    B2(body):   StoreContext(r5) -> BranchCond(B1) -> MemoryLoad -> Branch(B1)
+  //    Header's fall-through exit at end_i MUST flush r5!
+  {
+    std::vector<xba::LoopBlock> blocks(3);
+    blocks[0].fallthrough_block = 1u;
+    blocks[1].instrs = {
+        {xba::LoopInstrKind::kLoadContext, r5, 8u},
+        {xba::LoopInstrKind::kBranchCond, 0, 0, 2u, false, false},
+        {xba::LoopInstrKind::kReturn, 0, 0, UINT32_MAX, false, true},
+    };
+    blocks[2].instrs = {
+        {xba::LoopInstrKind::kStoreContext, r5, 8u},
+        {xba::LoopInstrKind::kBranchCond, 0, 0, 1u, false, false},
+        {xba::LoopInstrKind::kMemory, 0, 0, UINT32_MAX, false, false},
+        {xba::LoopInstrKind::kBranch, 0, 0, 1u, false, true},
+    };
+
+    auto plans = xba::SelectPromotableLoops(blocks, layout, {});
+    WAVE4_CHECK(plans.size() == 1u);
+    const uint32_t r5_bit = find_slot_mask(plans[0], r5);
+    WAVE4_CHECK(r5_bit != 0u);
+    const auto dirty_plan = xba::AnalyzeLoopFaultExactDirtyPlan(
+        blocks, plans[0], /*fault_exact=*/true);
+    WAVE4_CHECK((dirty_plan.dirty_in[0] & r5_bit) == r5_bit);
+    bool header_fallthrough_flushes_r5 = false;
+    for (const auto& ep : dirty_plan.exit_flushes) {
+      if (ep.span_idx == 0u && ep.instr_idx == 1u && ep.is_fallthrough_exit &&
+          (ep.mask & r5_bit) == r5_bit) {
+        header_fallthrough_flushes_r5 = true;
+      }
+    }
+    WAVE4_CHECK(header_fallthrough_flushes_r5);
+  }
+
+  // 3. Memory op BEFORE mid-block branch flushes r5 on all paths -> header
+  //    dirty_in stays clean (0), avoiding redundant exit flushes.
+  {
+    std::vector<xba::LoopBlock> blocks(4);
+    blocks[0].fallthrough_block = 1u;
+    blocks[1].instrs = {
+        {xba::LoopInstrKind::kLoadContext, r5, 8u},
+        {xba::LoopInstrKind::kBranchCond, 0, 0, 3u, false, false},
+    };
+    blocks[1].fallthrough_block = 2u;
+    blocks[2].instrs = {
+        {xba::LoopInstrKind::kStoreContext, r5, 8u},
+        {xba::LoopInstrKind::kMemory, 0, 0, UINT32_MAX, false, false},
+        {xba::LoopInstrKind::kBranchCond, 0, 0, 1u, false, false},
+        {xba::LoopInstrKind::kBranch, 0, 0, 1u, false, true},
+    };
+    blocks[3].instrs = {
+        {xba::LoopInstrKind::kReturn, 0, 0, UINT32_MAX, false, true},
+    };
+
+    auto plans = xba::SelectPromotableLoops(blocks, layout, {});
+    WAVE4_CHECK(plans.size() == 1u);
+    const uint32_t r5_bit = find_slot_mask(plans[0], r5);
+    WAVE4_CHECK(r5_bit != 0u);
+    const auto dirty_plan = xba::AnalyzeLoopFaultExactDirtyPlan(
+        blocks, plans[0], /*fault_exact=*/true);
+    WAVE4_CHECK(dirty_plan.dirty_in[0] == 0u);
+    WAVE4_CHECK(dirty_plan.exit_flushes.empty());
+    WAVE4_CHECK(dirty_plan.memory_flushes.size() == 1u);
+    WAVE4_CHECK((dirty_plan.memory_flushes[0].mask & r5_bit) == r5_bit);
+  }
+
+  // 4. Empty fall-through block inside a 4-block loop still propagates dirty_in
+  //    to its fall-through successor.
+  {
+    std::vector<xba::LoopBlock> blocks(6);
+    blocks[0].fallthrough_block = 1u;
+    blocks[1].instrs = {
+        {xba::LoopInstrKind::kLoadContext, r5, 8u},
+        {xba::LoopInstrKind::kBranchCond, 0, 0, 5u, false, false},
+    };
+    blocks[1].fallthrough_block = 2u;
+    blocks[2].instrs = {
+        {xba::LoopInstrKind::kStoreContext, r5, 8u},
+    };
+    blocks[2].fallthrough_block = 3u;
+    // B3 is empty and falls through to B4.
+    blocks[3].fallthrough_block = 4u;
+    blocks[4].instrs = {
+        {xba::LoopInstrKind::kBranchCond, 0, 0, 1u, false, false},
+        {xba::LoopInstrKind::kMemory, 0, 0, UINT32_MAX, false, false},
+        {xba::LoopInstrKind::kBranch, 0, 0, 1u, false, true},
+    };
+    blocks[5].instrs = {
+        {xba::LoopInstrKind::kReturn, 0, 0, UINT32_MAX, false, true},
+    };
+
+    auto plans = xba::SelectPromotableLoops(blocks, layout, {});
+    WAVE4_CHECK(plans.size() == 1u);
+    WAVE4_CHECK(plans[0].blocks.size() == 4u);
+    const uint32_t r5_bit = find_slot_mask(plans[0], r5);
+    WAVE4_CHECK(r5_bit != 0u);
+    const auto dirty_plan = xba::AnalyzeLoopFaultExactDirtyPlan(
+        blocks, plans[0], /*fault_exact=*/true);
+    // B2 -> B3 (empty) -> B4 -> mid-block BranchCond(B1) propagates r5 all the
+    // way through B3, B4, and back to header B1!
+    WAVE4_CHECK((dirty_plan.dirty_in[0] & r5_bit) == r5_bit);
+    WAVE4_CHECK((dirty_plan.dirty_in[2] & r5_bit) == r5_bit);
+    WAVE4_CHECK((dirty_plan.dirty_in[3] & r5_bit) == r5_bit);
+  }
+}
+
 // =============================================================================
 // Pillar 1, 3, 4 Contract & Regression Source Checks
 // =============================================================================
@@ -740,6 +928,15 @@ void TestWave4SourceContracts(const fs::path& cpp_dir) {
     const std::string a64_fn_h = ReadSourceText(
         cpp_dir / "xenia/src/xenia/cpu/backend/a64/a64_function.h");
     WAVE4_CHECK(a64_fn_h.find("std::atomic<size_t> stack_size_") !=
+                std::string::npos);
+
+    const std::string loop_promo_cc = ReadSourceText(
+        cpp_dir /
+        "xenia/src/xenia/cpu/compiler/passes/loop_context_promotion_pass.cc");
+    WAVE4_CHECK(loop_promo_cc.find("ComputeLoopFaultExactDirtyIn(") !=
+                std::string::npos);
+    WAVE4_CHECK(loop_promo_cc.find("internal_succs") == std::string::npos);
+    WAVE4_CHECK(loop_promo_cc.find("if (!ended_uncond && d != 0)") !=
                 std::string::npos);
   }
 
@@ -841,6 +1038,7 @@ int main(int argc, char** argv) {
   TestContextBitsetAndDualAliasing();
   TestExtendedBlockBackwardLiveness();
   TestNaturalLoopDetectionAndBudgeter();
+  TestLoopFaultExactEbbMidBlockBranchDirtyIn();
   TestWave4SourceContracts(cpp_dir);
 
   std::puts("wave4_crossblock_jprof_logic_test: PASS");

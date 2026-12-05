@@ -1359,6 +1359,162 @@ class XendroidBenchTests(unittest.TestCase):
         self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_mem@4595#") for k, v in props_bad))
         self.assertTrue(any(k == "debug.xendroid.xsav_cmd" and v.startswith("save_file:gta4/entry.xsav#") for k, v in props_bad))
 
+    def test_live_abba_xsav_path_validation_and_shell_quoting(self) -> None:
+        import shlex
+        from xendroid_bench import live_abba
+
+        # Valid relative paths normalize cleanly.
+        self.assertEqual(
+            live_abba.normalize_xsav_relpath("xsav/gta4/entry.xsav"),
+            "gta4/entry.xsav",
+        )
+        self.assertEqual(
+            live_abba.normalize_xsav_relpath("sub/slot_0-v2.xsav"),
+            "sub/slot_0-v2.xsav",
+        )
+        self.assertEqual(
+            live_abba.normalize_xsav_relpath("slot_0.xsav"),
+            "slot_0.xsav",
+        )
+
+        # Malicious shell injection, nonce delimiter '#', whitespace, control chars,
+        # and dot/dot-dot traversal segments are all rejected.
+        malicious_paths = (
+            "",
+            "xsav/",
+            "../escape.xsav",
+            "./dot.xsav",
+            "dir/./dot.xsav",
+            "/abs/file.xsav",
+            "C:/win.xsav",
+            "a';id;'.xsav",
+            "foo#bar.xsav",
+            "foo\nbar.xsav",
+            "foo\rbar.xsav",
+            "foo\x00bar.xsav",
+            "foo$(id).xsav",
+            "foo`id`.xsav",
+            "dir/bad name.xsav",
+            'dir/"quoted".xsav',
+        )
+        for bad in malicious_paths:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    live_abba.normalize_xsav_relpath(bad)
+
+        # Verify dev.shell commands quote remote_xsav, log_remote, and pad dir via
+        # shlex.quote even when storage_root contains single quotes.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "quote_out"
+            pad_file = pathlib.Path(tmp) / "script.pad"
+            pad_file.write_text("end\n", encoding="utf-8")
+            root_with_quote = "/sdcard/a'b/x"
+            expected_xsav = f"{root_with_quote}/xsav/slot_0.xsav"
+            expected_log = f"{root_with_quote}/xe.log"
+            expected_pad_dir = f"{root_with_quote}/pad"
+            shell_cmds: list[str] = []
+            fake_log: list[str] = []
+            cur_arm = "base"
+            cur_blk = 0
+
+            def _record_prop(k: str, v: str) -> None:
+                nonlocal cur_arm, cur_blk
+                if k == "debug.xendroid.bench_mark" and v:
+                    arm_p, blk_s, rest = v.split(":", 2)
+                    cur_arm = arm_p
+                    cur_blk = int(blk_s)
+                    phase_p, nonce_p = rest.split("#", 1)
+                    if phase_p == "end":
+                        fake_log.append(
+                            f"i> XDROID-BENCH-LIVE: phase=end arm={cur_arm} block={cur_blk} tick=120 frame=4715 draws=2900 nonce={nonce_p}"
+                        )
+                elif k == "debug.xendroid.xsav_cmd" and v:
+                    op_p, nonce_p = v.split("#", 1)
+                    if op_p.startswith("restore_file:"):
+                        fake_log.append(
+                            f"i> XDROID-XSAV: restored op=restore_file bytes=1000 elapsed_ms=100.0 frame=4595 nonce={nonce_p}"
+                        )
+                    elif op_p.startswith("save_mem"):
+                        fake_log.append(
+                            f"i> XDROID-XSAV: saved op=save_mem bytes=1000 elapsed_ms=100.0 frame=4595 nonce={nonce_p}"
+                        )
+                    elif op_p == "pause":
+                        fake_log.append(
+                            f"i> XDROID-XSAV: paused op=pause bytes=1000 elapsed_ms=5.0 frame=4595 nonce={nonce_p}"
+                        )
+                    elif op_p == "resume":
+                        fake_log.append(
+                            f"i> XDROID-XSAV: resumed op=resume bytes=1000 elapsed_ms=5.0 frame=4595 nonce={nonce_p}"
+                        )
+                    elif op_p == "restore_mem":
+                        fake_log.append(
+                            f"i> XDROID-XSAV: restored op=restore_mem bytes=1000 elapsed_ms=200.0 frame=4595 nonce={nonce_p}"
+                        )
+                        fake_log.append(
+                            f"i> XDROID-BENCH-LIVE: phase=begin arm={cur_arm} block={cur_blk} tick=1 frame=4596 draws=2900 pause_on_mark=1 nonce={nonce_p}"
+                        )
+                        iv = 28.0 if cur_arm == "opt" else 33.0
+                        for _ in range(10):
+                            fake_log.append(
+                                f"i> GpuFrame: 30 frames, interval avg={iv:.1f}ms max=34.0ms | per frame: exec=4.0ms draws=2900 draw=3.0ms swap=0.4ms stall=1.0ms"
+                            )
+
+            def _fake_shell_cmd(cmd: str, **_kw: object) -> str:
+                shell_cmds.append(cmd)
+                if cmd.startswith("test -s "):
+                    return "EXISTS\n"
+                if cmd.startswith("wc -l < "):
+                    return "0\n"
+                if cmd.startswith("tail -n +"):
+                    start = int(cmd.split("tail -n +", 1)[1].split(" ", 1)[0]) - 1
+                    return "\n".join(fake_log[start:]) + ("\n" if fake_log[start:] else "")
+                return ""
+
+            with mock.patch("xendroid_bench.live_abba.AdbDevice") as dev_cls, mock.patch(
+                "xendroid_bench.live_abba.compare_images",
+                return_value={"crop_ssim": 0.99, "passed": True},
+            ), mock.patch("xendroid_bench.live_abba.time.sleep", return_value=None):
+                inst = dev_cls.return_value
+                inst.storage_root.return_value = root_with_quote
+                inst.suppress_notifications.return_value = {"zen_mode": "0"}
+                inst.wait_cooldown.return_value = {"cooled": True, "gpu0_c": 33.0}
+                inst.read_thermal_state.return_value = {"gpu0_c": 33.0}
+                inst.set_prop.side_effect = _record_prop
+                inst.screencap.side_effect = lambda p: pathlib.Path(p).write_bytes(b"png")
+                inst.shell.side_effect = _fake_shell_cmd
+                inst.run.side_effect = lambda _args, **_kw: "\n".join(fake_log) + "\n"
+                res = live_abba.run_live_abba_adb(
+                    serial="dev1",
+                    adb_bin="adb",
+                    package="xendroid.compose.fork",
+                    arms_spec="base:debug.xendroid.a=0;opt:debug.xendroid.a=1",
+                    out_dir=out_dir,
+                    game_uri="content://test/game.iso",
+                    rounds=1,
+                    block_s=10.5,
+                    transient_drop_s=1.5,
+                    restore_file="slot_0.xsav",
+                    pad_script_path=pad_file,
+                )
+
+            self.assertEqual(res["verdict"], "PASS")
+            self.assertIn(
+                f"test -s {shlex.quote(expected_xsav)} && echo EXISTS || echo MISSING",
+                shell_cmds,
+            )
+            self.assertIn(f"mkdir -p {shlex.quote(expected_pad_dir)}", shell_cmds)
+            self.assertIn(f"rm -f {shlex.quote(expected_log)}", shell_cmds)
+            self.assertIn(
+                f"wc -l < {shlex.quote(expected_log)} 2>/dev/null || echo 0",
+                shell_cmds,
+            )
+            self.assertTrue(
+                any(
+                    c.startswith("tail -n +") and shlex.quote(expected_log) in c
+                    for c in shell_cmds
+                )
+            )
+
     def test_perfetto_smp_contention_sql_and_selinux_command(self) -> None:
         pbtx = perfetto_pipeline.build_pbtx_config(package="xendroid.compose.fork", duration_s=15)
         self.assertIn('ftrace_events: "sched/sched_switch"', pbtx)

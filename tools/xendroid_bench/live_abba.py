@@ -17,6 +17,7 @@ import json
 import math
 import pathlib
 import re
+import shlex
 import statistics
 import time
 import uuid
@@ -50,16 +51,24 @@ XSAV_RE = re.compile(
 )
 
 
+_XSAV_SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
 def normalize_xsav_relpath(raw: str) -> str:
     """Validate and normalize a relative `.xsav` path under `<storage_root>/xsav/`."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f"Control characters rejected in XSAV path: {raw!r}")
     cleaned = raw.strip().replace("\\", "/")
     if cleaned.startswith("xsav/"):
         cleaned = cleaned[5:]
     if not cleaned or cleaned.startswith("/") or ":" in cleaned:
         raise ValueError(f"Unsafe or empty XSAV path: {raw!r}")
-    parts = [p for p in cleaned.split("/") if p not in ("", ".")]
-    if not parts or any(p == ".." for p in parts):
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
         raise ValueError(f"Path traversal rejected in XSAV path: {raw!r}")
+    for part in parts:
+        if not _XSAV_SEGMENT_RE.fullmatch(part):
+            raise ValueError(f"Unsafe character in XSAV path segment {part!r}: {raw!r}")
     return "/".join(parts)
 
 
@@ -452,7 +461,7 @@ def _wait_for_log_match(
     last_line = start_line
     while time.monotonic() < deadline:
         tail = dev.shell(
-            f"tail -n +{last_line + 1} '{log_remote}' 2>/dev/null || true",
+            f"tail -n +{last_line + 1} {shlex.quote(log_remote)} 2>/dev/null || true",
             check=False,
         )
         if tail:
@@ -540,7 +549,7 @@ def run_live_abba_adb(
         dev.set_prop("debug.xendroid.live_bench", "1")
         if pad_script_path and pad_script_path.is_file():
             remote_pad = f"{root}/pad/{pad_script_path.name}"
-            dev.shell(f"mkdir -p '{root}/pad'", check=False)
+            dev.shell(f"mkdir -p {shlex.quote(f'{root}/pad')}", check=False)
             dev.push_text(
                 remote_pad,
                 pad_script_path.read_text(encoding="utf-8"),
@@ -549,7 +558,7 @@ def run_live_abba_adb(
             dev.set_prop("debug.xendroid.pad_script", f"pad/{pad_script_path.name}")
 
         if game_uri:
-            dev.shell(f"rm -f '{log_remote}'", check=False)
+            dev.shell(f"rm -f {shlex.quote(log_remote)}", check=False)
             escaped_uri = game_uri.replace("'", "'\\''")
             dev.shell(
                 f"am start -n {package}/{DEFAULT_ACTIVITY} -a {DEFAULT_ACTION} "
@@ -558,7 +567,10 @@ def run_live_abba_adb(
             time.sleep(max(1.0, settle_s))
 
         # Attach mode may point at an existing xe.log with old ABBA rounds.
-        wc_raw = dev.shell(f"wc -l < '{log_remote}' 2>/dev/null || echo 0", check=False).strip()
+        wc_raw = dev.shell(
+            f"wc -l < {shlex.quote(log_remote)} 2>/dev/null || echo 0",
+            check=False,
+        ).strip()
         start_line = int(wc_raw) if wc_raw.isdigit() else 0
         log_cursor = start_line
         xsav_paused = False
@@ -604,7 +616,7 @@ def run_live_abba_adb(
             if restore_file_rel is not None:
                 remote_xsav = f"{root}/xsav/{restore_file_rel}"
                 probe = dev.shell(
-                    f"test -s '{remote_xsav}' && echo EXISTS || echo MISSING",
+                    f"test -s {shlex.quote(remote_xsav)} && echo EXISTS || echo MISSING",
                     check=False,
                 ).strip()
                 if probe == "EXISTS":

@@ -64,6 +64,7 @@ import xendroid.compose.gamepad.RumbleIntensity
 import xendroid.compose.gamepad.SplitScreenMode
 import xendroid.compose.gamepad.TestedDevice
 import xendroid.compose.gamepad.splitScreenLabel
+import xendroid.compose.gamepad.usesSystemRumbleFallback
 import xendroid.compose.settings.ConfigValueShape
 import xendroid.compose.settings.Setting
 import xendroid.compose.settings.SettingCatalog
@@ -196,7 +197,7 @@ fun ControlsScreen(
             XdButton(stringResource(R.string.xd_ctl_tile_editor), links.onEditor, kind = XdButtonKind.PRIMARY, icon = XdIcons.move)
         },
         XdSection(ControlsSections.PADS, stringResource(R.string.xd_ctl_sec_pads), XdIcons.gamepad, badge = pads.size.takeIf { it > 0 }?.toString()) {
-            Pads(devices, rumble, options.rumble, editing, links)
+            Pads(devices, rumble, options, editing, links)
         },
         XdSection(ControlsSections.MOTION, stringResource(R.string.xd_ctl_sec_motion), XdIcons.vibrate) {
             Motion(options, ::editOptions)
@@ -245,7 +246,7 @@ private fun ColumnScope.Overview(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     players.withIndex().chunked(columns).forEach { row ->
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            row.forEach { (i, pad) -> Slot(i, pad, rumble, options.rumble, Modifier.weight(1f)) }
+                            row.forEach { (i, pad) -> Slot(i, pad, rumble, options, Modifier.weight(1f)) }
                         }
                     }
                 }
@@ -312,10 +313,16 @@ private fun ColumnScope.Overview(
 }
 
 @Composable
-private fun Slot(index: Int, pad: TestedDevice?, rumble: PadRumbleState, default: RumbleIntensity, modifier: Modifier) {
+private fun Slot(index: Int, pad: TestedDevice?, rumble: PadRumbleState, options: ControlOptions, modifier: Modifier) {
     val c = Xd.colors
     val shape = RoundedCornerShape(12.dp)
     val touchP1 = pad == null && index == 0
+    val usesSystemFallback = pad != null && usesSystemRumbleFallback(
+        deviceHasVibrator = pad.canVibrate,
+        systemFallbackAvailable = pad.systemFallbackAvailable,
+        fallbackEnabled = options.deviceVibratorFallback,
+        slot = index,
+    )
     Column(
         modifier.clip(shape)
             .then(if (pad != null || touchP1) Modifier.background(c.s2) else Modifier.border(1.dp, c.line2, shape))
@@ -330,8 +337,9 @@ private fun Slot(index: Int, pad: TestedDevice?, rumble: PadRumbleState, default
         }
         Text(name, style = XdText.label, color = if (pad != null || touchP1) c.fg else c.fg3, maxLines = 2, overflow = TextOverflow.Ellipsis)
         val sub = when {
-            pad != null && !pad.canVibrate -> stringResource(R.string.xd_ctl_slot_no_motor)
-            pad != null -> stringResource(R.string.xd_ctl_slot_rumble, rumbleLabel(rumble.own(pad.descriptor) ?: default).lowercase())
+            pad != null && !pad.canVibrate && !usesSystemFallback -> stringResource(R.string.xd_ctl_slot_no_motor)
+            pad != null && usesSystemFallback -> stringResource(R.string.xd_ctl_slot_rumble_device, rumbleLabel(rumble.own(pad.descriptor) ?: options.rumble).lowercase())
+            pad != null -> stringResource(R.string.xd_ctl_slot_rumble, rumbleLabel(rumble.own(pad.descriptor) ?: options.rumble).lowercase())
             touchP1 -> stringResource(R.string.xd_ctl_slot_touch_sub)
             else -> stringResource(R.string.xd_ctl_slot_other)
         }
@@ -365,18 +373,26 @@ private fun aimLabel(aim: GyroAim): String = stringResource(when (aim) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Pads(devices: InputDevicesNow, rumble: PadRumbleState, default: RumbleIntensity, editing: GlobalSettingsEditing, links: ControlsLinks) {
+private fun Pads(devices: InputDevicesNow, rumble: PadRumbleState, options: ControlOptions, editing: GlobalSettingsEditing, links: ControlsLinks) {
     val context = LocalContext.current
     val c = Xd.colors
     val toast = LocalXdToast.current
+    val default = options.rumble
     val slots = ControllerTestModel.playerSlots(devices.pads, ControllerUse.descriptors)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (devices.pads.isEmpty()) XdNote(stringResource(R.string.ct_none), tone = NoteTone.INFO)
         devices.pads.forEach { pad ->
+            val slot = slots[pad.id]
+            val usesSystemFallback = usesSystemRumbleFallback(
+                deviceHasVibrator = pad.canVibrate,
+                systemFallbackAvailable = pad.systemFallbackAvailable,
+                fallbackEnabled = options.deviceVibratorFallback,
+                slot = slot,
+            )
             XdCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Icon(XdIcons.gamepad, null, Modifier.size(18.dp), tint = c.fg3)
-                    Text(slots[pad.id]?.let { "P${it + 1}" } ?: "—", style = XdText.monoNum, color = c.acc)
+                    Text(slot?.let { "P${it + 1}" } ?: "—", style = XdText.monoNum, color = c.acc)
                     Text(pad.name, style = XdText.label, color = c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 }
                 XdKv(listOf(
@@ -385,7 +401,10 @@ private fun Pads(devices: InputDevicesNow, rumble: PadRumbleState, default: Rumb
                 ))
                 val own = rumble.own(pad.descriptor)
                 val effective = own ?: default
-                if (pad.canVibrate) {
+                if (pad.canVibrate || usesSystemFallback) {
+                    if (usesSystemFallback) {
+                        XdNote(stringResource(R.string.ct_system_motor_fallback), tone = NoteTone.INFO, icon = XdIcons.info)
+                    }
                     OptionRow(stringResource(R.string.xd_pad_rumble), null, stack = true) {
                         XdSegmented(listOf<Pair<RumbleIntensity?, String>>(null to stringResource(R.string.xd_pad_rumble_default, rumbleLabel(default))) +
                             RumbleIntensity.entries.map { it to rumbleLabel(it) }, own, { intensity ->
@@ -399,8 +418,14 @@ private fun Pads(devices: InputDevicesNow, rumble: PadRumbleState, default: Rumb
                     XdButton(stringResource(R.string.xd_pad_test), links.onTest, size = XdButtonSize.SM, icon = XdIcons.gamepad)
                     XdButton(stringResource(R.string.xd_pad_keymap), links.onKeymap,
                         kind = XdButtonKind.SECONDARY, size = XdButtonSize.SM, icon = XdIcons.keyboard)
-                    if (pad.canVibrate) XdButton(stringResource(R.string.ct_vibrate), { InputDevices.vibrate(pad.id, effective) },
-                        kind = XdButtonKind.GHOST, size = XdButtonSize.SM, icon = XdIcons.vibrate, enabled = effective != RumbleIntensity.OFF)
+                    if (pad.canVibrate || usesSystemFallback) XdButton(
+                        stringResource(R.string.ct_vibrate),
+                        { InputDevices.vibrate(context, pad.id, effective, allowSystemFallback = usesSystemFallback) },
+                        kind = XdButtonKind.GHOST,
+                        size = XdButtonSize.SM,
+                        icon = XdIcons.vibrate,
+                        enabled = effective != RumbleIntensity.OFF,
+                    )
                 }
             }
         }
@@ -442,6 +467,9 @@ private fun Motion(options: ControlOptions, edit: ((ControlOptions) -> ControlOp
         XdGroupHeader(stringResource(R.string.xd_mo_rumble_group), modifier = Modifier.padding(top = 0.dp))
         OptionRow(stringResource(R.string.xd_mo_rumble), stringResource(R.string.xd_mo_rumble_desc), stack = true) {
             XdSegmented(RumbleIntensity.entries.map { it to rumbleLabel(it) }, options.rumble, { r -> edit { it.copy(rumble = r) } })
+        }
+        OptionRow(stringResource(R.string.xd_mo_device_rumble_fallback), stringResource(R.string.xd_mo_device_rumble_fallback_desc)) {
+            XdSwitch(options.deviceVibratorFallback, { on -> edit { it.copy(deviceVibratorFallback = on) } })
         }
         XdGroupHeader(stringResource(R.string.xd_mo_gyro_group))
         if (!hasGyro) XdNote(stringResource(R.string.xd_mo_no_gyro), tone = NoteTone.INFO)

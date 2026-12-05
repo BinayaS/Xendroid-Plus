@@ -29,6 +29,7 @@
     <string name="xd_ctl_slot_free">Livre</string>
     <string name="xd_ctl_slot_other">Outro controle ou um telefone</string>
     <string name="xd_ctl_slot_rumble">vibração %1$s</string>
+    <string name="xd_ctl_slot_rumble_device">vibração %1$s (aparelho)</string>
     <string name="xd_ctl_slot_no_motor">sem motor de vibração</string>
     <string name="xd_ctl_touch_p1_hide">Os controles de toque são do P1 e somem enquanto um controle físico joga como P1.</string>
     <string name="xd_ctl_touch_p1_keep">Os controles de toque são do P1 e continuam na tela mesmo com um controle físico.</string>
@@ -87,6 +88,8 @@
     <string name="xd_mo_rumble_group">Vibração</string>
     <string name="xd_mo_rumble">Vibração dos controles</string>
     <string name="xd_mo_rumble_desc">A força da vibração nos controles sem intensidade própria; cada controle pode ter a sua. Se os jogos vibram é o ajuste do core em Controles físicos.</string>
+    <string name="xd_mo_device_rumble_fallback">Usar motor do aparelho (P1)</string>
+    <string name="xd_mo_device_rumble_fallback_desc">Usa o motor de vibração do aparelho para o Jogador 1 quando o controle não informa motor próprio (útil em portáteis como o Odin). Nunca usado para P2–P4.</string>
     <string name="xd_mo_gyro_group">Giroscópio do telefone</string>
     <string name="xd_mo_gyro_camera">Câmera pelo giroscópio</string>
     <string name="xd_mo_gyro_camera_desc">Girar o telefone gira a câmera.</string>

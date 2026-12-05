@@ -269,8 +269,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val controllerKeys = mutableMapOf<Int, String>()
     /** #76: controllers that played with every player taken; they play as P1, as before. */
     private val withoutSlot = HashSet<String>()
-    /** I04/U08: guest rumble on physical controllers only (never the phone): each controller's own
-     *  intensity (set in Test controllers), else the default the in-game menu changes. */
+    /** I04/U08: guest rumble on physical controllers (with optional P1 device-motor fallback for
+     *  handhelds whose built-in controls expose no InputDevice vibrator): each controller's own
+     *  intensity (set in Test controllers / Controls), else the default the in-game menu changes. */
     private val rumbleSettings by lazy {
         mutableStateOf(xendroid.compose.gamepad.RumbleSettings.decode(
             getSharedPreferences(xendroid.compose.gamepad.RumbleSettings.PREFS, MODE_PRIVATE)
@@ -279,6 +280,10 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 .getString(xendroid.compose.gamepad.RumbleSettings.DEVICES_KEY, null)))
     }
     private val rumbleAmplitudes = mutableMapOf<Int, Int>()
+    /** System motor used only as P1 fallback (separate from [vibrator] used for touch haptics). */
+    private val systemVibrator by lazy { xendroid.compose.ui.controls.InputDevices.systemVibrator(applicationContext) }
+    private var deviceVibratorFallback = true
+    private var systemRumbleAmplitude = 0
 
     /**
      * I06–I09: other phones on the LAN as P2–P4. Off at every boot; the in-game menu turns it
@@ -335,19 +340,84 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
-    /** Plays each slot's guest rumble on the controller holding it; called every 50 ms while the game runs. */
+    /** Plays each slot's guest rumble on the controller holding it (or P1's system fallback); called every 50 ms while the game runs. */
     private fun driveRumble(state: LongArray) {
+        var systemDriven = false
+        val sysVibrator = systemVibrator
+        val activeDeviceIds = HashSet<Int>(controllerSlots.players.size)
         controllerSlots.players.forEachIndexed { slot, key ->
             val deviceId = key?.let { k -> controllerKeys.entries.firstOrNull { it.value == k }?.key } ?: return@forEachIndexed
-            val amplitude = xendroid.compose.gamepad.rumbleAmplitude(state.getOrElse(slot) { 0L }, rumbleSettings.value.forDevice(key))
-            val vibrator = controllerVibrator(deviceId) ?: return@forEachIndexed
-            if (amplitude > 0) {
-                // Short overlapping shots: stops by itself if this loop does.
-                vibrator.vibrate(VibrationEffect.createOneShot(100, amplitude))
-            } else if ((rumbleAmplitudes[deviceId] ?: 0) > 0) {
-                vibrator.cancel()
+            activeDeviceIds.add(deviceId)
+            val padVibrator = controllerVibrator(deviceId)
+            val source = xendroid.compose.gamepad.resolveVibratorSource(
+                slot = slot,
+                deviceHasVibrator = padVibrator != null,
+                systemHasVibrator = sysVibrator != null,
+                fallbackEnabled = deviceVibratorFallback,
+            )
+            val targetVibrator = when (source) {
+                xendroid.compose.gamepad.VibratorSource.CONTROLLER -> padVibrator
+                xendroid.compose.gamepad.VibratorSource.SYSTEM_FALLBACK -> sysVibrator
+                xendroid.compose.gamepad.VibratorSource.NONE -> null
             }
-            rumbleAmplitudes[deviceId] = amplitude
+            val previousAmplitude = when (source) {
+                xendroid.compose.gamepad.VibratorSource.SYSTEM_FALLBACK -> systemRumbleAmplitude
+                else -> rumbleAmplitudes[deviceId] ?: 0
+            }
+            val hasAmplitudeControl = targetVibrator?.let { runCatching { it.hasAmplitudeControl() }.getOrDefault(false) } ?: false
+            val dispatch = xendroid.compose.gamepad.planRumbleShot(
+                source = source,
+                rawMotors = state.getOrElse(slot) { 0L },
+                intensity = rumbleSettings.value.forDevice(key),
+                previousAmplitude = previousAmplitude,
+                hasAmplitudeControl = hasAmplitudeControl,
+            )
+            when (source) {
+                xendroid.compose.gamepad.VibratorSource.CONTROLLER -> {
+                    when (dispatch.action) {
+                        xendroid.compose.gamepad.RumbleAction.VIBRATE -> {
+                            if (targetVibrator != null) {
+                                // Short overlapping shots: stops by itself if this loop does.
+                                xendroid.compose.ui.controls.InputDevices.vibrateEffect(targetVibrator, 100L, dispatch.effectAmplitude)
+                            }
+                        }
+                        xendroid.compose.gamepad.RumbleAction.CANCEL -> runCatching { targetVibrator?.cancel() }
+                        xendroid.compose.gamepad.RumbleAction.NONE -> Unit
+                    }
+                    rumbleAmplitudes[deviceId] = dispatch.trackedAmplitude
+                }
+                xendroid.compose.gamepad.VibratorSource.SYSTEM_FALLBACK -> {
+                    systemDriven = true
+                    rumbleAmplitudes.remove(deviceId)
+                    when (dispatch.action) {
+                        xendroid.compose.gamepad.RumbleAction.VIBRATE -> {
+                            if (targetVibrator != null) {
+                                // Short overlapping shots: stops by itself if this loop does.
+                                xendroid.compose.ui.controls.InputDevices.vibrateEffect(targetVibrator, 100L, dispatch.effectAmplitude)
+                            }
+                        }
+                        xendroid.compose.gamepad.RumbleAction.CANCEL -> runCatching { targetVibrator?.cancel() }
+                        xendroid.compose.gamepad.RumbleAction.NONE -> Unit
+                    }
+                    systemRumbleAmplitude = dispatch.trackedAmplitude
+                }
+                xendroid.compose.gamepad.VibratorSource.NONE -> {
+                    if (dispatch.action == xendroid.compose.gamepad.RumbleAction.CANCEL) {
+                        runCatching { padVibrator?.cancel() }
+                    }
+                    rumbleAmplitudes[deviceId] = 0
+                }
+            }
+        }
+        rumbleAmplitudes.keys.toList().forEach { id ->
+            if (id !in activeDeviceIds) {
+                if ((rumbleAmplitudes[id] ?: 0) > 0) runCatching { controllerVibrator(id)?.cancel() }
+                rumbleAmplitudes.remove(id)
+            }
+        }
+        if (!systemDriven && systemRumbleAmplitude > 0) {
+            runCatching { sysVibrator?.cancel() }
+            systemRumbleAmplitude = 0
         }
     }
 
@@ -356,26 +426,30 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             if ((rumbleAmplitudes[id] ?: 0) > 0) runCatching { controllerVibrator(id)?.cancel() }
         }
         rumbleAmplitudes.clear()
+        if (systemRumbleAmplitude > 0) {
+            runCatching { systemVibrator?.cancel() }
+            systemRumbleAmplitude = 0
+        }
     }
 
-    private fun controllerVibrator(deviceId: Int): Vibrator? = runCatching {
-        val device = InputDevice.getDevice(deviceId) ?: return@runCatching null
-        val vibrator = if (Build.VERSION.SDK_INT >= 31) device.vibratorManager.defaultVibrator
-        else @Suppress("DEPRECATION") device.vibrator
-        vibrator.takeIf { it.hasVibrator() }
-    }.getOrNull()
+    private fun controllerVibrator(deviceId: Int): Vibrator? =
+        InputDevice.getDevice(deviceId)?.let { xendroid.compose.ui.controls.InputDevices.controllerVibrator(it) }
     private val thermalListener = android.os.PowerManager.OnThermalStatusChangedListener { noteThermal(it) }
     private val inputDeviceListener = object : android.hardware.input.InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) = noteController(deviceId, "connected")
         override fun onInputDeviceRemoved(deviceId: Int) {
             triggerKeys.deviceRemoved(deviceId)
+            rumbleAmplitudes.remove(deviceId)
             controllers.remove(deviceId)?.let { recordEvent("controller", "disconnected ($it)", flush = true) }
             if (deviceId == touchHiddenBy) touchControlsBack("the controller disconnected")
             // Release only what the lost controller held (I04); its player slot frees up.
             controllerKeys.remove(deviceId)?.let { key ->
                 withoutSlot.remove(key)
                 controllerSlots.disconnect(key)?.let { slot ->
-                    if (slot == 0) releaseGuestInput() else {
+                    if (slot == 0) {
+                        // Also stops any active P1 system-fallback rumble via stopRumble().
+                        releaseGuestInput()
+                    } else {
                         slotInput.release(slot)
                         session.setSlotConnected(slot, false, "Controller ${slot + 1}")
                     }
@@ -591,6 +665,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (unbuffered && window?.decorView?.isAttachedToWindow == true) applyUnbufferedInput()
         if (rumbleSettings.value.default != options.rumble) {
             rumbleSettings.value = rumbleSettings.value.copy(default = options.rumble)
+            wakeFastTick()
+        }
+        if (deviceVibratorFallback != options.deviceVibratorFallback) {
+            deviceVibratorFallback = options.deviceVibratorFallback
+            if (!deviceVibratorFallback) stopRumble()
             wakeFastTick()
         }
         val gyro = options.gyroCamera && gyroCamera.available
@@ -2730,6 +2809,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         multicastLock = null
         performanceHints.close()
         gyroCamera.stop()
+        stopRumble()
         stopEventSources()
         glitchChord.reset()
         dualScreenDashboard?.close()

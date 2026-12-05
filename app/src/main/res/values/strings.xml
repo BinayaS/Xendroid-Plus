@@ -657,6 +657,7 @@
     <string name="ct_rumble_default">default (in-game menu)</string>
     <string name="ct_vibrate">Vibrate 0.3 s</string>
     <string name="ct_no_motor">No vibration motor reported by Android</string>
+    <string name="ct_system_motor_fallback">No motor on this controller; using the device\'s vibration motor for Player 1.</string>
     <string name="rumble_off">Off</string>
     <string name="rumble_low">Low</string>
     <string name="rumble_medium">Medium</string>

@@ -66,6 +66,7 @@ import xendroid.compose.gamepad.PadAxes
 import xendroid.compose.gamepad.RumbleIntensity
 import xendroid.compose.gamepad.StickRange
 import xendroid.compose.gamepad.TestedDevice
+import xendroid.compose.gamepad.usesSystemRumbleFallback
 import xendroid.compose.settings.Setting
 import xendroid.compose.settings.SettingsSchema
 import xendroid.compose.settings.SettingsViewModel
@@ -355,16 +356,32 @@ private fun DeviceCard(
                     }
                     if (device.hasGyro) Text(gyro?.let { stringResource(R.string.ct_gyro, it[0], it[1], it[2]) } ?: stringResource(R.string.ct_gyro_wait),
                         style = XdText.mono.copy(fontSize = 12.sp), color = c.fg2)
-                    if (device.canVibrate) {
+                    val context = LocalContext.current
+                    val usesSystemFallback = usesSystemRumbleFallback(
+                        deviceHasVibrator = device.canVibrate,
+                        systemFallbackAvailable = device.systemFallbackAvailable,
+                        fallbackEnabled = options.deviceVibratorFallback,
+                        slot = slot,
+                    )
+                    if (device.canVibrate || usesSystemFallback) {
                         val own = rumble.own(device.descriptor)
                         val effective = own ?: default
+                        if (usesSystemFallback) {
+                            XdNote(stringResource(R.string.ct_system_motor_fallback), tone = NoteTone.INFO, icon = XdIcons.info)
+                        }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             XdButton(stringResource(R.string.ct_game_rumble, own?.let { rumbleLabel(it) } ?: stringResource(R.string.ct_rumble_default)), {
                                 // Default → Off → Low → Medium → High → default again.
                                 rumble.set(device.descriptor, when (own) { null -> RumbleIntensity.OFF; RumbleIntensity.HIGH -> null; else -> own.next() })
                             }, size = XdButtonSize.SM)
-                            if (device.connected) XdButton(stringResource(R.string.ct_vibrate), { InputDevices.vibrate(device.id, effective) },
-                                kind = XdButtonKind.GHOST, size = XdButtonSize.SM, icon = XdIcons.vibrate, enabled = effective != RumbleIntensity.OFF)
+                            if (device.connected) XdButton(
+                                stringResource(R.string.ct_vibrate),
+                                { InputDevices.vibrate(context, device.id, effective, allowSystemFallback = usesSystemFallback) },
+                                kind = XdButtonKind.GHOST,
+                                size = XdButtonSize.SM,
+                                icon = XdIcons.vibrate,
+                                enabled = effective != RumbleIntensity.OFF,
+                            )
                         }
                     } else XdNote(stringResource(R.string.ct_no_motor))
                 }

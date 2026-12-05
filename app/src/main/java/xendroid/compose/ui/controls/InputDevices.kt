@@ -4,11 +4,16 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.hardware.Sensor
 import android.hardware.input.InputManager
+import android.media.AudioAttributes
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.view.InputDevice
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
@@ -23,6 +28,7 @@ import xendroid.compose.R
 import xendroid.compose.gamepad.RumbleIntensity
 import xendroid.compose.gamepad.RumbleSettings
 import xendroid.compose.gamepad.TestedDevice
+import xendroid.compose.gamepad.effectiveVibrationAmplitude
 import xendroid.compose.gamepad.rumbleAmplitude
 import xendroid.compose.ui.design.Gamepads
 
@@ -37,6 +43,66 @@ val LocalInputDevicesPreview = staticCompositionLocalOf<InputDevicesNow?> { null
 
 /** The phone's controllers and keyboards, described for the Controls area and the controller test. */
 object InputDevices {
+    @RequiresApi(33)
+    private object Api33 {
+        val mediaAttributes: VibrationAttributes by lazy {
+            VibrationAttributes.createForUsage(VibrationAttributes.USAGE_MEDIA)
+        }
+    }
+
+    private val legacyGameAudioAttributes: AudioAttributes by lazy {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_GAME)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+    }
+
+    /** The controller's own vibration motor, or null when Android reports none for it. */
+    fun controllerVibrator(device: InputDevice): Vibrator? = runCatching {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val manager = device.vibratorManager
+            if (manager.vibratorIds.isEmpty()) return@runCatching null
+            manager.defaultVibrator.takeIf { it.hasVibrator() }
+        } else {
+            @Suppress("DEPRECATION")
+            device.vibrator.takeIf { it.hasVibrator() }
+        }
+    }.getOrNull()
+
+    /** The device's own system vibration motor, used only as an optional P1 fallback. */
+    fun systemVibrator(context: Context): Vibrator? = runCatching {
+        val vibrator = if (Build.VERSION.SDK_INT >= 31) {
+            context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            context.getSystemService(Vibrator::class.java)
+        }
+        vibrator?.takeIf { it.hasVibrator() }
+    }.getOrNull()
+
+    /**
+     * Fires a one-shot vibration on [vibrator] using [effectiveVibrationAmplitude] and media/game
+     * attributes so Android 13+ (e.g. Odin 2 Portal) delivers game rumble even when ringer/haptics
+     * policies suppress untagged vibrations.
+     */
+    fun vibrateEffect(vibrator: Vibrator, durationMs: Long, amplitude: Int) {
+        val effective = if (amplitude == VibrationEffect.DEFAULT_AMPLITUDE) {
+            VibrationEffect.DEFAULT_AMPLITUDE
+        } else {
+            effectiveVibrationAmplitude(amplitude, runCatching { vibrator.hasAmplitudeControl() }.getOrDefault(false))
+        }
+        if (effective == 0) return
+        val effect = VibrationEffect.createOneShot(durationMs, effective)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                vibrator.vibrate(effect, Api33.mediaAttributes)
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(effect, legacyGameAudioAttributes)
+            }
+        }
+    }
+
     fun describe(context: Context, device: InputDevice): TestedDevice {
         val sources = device.sources
         val names = listOfNotNull(
@@ -45,20 +111,19 @@ object InputDevices {
             context.getString(R.string.ct_src_dpad).takeIf { sources and InputDevice.SOURCE_DPAD == InputDevice.SOURCE_DPAD },
             context.getString(R.string.ct_src_keyboard).takeIf { sources and InputDevice.SOURCE_KEYBOARD == InputDevice.SOURCE_KEYBOARD },
         )
-        val vibrates = runCatching {
-            if (Build.VERSION.SDK_INT >= 31) device.vibratorManager.vibratorIds.isNotEmpty()
-            else @Suppress("DEPRECATION") device.vibrator.hasVibrator()
-        }.getOrDefault(false)
+        val vibrates = controllerVibrator(device) != null
+        val systemFallbackAvailable = !vibrates && systemVibrator(context) != null
         val gyro = Build.VERSION.SDK_INT >= 31 && runCatching { device.sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null }.getOrDefault(false)
         return TestedDevice(
-            device.id,
-            device.name.orEmpty(),
-            device.descriptor ?: "device:${device.id}",
-            device.vendorId,
-            device.productId,
-            names,
-            vibrates,
-            gyro,
+            id = device.id,
+            name = device.name.orEmpty(),
+            descriptor = device.descriptor ?: "device:${device.id}",
+            vendor = device.vendorId,
+            product = device.productId,
+            sources = names,
+            canVibrate = vibrates,
+            hasGyro = gyro,
+            systemFallbackAvailable = systemFallbackAvailable,
         )
     }
 
@@ -78,15 +143,19 @@ object InputDevices {
     }
 
     /** A short pulse at the controller's intensity, only because the player asked for it. */
-    fun vibrate(id: Int, intensity: RumbleIntensity) {
+    fun vibrate(
+        context: Context,
+        id: Int,
+        intensity: RumbleIntensity,
+        allowSystemFallback: Boolean = false,
+    ) {
         val device = InputDevice.getDevice(id) ?: return
         val amplitude = rumbleAmplitude(0xFFFFL, intensity)
         if (amplitude == 0) return
-        val effect = VibrationEffect.createOneShot(300, amplitude)
-        runCatching {
-            if (Build.VERSION.SDK_INT >= 31) device.vibratorManager.defaultVibrator.vibrate(effect)
-            else @Suppress("DEPRECATION") device.vibrator.vibrate(effect)
-        }
+        val vibrator = controllerVibrator(device)
+            ?: (if (allowSystemFallback) systemVibrator(context) else null)
+            ?: return
+        vibrateEffect(vibrator, 300L, amplitude)
     }
 }
 

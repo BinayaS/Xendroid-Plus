@@ -31,6 +31,8 @@ DECLARE_bool(gpu_allow_invalid_fetch_constants);
 DECLARE_bool(shared_memory_zero_copy);
 
 DECLARE_bool(memexport_await_fences);
+DECLARE_bool(memexport_await_pixel_exports);
+DECLARE_bool(memexport_await_vertex_exports);
 
 DECLARE_bool(non_seamless_cube_map);
 
@@ -89,12 +91,21 @@ DECLARE_bool(use_fuzzy_alpha_epsilon);
 DECLARE_bool(texture_gradient_exp_bias);
 
 DECLARE_bool(alu_round_toward_zero);
+DECLARE_bool(spirv_rtz_software_emulation);
+DECLARE_bool(vulkan_spirv_structured_forward_cf);
+DECLARE_bool(vulkan_clamp_7e3_render_targets);
+DECLARE_bool(vulkan_rasterizer_discard_minimal_pass);
+DECLARE_bool(vulkan_skip_aniso_without_mipmaps);
+DECLARE_bool(vulkan_skip_unobservable_draws);
+DECLARE_uint32(vulkan_max_render_passes_per_submission);
+DECLARE_uint32(vulkan_texture_cache_budget_mb);
 
 DECLARE_bool(texture_point_snap);
 
 DECLARE_bool(force_depth_clamp);
 
 DECLARE_bool(spirv_texture_iscale_specialization);
+DECLARE_bool(spirv_bounds_check_float_constants);
 
 DECLARE_bool(vulkan_fable2_float24_depth);
 

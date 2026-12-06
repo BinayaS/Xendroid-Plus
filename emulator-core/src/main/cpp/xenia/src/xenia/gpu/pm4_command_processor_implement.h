@@ -283,6 +283,7 @@ void COMMAND_PROCESSOR::ReplayCompiledIndirectBuffer(
         break;
       case IbOpKind::kBinSelect:
         bin_select_ = (static_cast<uint64_t>(op.arg0) << 32) | op.arg1;
+        COMMAND_PROCESSOR::OnBinSelectWritten();
         break;
       case IbOpKind::kNestedIb: {
         // NEVER inline nested IBs: position reader_ right past the
@@ -1011,6 +1012,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
                                                uint32_t(val_lo));
         }
         bin_select_ = (val_hi << 32) | val_lo;
+        COMMAND_PROCESSOR::OnBinSelectWritten();
         if (XE_UNLIKELY(bin_trace_.frames_left)) {
           COMMAND_PROCESSOR::BinTraceSetBin(
               true, COMMAND_PROCESSOR::GuestReadPtrOffset(-12));
@@ -1181,10 +1183,13 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_XE_SWAP(uint32_t packet,
   ApplyGuestFpsLimitBeforeSwap();
   VblankProbeSwap();
   const uint64_t fs_swap_begin = COMMAND_PROCESSOR::FrameStatsBegin();
+  const uint64_t fs_swap_epoch = COMMAND_PROCESSOR::frame_stats_reset_epoch();
   COMMAND_PROCESSOR::IssueSwap(frontbuffer_ptr, frontbuffer_width,
                                frontbuffer_height);
-  COMMAND_PROCESSOR::FrameStatsEndSwap(fs_swap_begin);
-  COMMAND_PROCESSOR::FrameHintEndFrame();
+  if (COMMAND_PROCESSOR::frame_stats_reset_epoch() == fs_swap_epoch) {
+    COMMAND_PROCESSOR::FrameStatsEndSwap(fs_swap_begin);
+    COMMAND_PROCESSOR::FrameHintEndFrame();
+  }
   COMMAND_PROCESSOR::BinTraceEndFrame();
   COMMAND_PROCESSOR::OnPm4IbCacheEndFrame();
 
@@ -2371,12 +2376,17 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
   const uint32_t writeback_stride =
       read_ptr_update_freq_ * uint32_t(sizeof(uint32_t));
   uint32_t remaining_at_writeback = remaining;
+  uint32_t result_read_index = write_index;
   do {
     if (!COMMAND_PROCESSOR::ExecutePacket()) {
       // This probably should be fatal - but we're going to continue anyways.
       XELOGE("**** PRIMARY RINGBUFFER: Failed to execute packet.");
       COMMAND_PROCESSOR::LogUnexecutablePacket(true);
       assert_always();
+      break;
+    }
+    if (XE_UNLIKELY(COMMAND_PROCESSOR::ShouldYieldForMarkPause())) {
+      result_read_index = uint32_t(reader_.read_offset() / sizeof(uint32_t));
       break;
     }
     remaining = GetCurrentRingReadCount();
@@ -2408,7 +2418,7 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
   trace_writer_.WritePrimaryBufferEnd();
 
   reader_ = old_reader;
-  return write_index;
+  return result_read_index;
 }
 
 void COMMAND_PROCESSOR::ExecutePacket(uint32_t ptr, uint32_t count) {

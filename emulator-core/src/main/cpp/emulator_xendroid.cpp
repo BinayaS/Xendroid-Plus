@@ -1576,13 +1576,6 @@ static jboolean j_show_touch_overlay_enabled(JNIEnv* env, jobject thiz) {
 static void j_set_show_touch_overlay(JNIEnv* env, jobject thiz, jboolean value) {
     cvars::show_touch_overlay = value == JNI_TRUE;
 }
-static void j_set_framerate_limit(JNIEnv* env, jobject thiz, jint value) {
-    cvars::framerate_limit = static_cast<uint32_t>(value < 0 ? 0 : value);
-}
-
-static jint j_get_framerate_limit(JNIEnv* env, jobject thiz) {
-    return static_cast<jint>(cvars::framerate_limit);
-}
 //public native int compressIsoToZar(String isoPath,String outZarPath);
 // Mount the ISO at isoPath (a real host path == game.launchUri), walk its
 // filesystem and pack it into a VERIFIED .zar at outZarPath (a real host path,
@@ -2451,6 +2444,168 @@ Java_xendroid_compose_driver_DriverProbeActivity_nativeProbeVulkanDriver(
     return env->NewStringUTF(reply.c_str());
 }
 
+static jclass g_class_XsavInfo = nullptr;
+static jmethodID g_ctor_XsavInfo = nullptr;
+static jfieldID g_fid_XsavInfo_formatVersion = nullptr;
+static jfieldID g_fid_XsavInfo_titleId = nullptr;
+static jfieldID g_fid_XsavInfo_savedTimestampUnix = nullptr;
+static jfieldID g_fid_XsavInfo_totalSize = nullptr;
+static jfieldID g_fid_XsavInfo_relocatable = nullptr;
+static jfieldID g_fid_XsavInfo_buildTag = nullptr;
+
+static void cache_xsav_info_jni_ids(JNIEnv* env) {
+    if (g_class_XsavInfo) return;
+    jclass local_cls = env->FindClass("xendroid/compose/Emulator$XsavInfo");
+    if (!local_cls || env->ExceptionCheck()) {
+        if (local_cls) env->DeleteLocalRef(local_cls);
+        env->ExceptionClear();
+        return;
+    }
+    jclass global_cls = static_cast<jclass>(env->NewGlobalRef(local_cls));
+    env->DeleteLocalRef(local_cls);
+    if (!global_cls || env->ExceptionCheck()) {
+        if (global_cls) env->DeleteGlobalRef(global_cls);
+        env->ExceptionClear();
+        return;
+    }
+    jmethodID ctor = env->GetMethodID(global_cls, "<init>", "()V");
+    jfieldID fid_version = (ctor && !env->ExceptionCheck())
+        ? env->GetFieldID(global_cls, "formatVersion", "I") : nullptr;
+    jfieldID fid_title = (fid_version && !env->ExceptionCheck())
+        ? env->GetFieldID(global_cls, "titleId", "Ljava/lang/String;") : nullptr;
+    jfieldID fid_ts = (fid_title && !env->ExceptionCheck())
+        ? env->GetFieldID(global_cls, "savedTimestampUnix", "J") : nullptr;
+    jfieldID fid_size = (fid_ts && !env->ExceptionCheck())
+        ? env->GetFieldID(global_cls, "totalSize", "J") : nullptr;
+    jfieldID fid_reloc = (fid_size && !env->ExceptionCheck())
+        ? env->GetFieldID(global_cls, "relocatable", "Z") : nullptr;
+    jfieldID fid_tag = (fid_reloc && !env->ExceptionCheck())
+        ? env->GetFieldID(global_cls, "buildTag", "Ljava/lang/String;") : nullptr;
+    if (!fid_tag || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteGlobalRef(global_cls);
+        return;
+    }
+    g_class_XsavInfo = global_cls;
+    g_ctor_XsavInfo = ctor;
+    g_fid_XsavInfo_formatVersion = fid_version;
+    g_fid_XsavInfo_titleId = fid_title;
+    g_fid_XsavInfo_savedTimestampUnix = fid_ts;
+    g_fid_XsavInfo_totalSize = fid_size;
+    g_fid_XsavInfo_relocatable = fid_reloc;
+    g_fid_XsavInfo_buildTag = fid_tag;
+}
+
+static jint j_xsav_can_save_state(JNIEnv* env, jobject self) {
+    (void)env;
+    (void)self;
+    return static_cast<jint>(ae::xsav_can_save_state());
+}
+
+static jint j_xsav_save_file(JNIEnv* env, jobject self, jstring path) {
+    (void)self;
+    if (!path) return static_cast<jint>(ae::XSAV_INVALID_PATH);
+    const char* raw = env->GetStringUTFChars(path, nullptr);
+    if (!raw || env->ExceptionCheck()) {
+        if (raw) env->ReleaseStringUTFChars(path, raw);
+        env->ExceptionClear();
+        return static_cast<jint>(ae::XSAV_IO_OR_INTERNAL_ERROR);
+    }
+    std::string p(raw);
+    env->ReleaseStringUTFChars(path, raw);
+    return static_cast<jint>(ae::xsav_save_file(p));
+}
+
+static jint j_xsav_restore_file(JNIEnv* env, jobject self, jstring path) {
+    (void)self;
+    if (!path) return static_cast<jint>(ae::XSAV_INVALID_PATH);
+    const char* raw = env->GetStringUTFChars(path, nullptr);
+    if (!raw || env->ExceptionCheck()) {
+        if (raw) env->ReleaseStringUTFChars(path, raw);
+        env->ExceptionClear();
+        return static_cast<jint>(ae::XSAV_IO_OR_INTERNAL_ERROR);
+    }
+    std::string p(raw);
+    env->ReleaseStringUTFChars(path, raw);
+    return static_cast<jint>(ae::xsav_restore_file(p));
+}
+
+static jint j_xsav_undo_restore(JNIEnv* env, jobject self) {
+    (void)env;
+    (void)self;
+    return static_cast<jint>(ae::xsav_undo_restore());
+}
+
+static jboolean j_xsav_has_undo(JNIEnv* env, jobject self) {
+    (void)env;
+    (void)self;
+    return ae::xsav_has_undo() ? JNI_TRUE : JNI_FALSE;
+}
+
+static jobject j_xsav_read_metadata(JNIEnv* env, jobject self, jstring path) {
+    (void)self;
+    if (!path) return nullptr;
+    const char* raw = env->GetStringUTFChars(path, nullptr);
+    if (!raw || env->ExceptionCheck()) {
+        if (raw) env->ReleaseStringUTFChars(path, raw);
+        env->ExceptionClear();
+        return nullptr;
+    }
+    std::string p(raw);
+    env->ReleaseStringUTFChars(path, raw);
+
+    ae::XsavInfoResult info{};
+    if (!ae::xsav_read_metadata(p, &info)) return nullptr;
+
+    if (!g_class_XsavInfo || !g_ctor_XsavInfo ||
+        !g_fid_XsavInfo_formatVersion || !g_fid_XsavInfo_titleId ||
+        !g_fid_XsavInfo_savedTimestampUnix || !g_fid_XsavInfo_totalSize ||
+        !g_fid_XsavInfo_relocatable || !g_fid_XsavInfo_buildTag) {
+        return nullptr;
+    }
+
+    jobject obj = env->NewObject(g_class_XsavInfo, g_ctor_XsavInfo);
+    if (!obj || env->ExceptionCheck()) {
+        if (obj) env->DeleteLocalRef(obj);
+        env->ExceptionClear();
+        return nullptr;
+    }
+
+    env->SetIntField(obj, g_fid_XsavInfo_formatVersion, static_cast<jint>(info.format_version));
+    std::string title_str = info.has_title_id ? fmt::format("{:08X}", info.title_id) : "";
+    jstring j_title = env->NewStringUTF(title_str.c_str());
+    if (!j_title || env->ExceptionCheck()) {
+        if (j_title) env->DeleteLocalRef(j_title);
+        env->ExceptionClear();
+        env->DeleteLocalRef(obj);
+        return nullptr;
+    }
+    env->SetObjectField(obj, g_fid_XsavInfo_titleId, j_title);
+    env->DeleteLocalRef(j_title);
+
+    env->SetLongField(obj, g_fid_XsavInfo_savedTimestampUnix, static_cast<jlong>(info.saved_timestamp_unix));
+    env->SetLongField(obj, g_fid_XsavInfo_totalSize, static_cast<jlong>(info.total_size));
+    env->SetBooleanField(obj, g_fid_XsavInfo_relocatable, info.relocatable ? JNI_TRUE : JNI_FALSE);
+
+    std::string safe_tag = is_well_formed_utf8(info.build_tag) ? info.build_tag : "";
+    jstring j_tag = env->NewStringUTF(safe_tag.c_str());
+    if (!j_tag || env->ExceptionCheck()) {
+        if (j_tag) env->DeleteLocalRef(j_tag);
+        env->ExceptionClear();
+        env->DeleteLocalRef(obj);
+        return nullptr;
+    }
+    env->SetObjectField(obj, g_fid_XsavInfo_buildTag, j_tag);
+    env->DeleteLocalRef(j_tag);
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(obj);
+        return nullptr;
+    }
+    return obj;
+}
+
 int register_xendroid_Emulator(JNIEnv* env){
     xe::vfs::saf::ScopedJniEnv::SetJavaVmFromEnv(env);
 
@@ -2509,9 +2664,6 @@ int register_xendroid_Emulator(JNIEnv* env){
             ,{"show_debug_overlay_enabled", "()Z", (void *) j_show_debug_overlay_enabled}
             ,{"show_touch_overlay_enabled", "()Z", (void *) j_show_touch_overlay_enabled}
             ,{"set_show_touch_overlay", "(Z)V", (void *) j_set_show_touch_overlay}
-            // FPS LIMIT
-            ,{"set_framerate_limit", "(I)V", (void *) j_set_framerate_limit}
-            ,{"get_framerate_limit", "()I", (void *) j_get_framerate_limit}
             ,{"compressIsoToZar", "(Ljava/lang/String;Ljava/lang/String;)I", (void *) j_compressIsoToZar}
             ,{"compressProgress", "()F", (void *) j_compressProgress}
             ,{"install_content", "(Ljava/lang/String;Ljava/lang/String;)I", (void *) j_install_content}
@@ -2534,6 +2686,16 @@ int register_xendroid_Emulator(JNIEnv* env){
             ,{"disc_submit", "(JZLjava/lang/String;)V", (void *) j_disc_submit}
             ,{"disc_cancel_all", "()V", (void *) j_disc_cancel_all}
             ,{"disc_set_known", "([Ljava/lang/String;[Ljava/lang/String;)V", (void *) j_disc_set_known}
+            ,{"xsav_can_save_state", "()I", (void *) j_xsav_can_save_state}
+            ,{"xsav_save_file", "(Ljava/lang/String;)I", (void *) j_xsav_save_file}
+            ,{"xsav_restore_file", "(Ljava/lang/String;)I", (void *) j_xsav_restore_file}
+            ,{"xsav_undo_restore", "()I", (void *) j_xsav_undo_restore}
+            ,{"xsav_has_undo", "()Z", (void *) j_xsav_has_undo}
+            ,{"xsav_read_metadata", "(Ljava/lang/String;)Lxendroid/compose/Emulator$XsavInfo;", (void *) j_xsav_read_metadata}
     };
-    return env->RegisterNatives(g_class_Emulator,methods, sizeof(methods)/sizeof(methods[0]));
+    const int rc = env->RegisterNatives(g_class_Emulator,methods, sizeof(methods)/sizeof(methods[0]));
+    if (rc == JNI_OK) {
+        cache_xsav_info_jni_ids(env);
+    }
+    return rc;
 }

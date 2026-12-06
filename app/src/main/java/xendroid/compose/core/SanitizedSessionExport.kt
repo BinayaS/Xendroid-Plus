@@ -14,7 +14,7 @@ object LogRedactor {
 
     /** Applied in order: specific Xenia log formats first, then generic key/value forms. */
     private val rules: List<Pair<Regex, String>> = listOf(
-        Regex("(?i)/(?:storage/(?:emulated/\\d+|[\\w.-]+)|sdcard|data/user/\\d+)/[^\\s\"'<>]+") to "[storage-path]",
+        Regex("(?i)/(?:storage/(?:emulated/\\d+|[\\w.-]+)|sdcard|data/(?:user/\\d+|data|app))/[^\\s\"'<>]+") to "[storage-path]",
         Regex("(?i)[A-Z]:\\\\Users\\\\[^\\s\"']+") to "[user-path]",
         Regex("""(?i)["']?\b(?:access[_-]?token|refresh[_-]?token|auth[_-]?token|password|authorization|api[_-]?key)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)""") to "[credential]",
         Regex("(?i)\\bBearer\\s+[A-Za-z0-9._~-]{8,}") to "[credential]",
@@ -53,7 +53,7 @@ object SanitizedSessionExport {
     /** How far an archived entry is read looking for its end; sessions shelve 64 MB at most. */
     private const val MAX_ARCHIVED_ENTRY_CHARS = 96L * 1024 * 1024
     private const val MIDDLE_OMITTED = "[log middle omitted]\n"
-    private val allowedName = Regex("(?:(?:previous-[0-9-]+-)?(?:xe\\.log|logcat\\.txt)|logcat-current\\.txt|context\\.json|exit-info\\.txt|exit-trace-\\d+\\.txt)")
+    private val allowedName = Regex("(?:(?:previous-[0-9-]+-)?(?:xe\\.log|logcat\\.txt)|logcat-current\\.txt|context\\.json|exit-info(?:-live)?\\.txt|exit-trace-\\d+(?:-summary)?\\.txt)")
 
     fun create(
         destination: File,
@@ -72,7 +72,7 @@ object SanitizedSessionExport {
                         !archive.name.matches(Regex("session_[A-Za-z0-9_-]+\\.zip"))) return@forEach
                     ZipInputStream(FileInputStream(archive).buffered()).use { source ->
                         var entries = 0
-                        while (entries++ < 12 && remaining > 0) {
+                        while (entries++ < 32 && remaining > 0) {
                             val entry = source.nextEntry ?: break
                             // Skip, don't stop: a binary tombstone may precede exit-info.txt.
                             // The archive is size-capped above and the entry count bounds the work.

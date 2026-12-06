@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_FUNCTION_H_
 #define XENIA_CPU_FUNCTION_H_
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -82,6 +83,10 @@ class Function : public Symbol {
     return false;
   }
 
+  bool MarkUndefinedExternLogged() {
+    return !undefined_extern_logged_.exchange(true, std::memory_order_relaxed);
+  }
+
   virtual bool Call(ThreadState* thread_state, uint32_t return_address) = 0;
 
  protected:
@@ -93,6 +98,7 @@ class Function : public Symbol {
   SaveRestoreType saverest_type_ = SaveRestoreType::NONE;
   uint8_t is_restore_ = 0;
   uint8_t saverest_index_ = 0;
+  std::atomic<bool> undefined_extern_logged_{false};
 };
 
 class BuiltinFunction : public Function {

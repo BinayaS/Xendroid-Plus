@@ -40,7 +40,9 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/platform.h"
+#include "xenia/game_quirks.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/ui/vulkan/shaders/present_prerotate_shaders.h"
 #include "xenia/ui/vulkan/vulkan_present_divisor.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 #include "xenia/ui/vulkan/zerofg_build_guard.h"
@@ -151,6 +153,16 @@ DEFINE_bool(
     vulkan_swapchain_hdr_scrgb, false,
     "Prefer R16G16B16A16_SFLOAT with VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT "
     "(scRGB HDR / wide gamut) when supported by the Vulkan surface.",
+    "Vulkan");
+DEFINE_bool(
+    vulkan_postprocess_fp16, true,
+    "Use RelaxedPrecision (mediump FP16 color math with highp "
+    "coordinates/push constants) fragment shaders for CAS sharpen/resample "
+    "and base SGSR presentation upscaling on both the primary presenter and "
+    "ZeroFG. The CAS FP16 variant uses a green-channel-guided 5-tap adaptive "
+    "approximation (vs 9-tap per-channel RGB in ffx_cas.h), lowering mobile "
+    "cp_swap cost with slightly higher meand (~0.06-0.15 vs ~0.02-0.03 on "
+    "SGSR FP16). Overridable at boot via debug.xendroid.postprocess_fp16.",
     "Vulkan");
 DEFINE_int32(
     vulkan_android_present_divisor, 0,
@@ -300,6 +312,51 @@ bool IsLateSwapPresentEnabledForPresenter() {
   return cvars::vulkan_late_swap_present;
 }
 
+bool IsSwapchainPreTransformEnabledForPresenter() {
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  static std::once_flag prop_once;
+  static bool has_prop_override = false;
+  static bool prop_override_value = false;
+  std::call_once(prop_once, []() {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.swapchain_pretransform", prop) >
+        0) {
+      bool parsed = false;
+      if (ParseStrictBoolProperty(prop, parsed)) {
+        has_prop_override = true;
+        prop_override_value = parsed;
+      }
+    }
+  });
+  if (has_prop_override) {
+    return prop_override_value;
+  }
+#endif
+  return cvars::vulkan_swapchain_pretransform;
+}
+
+bool IsPostprocessFp16EnabledForPresenter() {
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  static std::once_flag prop_once;
+  static bool has_prop_override = false;
+  static bool prop_override_value = false;
+  std::call_once(prop_once, []() {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.postprocess_fp16", prop) > 0) {
+      bool parsed = false;
+      if (ParseStrictBoolProperty(prop, parsed)) {
+        has_prop_override = true;
+        prop_override_value = parsed;
+      }
+    }
+  });
+  if (has_prop_override) {
+    return prop_override_value;
+  }
+#endif
+  return cvars::vulkan_postprocess_fp16;
+}
+
 constexpr uint64_t kNativePresentTelemetryIntervalNs = 2500000000ull;
 // Bounded scheduler seed for the Synthetic GPU cost until it is measured.
 constexpr uint64_t kZeroFGSyntheticCostSeedNs = 8000000ull;
@@ -356,13 +413,19 @@ namespace shaders {
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_bilinear_dither_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_bilinear_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_resample_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_resample_fp16_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_resample_fp16_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_resample_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_sharpen_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_sharpen_fp16_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_sharpen_fp16_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_cas_sharpen_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_fsr_easu_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_dither_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_edge_direction_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_edge_direction_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_fp16_dither_ps.h"
+#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_fp16_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_sgsr_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_lanczos_dither_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_lanczos_ps.h"
@@ -372,6 +435,126 @@ namespace shaders {
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_fsr_rcas_ps.h"
 #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_triangle_strip_rect_vs.h"
 }  // namespace shaders
+
+namespace {
+
+bool GetGuestOutputFragmentSpirv(PostprocessEffectSlot effect,
+                                 bool use_fp16_postprocess,
+                                 const uint32_t** out_code,
+                                 size_t* out_size) {
+  if (!out_code || !out_size) {
+    return false;
+  }
+  const bool use_fp16_variant =
+      SelectPostprocessShaderVariant(effect, use_fp16_postprocess) ==
+      PostprocessShaderVariant::kFp16Relaxed;
+  switch (effect) {
+    case PostprocessEffectSlot::kBilinear:
+      *out_code = shaders::guest_output_bilinear_ps;
+      *out_size = sizeof(shaders::guest_output_bilinear_ps);
+      return true;
+    case PostprocessEffectSlot::kBilinearDither:
+      *out_code = shaders::guest_output_bilinear_dither_ps;
+      *out_size = sizeof(shaders::guest_output_bilinear_dither_ps);
+      return true;
+    case PostprocessEffectSlot::kCasSharpen:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_ffx_cas_sharpen_fp16_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_sharpen_fp16_ps);
+      } else {
+        *out_code = shaders::guest_output_ffx_cas_sharpen_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_sharpen_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kCasSharpenDither:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_ffx_cas_sharpen_fp16_dither_ps;
+        *out_size =
+            sizeof(shaders::guest_output_ffx_cas_sharpen_fp16_dither_ps);
+      } else {
+        *out_code = shaders::guest_output_ffx_cas_sharpen_dither_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_sharpen_dither_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kCasResample:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_ffx_cas_resample_fp16_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_resample_fp16_ps);
+      } else {
+        *out_code = shaders::guest_output_ffx_cas_resample_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_resample_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kCasResampleDither:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_ffx_cas_resample_fp16_dither_ps;
+        *out_size =
+            sizeof(shaders::guest_output_ffx_cas_resample_fp16_dither_ps);
+      } else {
+        *out_code = shaders::guest_output_ffx_cas_resample_dither_ps;
+        *out_size = sizeof(shaders::guest_output_ffx_cas_resample_dither_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kFsrEasu:
+      *out_code = shaders::guest_output_ffx_fsr_easu_ps;
+      *out_size = sizeof(shaders::guest_output_ffx_fsr_easu_ps);
+      return true;
+    case PostprocessEffectSlot::kFsrRcas:
+      *out_code = shaders::guest_output_ffx_fsr_rcas_ps;
+      *out_size = sizeof(shaders::guest_output_ffx_fsr_rcas_ps);
+      return true;
+    case PostprocessEffectSlot::kFsrRcasDither:
+      *out_code = shaders::guest_output_ffx_fsr_rcas_dither_ps;
+      *out_size = sizeof(shaders::guest_output_ffx_fsr_rcas_dither_ps);
+      return true;
+    case PostprocessEffectSlot::kSgsr:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_sgsr_fp16_ps;
+        *out_size = sizeof(shaders::guest_output_sgsr_fp16_ps);
+      } else {
+        *out_code = shaders::guest_output_sgsr_ps;
+        *out_size = sizeof(shaders::guest_output_sgsr_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kSgsrDither:
+      if (use_fp16_variant) {
+        *out_code = shaders::guest_output_sgsr_fp16_dither_ps;
+        *out_size = sizeof(shaders::guest_output_sgsr_fp16_dither_ps);
+      } else {
+        *out_code = shaders::guest_output_sgsr_dither_ps;
+        *out_size = sizeof(shaders::guest_output_sgsr_dither_ps);
+      }
+      return true;
+    case PostprocessEffectSlot::kSgsrEdgeDirection:
+      *out_code = shaders::guest_output_sgsr_edge_direction_ps;
+      *out_size = sizeof(shaders::guest_output_sgsr_edge_direction_ps);
+      return true;
+    case PostprocessEffectSlot::kSgsrEdgeDirectionDither:
+      *out_code = shaders::guest_output_sgsr_edge_direction_dither_ps;
+      *out_size = sizeof(shaders::guest_output_sgsr_edge_direction_dither_ps);
+      return true;
+    case PostprocessEffectSlot::kLanczos:
+      *out_code = shaders::guest_output_lanczos_ps;
+      *out_size = sizeof(shaders::guest_output_lanczos_ps);
+      return true;
+    case PostprocessEffectSlot::kLanczosDither:
+      *out_code = shaders::guest_output_lanczos_dither_ps;
+      *out_size = sizeof(shaders::guest_output_lanczos_dither_ps);
+      return true;
+    case PostprocessEffectSlot::kCrt:
+      *out_code = shaders::guest_output_crt_ps;
+      *out_size = sizeof(shaders::guest_output_crt_ps);
+      return true;
+    case PostprocessEffectSlot::kCrtDither:
+      *out_code = shaders::guest_output_crt_dither_ps;
+      *out_size = sizeof(shaders::guest_output_crt_dither_ps);
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
 
 VulkanPresenter::VulkanPresenter(HostGpuLossCallback host_gpu_loss_callback,
                                  VulkanDevice* vulkan_device,
@@ -634,9 +817,17 @@ VulkanPresenter::~VulkanPresenter() {
         dfn.vkDestroyPipeline, device,
         guest_output_paint_pipeline.intermediate_pipeline);
   }
+  util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
+                             paint_context_.present_prerotate_pipeline);
 
   util::DestroyAndNullHandle(dfn.vkDestroyRenderPass, device,
                              guest_output_intermediate_render_pass_);
+  util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
+                             present_prerotate_fs_);
+  util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
+                             present_prerotate_vs_);
+  util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                             present_prerotate_pipeline_layout_);
   for (VkShaderModule& shader_module : guest_output_paint_fs_) {
     util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
                                shader_module);
@@ -1010,6 +1201,14 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
   const VkDevice device = vulkan_device_->device();
 
   VkFormat new_swapchain_format;
+  paint_context_.pretransform_resume_pending = false;
+  const bool allow_pre_transform =
+      IsSwapchainPreTransformEnabledForPresenter() && !IsZeroFGRequested() &&
+      !xe::IsZeroFGMainSurfaceActive() &&
+      !paint_context_.pretransform_suspended &&
+      present_prerotate_pipeline_layout_ != VK_NULL_HANDLE &&
+      present_prerotate_vs_ != VK_NULL_HANDLE &&
+      present_prerotate_fs_ != VK_NULL_HANDLE;
 
   // ConnectOrReconnectToSurfaceFromUIThread may be called only for the
   // ui::Surface of the current swapchain or when the old swapchain and
@@ -1036,8 +1235,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
     bool surface_unusable;
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width,
-        new_surface_height, old_swapchain, paint_context_.present_queue_family,
-        new_swapchain_format, paint_context_.swapchain_extent,
+        new_surface_height, old_swapchain, allow_pre_transform,
+        paint_context_.present_queue_family, new_swapchain_format,
+        paint_context_.swapchain_extent, paint_context_.swapchain_pre_transform,
+        paint_context_.swapchain_surface_current_transform,
         paint_context_.swapchain_is_fifo,
         paint_context_.swapchain_requested_image_count,
         paint_context_.swapchain_present_mode,
@@ -1171,8 +1372,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
     bool surface_unusable;
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width,
-        new_surface_height, VK_NULL_HANDLE, paint_context_.present_queue_family,
-        new_swapchain_format, paint_context_.swapchain_extent,
+        new_surface_height, VK_NULL_HANDLE, allow_pre_transform,
+        paint_context_.present_queue_family, new_swapchain_format,
+        paint_context_.swapchain_extent, paint_context_.swapchain_pre_transform,
+        paint_context_.swapchain_surface_current_transform,
         paint_context_.swapchain_is_fifo,
         paint_context_.swapchain_requested_image_count,
         paint_context_.swapchain_present_mode,
@@ -1544,11 +1747,16 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
 
 VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     const VulkanDevice* vulkan_device, VkSurfaceKHR surface, uint32_t width,
-    uint32_t height, VkSwapchainKHR old_swapchain,
+    uint32_t height, VkSwapchainKHR old_swapchain, bool allow_pre_transform,
     uint32_t& present_queue_family_out, VkFormat& image_format_out,
-    VkExtent2D& image_extent_out, bool& is_fifo_out,
-    uint32_t& requested_image_count_out, VkPresentModeKHR& present_mode_out,
-    SwapchainTimingState& timing_state_out, bool& ui_surface_unusable_out) {
+    VkExtent2D& image_extent_out,
+    VkSurfaceTransformFlagBitsKHR& pre_transform_out,
+    VkSurfaceTransformFlagBitsKHR& surface_current_transform_out,
+    bool& is_fifo_out, uint32_t& requested_image_count_out,
+    VkPresentModeKHR& present_mode_out, SwapchainTimingState& timing_state_out,
+    bool& ui_surface_unusable_out) {
+  pre_transform_out = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+  surface_current_transform_out = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
   timing_state_out = {};
   ui_surface_unusable_out = false;
 
@@ -1636,49 +1844,26 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
 
   VkSurfaceTransformFlagBitsKHR pre_transform =
       VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-  if (cvars::vulkan_swapchain_pretransform &&
-      (surface_capabilities.supportedTransforms &
-       surface_capabilities.currentTransform)) {
-    pre_transform = surface_capabilities.currentTransform;
-  } else if (surface_capabilities.supportedTransforms &
-             VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
-    pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-  } else if (surface_capabilities.supportedTransforms &
-             VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR) {
-    pre_transform = VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
-  } else if (surface_capabilities.supportedTransforms &
-             surface_capabilities.currentTransform) {
-    pre_transform = surface_capabilities.currentTransform;
-  } else {
+  const bool zerofg_active_or_requested =
+      IsZeroFGRequested() || xe::IsZeroFGMainSurfaceActive();
+  if (!SelectSwapchainPreTransform(
+          allow_pre_transform, zerofg_active_or_requested, false,
+          surface_capabilities.supportedTransforms,
+          surface_capabilities.currentTransform, pre_transform)) {
     XELOGE(
         "VulkanPresenter: The surface doesn't support identity, inherit, or "
         "currentTransform");
     return VK_NULL_HANDLE;
   }
-  if (pre_transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
-      pre_transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ||
-      pre_transform == VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR ||
-      pre_transform ==
-          VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR) {
-    // Per Vulkan VUID-VkSwapchainCreateInfoKHR-imageExtent-01274, when matching
-    // a 90/270-degree currentTransform on Android, swapchain imageExtent is in
-    // pre-rotated physical panel coordinates.
-    if (surface_capabilities.currentExtent.width != UINT32_MAX &&
-        surface_capabilities.currentExtent.height != UINT32_MAX) {
-      image_extent = surface_capabilities.currentExtent;
-    } else {
-      std::swap(image_extent.width, image_extent.height);
+  if (IsPreTransformQuarterTurn(pre_transform)) {
+    image_extent = ComputePreRotatedSwapchainExtent(
+        width, height, surface_capabilities, max_framebuffer_extent,
+        pre_transform);
+    if (!image_extent.width || !image_extent.height ||
+        image_extent.width > max_framebuffer_extent.width ||
+        image_extent.height > max_framebuffer_extent.height) {
+      return VK_NULL_HANDLE;
     }
-    image_extent.width =
-        std::min(std::max(image_extent.width,
-                          surface_capabilities.minImageExtent.width),
-                 std::min(max_framebuffer_extent.width,
-                          surface_capabilities.maxImageExtent.width));
-    image_extent.height =
-        std::min(std::max(image_extent.height,
-                          surface_capabilities.minImageExtent.height),
-                 std::min(max_framebuffer_extent.height,
-                          surface_capabilities.maxImageExtent.height));
   }
 
 #if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
@@ -2145,17 +2330,22 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   present_mode_out = swapchain_create_info.presentMode;
   XELOGI(
       "VulkanPresenter: Created {}x{} swapchain with format {}, color space "
-      "{}, presentation mode {}, timing_backend={}",
+      "{}, presentation mode {}, preTransform={}, currentTransform={}, "
+      "timing_backend={}",
       swapchain_create_info.imageExtent.width,
       swapchain_create_info.imageExtent.height,
       uint32_t(swapchain_create_info.imageFormat),
       uint32_t(swapchain_create_info.imageColorSpace),
       uint32_t(swapchain_create_info.presentMode),
+      uint32_t(swapchain_create_info.preTransform),
+      uint32_t(surface_capabilities.currentTransform),
       uint32_t(timing_state_out.backend));
 
   present_queue_family_out = queue_family_index_present;
   image_format_out = swapchain_create_info.imageFormat;
   image_extent_out = swapchain_create_info.imageExtent;
+  pre_transform_out = swapchain_create_info.preTransform;
+  surface_current_transform_out = surface_capabilities.currentTransform;
   is_fifo_out =
       swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
       swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
@@ -2187,6 +2377,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
   swapchain_images.clear();
   swapchain_extent.width = 0;
   swapchain_extent.height = 0;
+  swapchain_pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+  swapchain_surface_current_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
   // The old swapchain must be destroyed externally.
   VkSwapchainKHR old_swapchain = swapchain;
   swapchain = nullptr;
@@ -2745,6 +2937,27 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
     }
     return PaintResult::kNotPresentedConnectionOutdated;
   }
+  const bool active_pretransform_rotation =
+      IsPreTransformRotation(paint_context_.swapchain_pre_transform);
+  if (active_pretransform_rotation) {
+    if (!IsSwapchainPreTransformEnabledForPresenter() ||
+        IsZeroFGRequested() || xe::IsZeroFGMainSurfaceActive() ||
+        execute_ui_drawers || paint_context_.pretransform_suspended) {
+      if (execute_ui_drawers) {
+        paint_context_.pretransform_suspended = true;
+      }
+      return PaintResult::kNotPresentedConnectionOutdated;
+    }
+  } else if (paint_context_.pretransform_resume_pending) {
+    paint_context_.pretransform_resume_pending = false;
+    if (IsSwapchainPreTransformEnabledForPresenter() &&
+        !IsZeroFGRequested() && !xe::IsZeroFGMainSurfaceActive() &&
+        !execute_ui_drawers && !paint_context_.pretransform_suspended &&
+        IsPreTransformRotation(
+            paint_context_.swapchain_surface_current_transform)) {
+      return PaintResult::kNotPresentedConnectionOutdated;
+    }
+  }
   // Begin the submission in place of the one not currently potentially used on
   // the GPU.
   const uint64_t current_paint_submission_index =
@@ -2917,9 +3130,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
     } else if (color_context_) ResetColorFilter();
     VkExtent2D max_framebuffer_extent =
         util::GetMax2DFramebufferExtent(vulkan_device_->properties());
+    const VkExtent2D logical_swapchain_extent =
+        GetLogicalExtentForPreTransform(paint_context_.swapchain_extent,
+                                        paint_context_.swapchain_pre_transform);
     GuestOutputPaintFlow guest_output_flow = GetGuestOutputPaintFlow(
-        guest_output_properties, paint_context_.swapchain_extent.width,
-        paint_context_.swapchain_extent.height, max_framebuffer_extent.width,
+        guest_output_properties, logical_swapchain_extent.width,
+        logical_swapchain_extent.height, max_framebuffer_extent.width,
         max_framebuffer_extent.height, guest_output_paint_config);
     if (guest_output_flow.effect_count) {
       // Store the main target reference to the guest output image so it's not
@@ -3132,32 +3348,77 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
         // swapchain, for the render pass with the up-to-date image format.
         GuestOutputPaintEffect swapchain_effect =
             guest_output_flow.effects[guest_output_flow.effect_count - 1];
-        PaintContext::GuestOutputPaintPipeline& swapchain_effect_pipeline =
-            paint_context_
-                .guest_output_paint_pipelines[size_t(swapchain_effect)];
-        if (swapchain_effect_pipeline.swapchain_pipeline != VK_NULL_HANDLE &&
-            swapchain_effect_pipeline.swapchain_format !=
-                paint_context_.swapchain_render_pass_format) {
-          paint_context_.completion_timeline.AwaitSubmissionAndUpdateCompleted(
-              paint_context_.guest_output_image_paint_last_submission);
-          util::DestroyAndNullHandle(
-              dfn.vkDestroyPipeline, device,
-              swapchain_effect_pipeline.swapchain_pipeline);
-        }
-        if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
-          assert_true(CanGuestOutputPaintEffectBeFinal(swapchain_effect));
-          assert_true(guest_output_paint_fs_[size_t(swapchain_effect)] !=
-                      VK_NULL_HANDLE);
-          swapchain_effect_pipeline.swapchain_pipeline =
-              CreateGuestOutputPaintPipeline(
-                  swapchain_effect, paint_context_.swapchain_render_pass);
+        const bool final_effect_supports_prerotate =
+            swapchain_effect == GuestOutputPaintEffect::kBilinear ||
+            swapchain_effect == GuestOutputPaintEffect::kBilinearDither;
+        if (active_pretransform_rotation) {
+          if (!final_effect_supports_prerotate) {
+            // Suspend pre-rotation cleanly on the next reconnect so non-bilinear
+            // effects render upright on an IDENTITY swapchain; render this
+            // transition frame upright using bilinear pre-rotation.
+            paint_context_.pretransform_suspended = true;
+          }
+          if (paint_context_.present_prerotate_pipeline != VK_NULL_HANDLE &&
+              paint_context_.present_prerotate_pipeline_format !=
+                  paint_context_.swapchain_render_pass_format) {
+            paint_context_.completion_timeline
+                .AwaitSubmissionAndUpdateCompleted(
+                    paint_context_.guest_output_image_paint_last_submission);
+            util::DestroyAndNullHandle(
+                dfn.vkDestroyPipeline, device,
+                paint_context_.present_prerotate_pipeline);
+          }
+          if (paint_context_.present_prerotate_pipeline == VK_NULL_HANDLE) {
+            paint_context_.present_prerotate_pipeline =
+                CreatePresentPreRotatePipeline(
+                    paint_context_.swapchain_render_pass);
+            if (paint_context_.present_prerotate_pipeline == VK_NULL_HANDLE) {
+              guest_output_flow.effect_count = 0;
+              paint_context_.pretransform_suspended = true;
+            } else {
+              paint_context_.present_prerotate_pipeline_format =
+                  paint_context_.swapchain_render_pass_format;
+            }
+          }
+        } else {
+          if (paint_context_.pretransform_suspended && !execute_ui_drawers &&
+              final_effect_supports_prerotate &&
+              IsSwapchainPreTransformEnabledForPresenter() &&
+              !IsZeroFGRequested() && !xe::IsZeroFGMainSurfaceActive() &&
+              IsPreTransformRotation(
+                  paint_context_.swapchain_surface_current_transform)) {
+            paint_context_.pretransform_suspended = false;
+            paint_context_.pretransform_resume_pending = true;
+          }
+          PaintContext::GuestOutputPaintPipeline& swapchain_effect_pipeline =
+              paint_context_
+                  .guest_output_paint_pipelines[size_t(swapchain_effect)];
+          if (swapchain_effect_pipeline.swapchain_pipeline != VK_NULL_HANDLE &&
+              swapchain_effect_pipeline.swapchain_format !=
+                  paint_context_.swapchain_render_pass_format) {
+            paint_context_.completion_timeline
+                .AwaitSubmissionAndUpdateCompleted(
+                    paint_context_.guest_output_image_paint_last_submission);
+            util::DestroyAndNullHandle(
+                dfn.vkDestroyPipeline, device,
+                swapchain_effect_pipeline.swapchain_pipeline);
+          }
           if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
-            guest_output_flow.effect_count = 0;
-          } else {
-            // Record the format this pipeline was created for, so the check
-            // above rebuilds it only when the swapchain format changes.
-            swapchain_effect_pipeline.swapchain_format =
-                paint_context_.swapchain_render_pass_format;
+            assert_true(CanGuestOutputPaintEffectBeFinal(swapchain_effect));
+            assert_true(guest_output_paint_fs_[size_t(swapchain_effect)] !=
+                        VK_NULL_HANDLE);
+            swapchain_effect_pipeline.swapchain_pipeline =
+                CreateGuestOutputPaintPipeline(
+                    swapchain_effect, paint_context_.swapchain_render_pass);
+            if (swapchain_effect_pipeline.swapchain_pipeline ==
+                VK_NULL_HANDLE) {
+              guest_output_flow.effect_count = 0;
+            } else {
+              // Record the format this pipeline was created for, so the check
+              // above rebuilds it only when the swapchain format changes.
+              swapchain_effect_pipeline.swapchain_format =
+                  paint_context_.swapchain_render_pass_format;
+            }
           }
         }
       }
@@ -3235,23 +3496,6 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
 
           GuestOutputPaintEffect effect = guest_output_flow.effects[i];
 
-          const PaintContext::GuestOutputPaintPipeline& effect_pipeline =
-              paint_context_.guest_output_paint_pipelines[size_t(effect)];
-          VkPipeline effect_vulkan_pipeline =
-              is_final_effect ? effect_pipeline.swapchain_pipeline
-                              : effect_pipeline.intermediate_pipeline;
-          assert_true(effect_vulkan_pipeline != VK_NULL_HANDLE);
-          dfn.vkCmdBindPipeline(draw_command_buffer,
-                                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                effect_vulkan_pipeline);
-
-          GuestOutputPaintPipelineLayoutIndex
-              guest_output_paint_pipeline_layout_index =
-                  GetGuestOutputPaintPipelineLayoutIndex(effect);
-          VkPipelineLayout guest_output_paint_pipeline_layout =
-              guest_output_paint_pipeline_layouts_
-                  [guest_output_paint_pipeline_layout_index];
-
           PaintContext::GuestOutputDescriptorSet effect_src_descriptor_set;
           if (i) {
             effect_src_descriptor_set = PaintContext::GuestOutputDescriptorSet(
@@ -3262,77 +3506,120 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
                 PaintContext::kGuestOutputDescriptorSetGuestOutput0Sampled +
                 guest_output_image_paint_ref_index);
           }
-          dfn.vkCmdBindDescriptorSets(
-              draw_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-              guest_output_paint_pipeline_layout, 0, 1,
-              &paint_context_
-                   .guest_output_descriptor_sets[effect_src_descriptor_set],
-              0, nullptr);
 
-          GuestOutputPaintRectangleConstants effect_rect_constants;
-          float effect_x_to_ndc = 2.0f / guest_output_viewport.width;
-          float effect_y_to_ndc = 2.0f / guest_output_viewport.height;
-          effect_rect_constants.x =
-              -1.0f + float(effect_rect_x) * effect_x_to_ndc;
-          effect_rect_constants.y =
-              -1.0f + float(effect_rect_y) * effect_y_to_ndc;
-          effect_rect_constants.width =
-              float(effect_rect_size.first) * effect_x_to_ndc;
-          effect_rect_constants.height =
-              float(effect_rect_size.second) * effect_y_to_ndc;
-          dfn.vkCmdPushConstants(
-              draw_command_buffer, guest_output_paint_pipeline_layout,
-              VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(effect_rect_constants),
-              &effect_rect_constants);
+          if (is_final_effect && active_pretransform_rotation) {
+            assert_true(paint_context_.present_prerotate_pipeline !=
+                        VK_NULL_HANDLE);
+            dfn.vkCmdBindPipeline(draw_command_buffer,
+                                  VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  paint_context_.present_prerotate_pipeline);
+            dfn.vkCmdBindDescriptorSets(
+                draw_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                present_prerotate_pipeline_layout_, 0, 1,
+                &paint_context_
+                     .guest_output_descriptor_sets[effect_src_descriptor_set],
+                0, nullptr);
+            const PresentPreRotatePushConstants prerotate_constants =
+                ComputePreTransformPushConstants(
+                    effect_rect_x, effect_rect_y, effect_rect_size.first,
+                    effect_rect_size.second, paint_context_.swapchain_extent,
+                    paint_context_.swapchain_pre_transform,
+                    effect == GuestOutputPaintEffect::kBilinearDither);
+            dfn.vkCmdPushConstants(
+                draw_command_buffer, present_prerotate_pipeline_layout_,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                sizeof(prerotate_constants), &prerotate_constants);
+            dfn.vkCmdDraw(draw_command_buffer, 4, 1, 0, 0);
+          } else {
+            const PaintContext::GuestOutputPaintPipeline& effect_pipeline =
+                paint_context_.guest_output_paint_pipelines[size_t(effect)];
+            VkPipeline effect_vulkan_pipeline =
+                is_final_effect ? effect_pipeline.swapchain_pipeline
+                                : effect_pipeline.intermediate_pipeline;
+            assert_true(effect_vulkan_pipeline != VK_NULL_HANDLE);
+            dfn.vkCmdBindPipeline(draw_command_buffer,
+                                  VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  effect_vulkan_pipeline);
 
-          uint32_t effect_constants_size = 0;
-          union {
-            BilinearConstants bilinear;
-            CasSharpenConstants cas_sharpen;
-            CasResampleConstants cas_resample;
-            FsrEasuConstants fsr_easu;
-            FsrRcasConstants fsr_rcas;
-            SgsrConstants sgsr;
-          } effect_constants;
-          switch (guest_output_paint_pipeline_layout_index) {
-            case kGuestOutputPaintPipelineLayoutIndexBilinear: {
-              effect_constants_size = sizeof(effect_constants.bilinear);
-              effect_constants.bilinear.Initialize(guest_output_flow, i);
-            } break;
-            case kGuestOutputPaintPipelineLayoutIndexCasSharpen: {
-              effect_constants_size = sizeof(effect_constants.cas_sharpen);
-              effect_constants.cas_sharpen.Initialize(
-                  guest_output_flow, i, guest_output_paint_config);
-            } break;
-            case kGuestOutputPaintPipelineLayoutIndexCasResample: {
-              effect_constants_size = sizeof(effect_constants.cas_resample);
-              effect_constants.cas_resample.Initialize(
-                  guest_output_flow, i, guest_output_paint_config);
-            } break;
-            case kGuestOutputPaintPipelineLayoutIndexFsrEasu: {
-              effect_constants_size = sizeof(effect_constants.fsr_easu);
-              effect_constants.fsr_easu.Initialize(guest_output_flow, i);
-            } break;
-            case kGuestOutputPaintPipelineLayoutIndexFsrRcas: {
-              effect_constants_size = sizeof(effect_constants.fsr_rcas);
-              effect_constants.fsr_rcas.Initialize(guest_output_flow, i,
-                                                   guest_output_paint_config);
-            } break;
-            case kGuestOutputPaintPipelineLayoutIndexSgsr: {
-              effect_constants_size = sizeof(effect_constants.sgsr);
-              effect_constants.sgsr.Initialize(guest_output_flow, i);
-            } break;
-            default:
-              break;
-          }
-          if (effect_constants_size) {
+            GuestOutputPaintPipelineLayoutIndex
+                guest_output_paint_pipeline_layout_index =
+                    GetGuestOutputPaintPipelineLayoutIndex(effect);
+            VkPipelineLayout guest_output_paint_pipeline_layout =
+                guest_output_paint_pipeline_layouts_
+                    [guest_output_paint_pipeline_layout_index];
+
+            dfn.vkCmdBindDescriptorSets(
+                draw_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                guest_output_paint_pipeline_layout, 0, 1,
+                &paint_context_
+                     .guest_output_descriptor_sets[effect_src_descriptor_set],
+                0, nullptr);
+
+            GuestOutputPaintRectangleConstants effect_rect_constants;
+            float effect_x_to_ndc = 2.0f / guest_output_viewport.width;
+            float effect_y_to_ndc = 2.0f / guest_output_viewport.height;
+            effect_rect_constants.x =
+                -1.0f + float(effect_rect_x) * effect_x_to_ndc;
+            effect_rect_constants.y =
+                -1.0f + float(effect_rect_y) * effect_y_to_ndc;
+            effect_rect_constants.width =
+                float(effect_rect_size.first) * effect_x_to_ndc;
+            effect_rect_constants.height =
+                float(effect_rect_size.second) * effect_y_to_ndc;
             dfn.vkCmdPushConstants(
                 draw_command_buffer, guest_output_paint_pipeline_layout,
-                VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(effect_rect_constants),
-                effect_constants_size, &effect_constants);
-          }
+                VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(effect_rect_constants),
+                &effect_rect_constants);
 
-          dfn.vkCmdDraw(draw_command_buffer, 4, 1, 0, 0);
+            uint32_t effect_constants_size = 0;
+            union {
+              BilinearConstants bilinear;
+              CasSharpenConstants cas_sharpen;
+              CasResampleConstants cas_resample;
+              FsrEasuConstants fsr_easu;
+              FsrRcasConstants fsr_rcas;
+              SgsrConstants sgsr;
+            } effect_constants;
+            switch (guest_output_paint_pipeline_layout_index) {
+              case kGuestOutputPaintPipelineLayoutIndexBilinear: {
+                effect_constants_size = sizeof(effect_constants.bilinear);
+                effect_constants.bilinear.Initialize(guest_output_flow, i);
+              } break;
+              case kGuestOutputPaintPipelineLayoutIndexCasSharpen: {
+                effect_constants_size = sizeof(effect_constants.cas_sharpen);
+                effect_constants.cas_sharpen.Initialize(
+                    guest_output_flow, i, guest_output_paint_config);
+              } break;
+              case kGuestOutputPaintPipelineLayoutIndexCasResample: {
+                effect_constants_size = sizeof(effect_constants.cas_resample);
+                effect_constants.cas_resample.Initialize(
+                    guest_output_flow, i, guest_output_paint_config);
+              } break;
+              case kGuestOutputPaintPipelineLayoutIndexFsrEasu: {
+                effect_constants_size = sizeof(effect_constants.fsr_easu);
+                effect_constants.fsr_easu.Initialize(guest_output_flow, i);
+              } break;
+              case kGuestOutputPaintPipelineLayoutIndexFsrRcas: {
+                effect_constants_size = sizeof(effect_constants.fsr_rcas);
+                effect_constants.fsr_rcas.Initialize(guest_output_flow, i,
+                                                     guest_output_paint_config);
+              } break;
+              case kGuestOutputPaintPipelineLayoutIndexSgsr: {
+                effect_constants_size = sizeof(effect_constants.sgsr);
+                effect_constants.sgsr.Initialize(guest_output_flow, i);
+              } break;
+              default:
+                break;
+            }
+            if (effect_constants_size) {
+              dfn.vkCmdPushConstants(
+                  draw_command_buffer, guest_output_paint_pipeline_layout,
+                  VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(effect_rect_constants),
+                  effect_constants_size, &effect_constants);
+            }
+
+            dfn.vkCmdDraw(draw_command_buffer, 4, 1, 0, 0);
+          }
 
           if (is_final_effect) {
             // Clear the letterbox around the guest output if the guest output
@@ -3341,28 +3628,46 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
                 guest_output_flow.letterbox_clear_rectangle_count) {
               VkClearRect letterbox_clear_vulkan_rectangles
                   [GuestOutputPaintFlow::kMaxClearRectangles];
-              for (size_t i = 0;
-                   i < guest_output_flow.letterbox_clear_rectangle_count; ++i) {
-                VkClearRect& letterbox_clear_vulkan_rectangle =
-                    letterbox_clear_vulkan_rectangles[i];
+              uint32_t clear_rect_count = 0;
+              for (size_t rect_idx = 0;
+                   rect_idx < guest_output_flow.letterbox_clear_rectangle_count;
+                   ++rect_idx) {
                 const GuestOutputPaintFlow::ClearRectangle&
                     letterbox_clear_rectangle =
-                        guest_output_flow.letterbox_clear_rectangles[i];
-                letterbox_clear_vulkan_rectangle.rect.offset.x =
-                    int32_t(letterbox_clear_rectangle.x);
-                letterbox_clear_vulkan_rectangle.rect.offset.y =
-                    int32_t(letterbox_clear_rectangle.y);
-                letterbox_clear_vulkan_rectangle.rect.extent.width =
-                    letterbox_clear_rectangle.width;
-                letterbox_clear_vulkan_rectangle.rect.extent.height =
-                    letterbox_clear_rectangle.height;
-                letterbox_clear_vulkan_rectangle.baseArrayLayer = 0;
-                letterbox_clear_vulkan_rectangle.layerCount = 1;
+                        guest_output_flow.letterbox_clear_rectangles[rect_idx];
+                VkClearRect& dst_clear_rect =
+                    letterbox_clear_vulkan_rectangles[clear_rect_count];
+                if (active_pretransform_rotation) {
+                  if (!ComputePreRotatedClearRect(
+                          letterbox_clear_rectangle.x,
+                          letterbox_clear_rectangle.y,
+                          letterbox_clear_rectangle.width,
+                          letterbox_clear_rectangle.height,
+                          paint_context_.swapchain_extent,
+                          paint_context_.swapchain_pre_transform,
+                          dst_clear_rect.rect)) {
+                    continue;
+                  }
+                } else {
+                  dst_clear_rect.rect.offset.x =
+                      int32_t(letterbox_clear_rectangle.x);
+                  dst_clear_rect.rect.offset.y =
+                      int32_t(letterbox_clear_rectangle.y);
+                  dst_clear_rect.rect.extent.width =
+                      letterbox_clear_rectangle.width;
+                  dst_clear_rect.rect.extent.height =
+                      letterbox_clear_rectangle.height;
+                }
+                dst_clear_rect.baseArrayLayer = 0;
+                dst_clear_rect.layerCount = 1;
+                ++clear_rect_count;
               }
-              dfn.vkCmdClearAttachments(
-                  draw_command_buffer, 1, &swapchain_image_clear_attachment,
-                  uint32_t(guest_output_flow.letterbox_clear_rectangle_count),
-                  letterbox_clear_vulkan_rectangles);
+              if (clear_rect_count) {
+                dfn.vkCmdClearAttachments(draw_command_buffer, 1,
+                                          &swapchain_image_clear_attachment,
+                                          clear_rect_count,
+                                          letterbox_clear_vulkan_rectangles);
+              }
             }
             swapchain_image_clear_needed = false;
           } else {
@@ -3844,6 +4149,9 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
   const VkDevice device = vulkan_device_->device();
   {
     const auto& device_properties = vulkan_device_->properties();
+    xe::game_quirks::RecordAdrenoVulkanDeviceProperties(
+        device_properties.vendorID, device_properties.deviceID,
+        device_properties.deviceName);
     std::string label = device_properties.deviceName;
     std::string driver_name, driver_info;
     uint32_t driver_id = 0;
@@ -4019,108 +4327,74 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
         "vertex shader module");
     return false;
   }
-  for (size_t i = 0; i < size_t(GuestOutputPaintEffect::kCount); ++i) {
-    GuestOutputPaintEffect guest_output_paint_effect =
-        GuestOutputPaintEffect(i);
-    switch (guest_output_paint_effect) {
-      case GuestOutputPaintEffect::kBilinear:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_bilinear_ps);
-        shader_module_create_info.pCode = shaders::guest_output_bilinear_ps;
-        break;
-      case GuestOutputPaintEffect::kBilinearDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_bilinear_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_bilinear_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kCasSharpen:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_sharpen_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_sharpen_ps;
-        break;
-      case GuestOutputPaintEffect::kCasSharpenDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_sharpen_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_sharpen_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kCasResample:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_resample_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_resample_ps;
-        break;
-      case GuestOutputPaintEffect::kCasResampleDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_cas_resample_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_cas_resample_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kFsrEasu:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_fsr_easu_ps);
-        shader_module_create_info.pCode = shaders::guest_output_ffx_fsr_easu_ps;
-        break;
-      case GuestOutputPaintEffect::kFsrRcas:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_fsr_rcas_ps);
-        shader_module_create_info.pCode = shaders::guest_output_ffx_fsr_rcas_ps;
-        break;
-      case GuestOutputPaintEffect::kFsrRcasDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_ffx_fsr_rcas_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_ffx_fsr_rcas_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsr:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_ps);
-        shader_module_create_info.pCode = shaders::guest_output_sgsr_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsrDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_dither_ps);
-        shader_module_create_info.pCode = shaders::guest_output_sgsr_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsrEdgeDirection:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_edge_direction_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_sgsr_edge_direction_ps;
-        break;
-      case GuestOutputPaintEffect::kSgsrEdgeDirectionDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_sgsr_edge_direction_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_sgsr_edge_direction_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kLanczos:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_lanczos_ps);
-        shader_module_create_info.pCode = shaders::guest_output_lanczos_ps;
-        break;
-      case GuestOutputPaintEffect::kLanczosDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_lanczos_dither_ps);
-        shader_module_create_info.pCode =
-            shaders::guest_output_lanczos_dither_ps;
-        break;
-      case GuestOutputPaintEffect::kCrt:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_crt_ps);
-        shader_module_create_info.pCode = shaders::guest_output_crt_ps;
-        break;
-      case GuestOutputPaintEffect::kCrtDither:
-        shader_module_create_info.codeSize =
-            sizeof(shaders::guest_output_crt_dither_ps);
-        shader_module_create_info.pCode = shaders::guest_output_crt_dither_ps;
-        break;
-      default:
-        // Not supported by this implementation.
-        continue;
+
+  // Clean-room pre-rotation present pipeline layout & shaders. Reuses
+  // guest_output_paint_image_descriptor_set_layout_ (separate sampled image +
+  // immutable sampler, zero COMBINED_IMAGE_SAMPLER).
+  {
+    VkPushConstantRange prerotate_push_constant_range = {};
+    prerotate_push_constant_range.stageFlags =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    prerotate_push_constant_range.offset = 0;
+    prerotate_push_constant_range.size = sizeof(PresentPreRotatePushConstants);
+    VkPipelineLayoutCreateInfo prerotate_layout_info = {};
+    prerotate_layout_info.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    prerotate_layout_info.setLayoutCount = 1;
+    prerotate_layout_info.pSetLayouts =
+        &guest_output_paint_image_descriptor_set_layout_;
+    prerotate_layout_info.pushConstantRangeCount = 1;
+    prerotate_layout_info.pPushConstantRanges = &prerotate_push_constant_range;
+    if (dfn.vkCreatePipelineLayout(device, &prerotate_layout_info, nullptr,
+                                   &present_prerotate_pipeline_layout_) !=
+        VK_SUCCESS) {
+      XELOGW(
+          "VulkanPresenter: Failed to create pre-rotation pipeline layout; "
+          "swapchain preTransform rotation will stay disabled");
+    } else {
+      VkShaderModuleCreateInfo prerotate_vs_info = {};
+      prerotate_vs_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+      prerotate_vs_info.codeSize = sizeof(kPresentPreRotateVertSpirv);
+      prerotate_vs_info.pCode = kPresentPreRotateVertSpirv;
+      VkShaderModuleCreateInfo prerotate_fs_info = {};
+      prerotate_fs_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+      prerotate_fs_info.codeSize = sizeof(kPresentPreRotateFragSpirv);
+      prerotate_fs_info.pCode = kPresentPreRotateFragSpirv;
+      if (dfn.vkCreateShaderModule(device, &prerotate_vs_info, nullptr,
+                                   &present_prerotate_vs_) != VK_SUCCESS ||
+          dfn.vkCreateShaderModule(device, &prerotate_fs_info, nullptr,
+                                   &present_prerotate_fs_) != VK_SUCCESS) {
+        XELOGW(
+            "VulkanPresenter: Failed to create pre-rotation shader modules; "
+            "swapchain preTransform rotation will stay disabled");
+        util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
+                                   present_prerotate_fs_);
+        util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
+                                   present_prerotate_vs_);
+        util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                   present_prerotate_pipeline_layout_);
+      }
     }
+  }
+  const bool use_fp16_postprocess = IsPostprocessFp16EnabledForPresenter();
+  if (use_fp16_postprocess) {
+    XELOGI(
+        "VulkanPresenter: vulkan_postprocess_fp16 enabled (RelaxedPrecision "
+        "mediump color + highp coords for CAS and SGSR)");
+  }
+  for (size_t i = 0; i < size_t(GuestOutputPaintEffect::kCount); ++i) {
+    const GuestOutputPaintEffect guest_output_paint_effect =
+        GuestOutputPaintEffect(i);
+    const uint32_t* fragment_spirv_code = nullptr;
+    size_t fragment_spirv_size = 0;
+    if (!GetGuestOutputFragmentSpirv(
+            static_cast<PostprocessEffectSlot>(guest_output_paint_effect),
+            use_fp16_postprocess, &fragment_spirv_code, &fragment_spirv_size)) {
+      // Not supported by this implementation.
+      continue;
+    }
+    shader_module_create_info.codeSize = fragment_spirv_size;
+    shader_module_create_info.pCode = fragment_spirv_code;
     if (dfn.vkCreateShaderModule(device, &shader_module_create_info, nullptr,
                                  &guest_output_paint_fs_[i]) != VK_SUCCESS) {
       XELOGE(
@@ -6002,6 +6276,101 @@ VkPipeline VulkanPresenter::CreateGuestOutputPaintPipeline(
           "pipeline for effect {}",
           size_t(effect));
     }
+    return VK_NULL_HANDLE;
+  }
+  return pipeline;
+}
+
+VkPipeline VulkanPresenter::CreatePresentPreRotatePipeline(
+    VkRenderPass render_pass) {
+  if (present_prerotate_pipeline_layout_ == VK_NULL_HANDLE ||
+      present_prerotate_vs_ == VK_NULL_HANDLE ||
+      present_prerotate_fs_ == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
+  }
+  VkPipelineShaderStageCreateInfo stages[2] = {};
+  stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+  stages[0].module = present_prerotate_vs_;
+  stages[0].pName = "main";
+  stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+  stages[1].module = present_prerotate_fs_;
+  stages[1].pName = "main";
+
+  VkPipelineVertexInputStateCreateInfo vertex_input_state = {};
+  vertex_input_state.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+  VkPipelineInputAssemblyStateCreateInfo input_assembly_state = {};
+  input_assembly_state.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+  input_assembly_state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+
+  VkPipelineViewportStateCreateInfo viewport_state = {};
+  viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+  viewport_state.viewportCount = 1;
+  viewport_state.scissorCount = 1;
+
+  VkPipelineRasterizationStateCreateInfo rasterization_state = {};
+  rasterization_state.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+  rasterization_state.polygonMode = VK_POLYGON_MODE_FILL;
+  rasterization_state.cullMode = VK_CULL_MODE_NONE;
+  rasterization_state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+  rasterization_state.lineWidth = 1.0f;
+
+  VkPipelineMultisampleStateCreateInfo multisample_state = {};
+  multisample_state.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+  multisample_state.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+  VkPipelineColorBlendAttachmentState color_blend_attachment_state = {};
+  color_blend_attachment_state.colorWriteMask =
+      VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+  VkPipelineColorBlendStateCreateInfo color_blend_state = {};
+  color_blend_state.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+  color_blend_state.attachmentCount = 1;
+  color_blend_state.pAttachments = &color_blend_attachment_state;
+
+  static constexpr VkDynamicState kDynamicStates[] = {
+      VK_DYNAMIC_STATE_VIEWPORT,
+      VK_DYNAMIC_STATE_SCISSOR,
+  };
+  VkPipelineDynamicStateCreateInfo dynamic_state = {};
+  dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+  dynamic_state.dynamicStateCount = uint32_t(xe::countof(kDynamicStates));
+  dynamic_state.pDynamicStates = kDynamicStates;
+
+  VkGraphicsPipelineCreateInfo pipeline_create_info = {};
+  pipeline_create_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+  pipeline_create_info.stageCount = uint32_t(xe::countof(stages));
+  pipeline_create_info.pStages = stages;
+  pipeline_create_info.pVertexInputState = &vertex_input_state;
+  pipeline_create_info.pInputAssemblyState = &input_assembly_state;
+  pipeline_create_info.pViewportState = &viewport_state;
+  pipeline_create_info.pRasterizationState = &rasterization_state;
+  pipeline_create_info.pMultisampleState = &multisample_state;
+  pipeline_create_info.pColorBlendState = &color_blend_state;
+  pipeline_create_info.pDynamicState = &dynamic_state;
+  pipeline_create_info.layout = present_prerotate_pipeline_layout_;
+  pipeline_create_info.renderPass = render_pass;
+  pipeline_create_info.subpass = 0;
+  pipeline_create_info.basePipelineHandle = VK_NULL_HANDLE;
+  pipeline_create_info.basePipelineIndex = -1;
+
+  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  const VkResult result = dfn.vkCreateGraphicsPipelines(
+      device, VK_NULL_HANDLE, 1, &pipeline_create_info, nullptr, &pipeline);
+  if (result != VK_SUCCESS) {
+    XELOGE(
+        "VulkanPresenter: Failed to create pre-rotation present pipeline "
+        "(VkResult {})",
+        int32_t(result));
     return VK_NULL_HANDLE;
   }
   return pipeline;

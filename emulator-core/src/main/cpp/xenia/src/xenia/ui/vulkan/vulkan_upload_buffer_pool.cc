@@ -34,7 +34,8 @@ VulkanUploadBufferPool::VulkanUploadBufferPool(
 uint8_t* VulkanUploadBufferPool::Request(uint64_t submission_index, size_t size,
                                          size_t alignment, VkBuffer& buffer_out,
                                          VkDeviceSize& offset_out,
-                                         size_t reserve) {
+                                         size_t reserve,
+                                         VkDeviceAddress* device_address_out) {
   size_t offset;
   const VulkanPage* page =
       static_cast<const VulkanPage*>(GraphicsUploadBufferPool::Request(
@@ -53,6 +54,11 @@ uint8_t* VulkanUploadBufferPool::Request(uint64_t submission_index, size_t size,
   }
   buffer_out = page->buffer_;
   offset_out = VkDeviceSize(offset);
+  if (device_address_out) {
+    *device_address_out = page->device_address_
+                              ? (page->device_address_ + VkDeviceSize(offset))
+                              : 0;
+  }
   return reinterpret_cast<uint8_t*>(page->mapping_) + offset;
 }
 
@@ -124,15 +130,6 @@ VulkanUploadBufferPool::CreatePageImplementation() {
       dfn.vkDestroyBuffer(device, buffer, nullptr);
       return nullptr;
     }
-    // Log whether we're using ReBAR memory for staging buffers.
-    if ((1u << memory_type_) &
-        vulkan_device_->memory_types().device_local_host_visible) {
-      XELOGI("Vulkan upload buffer pool using ReBAR memory (type {})",
-             memory_type_);
-    } else {
-      XELOGI("Vulkan upload buffer pool using system memory (type {})",
-             memory_type_);
-    }
     allocation_size_ = memory_requirements.size;
     if (allocation_size_ > page_size_) {
       // Try to occupy the allocation padding. If that's going to require even
@@ -145,8 +142,8 @@ VulkanUploadBufferPool::CreatePageImplementation() {
         dfn.vkGetBufferMemoryRequirements(device, buffer_expanded,
                                           &memory_requirements_expanded);
         uint32_t memory_type_expanded = util::ChooseHostMemoryType(
-            vulkan_device_->memory_types(), memory_requirements.memoryTypeBits,
-            false);
+            vulkan_device_->memory_types(),
+            memory_requirements_expanded.memoryTypeBits, false);
         if (memory_requirements_expanded.size <= allocation_size_ &&
             memory_type_expanded != UINT32_MAX) {
           page_size_ = size_t(allocation_size_);
@@ -158,6 +155,35 @@ VulkanUploadBufferPool::CreatePageImplementation() {
           dfn.vkDestroyBuffer(device, buffer_expanded, nullptr);
         }
       }
+    }
+    const uint32_t type_bit = uint32_t(1u) << memory_type_;
+    const VulkanDevice::MemoryTypes& mem_types = vulkan_device_->memory_types();
+    const bool is_device_local = (type_bit & mem_types.device_local) != 0;
+    const bool is_coherent = (type_bit & mem_types.host_coherent) != 0;
+    const bool is_cached = (type_bit & mem_types.host_cached) != 0;
+    if (is_device_local && is_coherent && is_cached) {
+      XELOGI(
+          "Vulkan upload buffer pool using "
+          "DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED memory (type "
+          "{}, usage 0x{:X})",
+          memory_type_, uint32_t(usage_));
+    } else if (is_coherent && is_cached) {
+      XELOGI(
+          "Vulkan upload buffer pool using "
+          "HOST_VISIBLE|HOST_COHERENT|HOST_CACHED memory (type {}, usage "
+          "0x{:X})",
+          memory_type_, uint32_t(usage_));
+    } else if (type_bit & mem_types.device_local_host_visible) {
+      XELOGI(
+          "Vulkan upload buffer pool using ReBAR/uncached DEVICE_LOCAL memory "
+          "(type {}, coherent={}, usage 0x{:X})",
+          memory_type_, is_coherent ? 1 : 0, uint32_t(usage_));
+    } else {
+      XELOGI(
+          "Vulkan upload buffer pool using system memory (type {}, "
+          "coherent={}, cached={}, usage 0x{:X})",
+          memory_type_, is_coherent ? 1 : 0, is_cached ? 1 : 0,
+          uint32_t(usage_));
     }
   }
 
@@ -178,6 +204,19 @@ VulkanUploadBufferPool::CreatePageImplementation() {
     memory_dedicated_allocate_info.image = VK_NULL_HANDLE;
     memory_dedicated_allocate_info.buffer = buffer;
   }
+  const bool needs_device_address =
+      (usage_ & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
+  VkMemoryAllocateFlagsInfo memory_allocate_flags_info;
+  if (needs_device_address) {
+    memory_allocate_info_last->pNext = &memory_allocate_flags_info;
+    memory_allocate_info_last = reinterpret_cast<VkMemoryAllocateInfo*>(
+        &memory_allocate_flags_info);
+    memory_allocate_flags_info.sType =
+        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    memory_allocate_flags_info.pNext = nullptr;
+    memory_allocate_flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    memory_allocate_flags_info.deviceMask = 0;
+  }
   VkDeviceMemory memory;
   if (dfn.vkAllocateMemory(device, &memory_allocate_info, nullptr, &memory) !=
       VK_SUCCESS) {
@@ -193,6 +232,20 @@ VulkanUploadBufferPool::CreatePageImplementation() {
     dfn.vkDestroyBuffer(device, buffer, nullptr);
     dfn.vkFreeMemory(device, memory, nullptr);
     return nullptr;
+  }
+
+  VkDeviceAddress device_address = 0;
+  if (needs_device_address) {
+    device_address = util::GetBufferDeviceAddress(vulkan_device_, buffer);
+    if (!device_address) {
+      XELOGE(
+          "Vulkan upload buffer pool failed to obtain buffer device address "
+          "for {} bytes",
+          page_size_);
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      dfn.vkFreeMemory(device, memory, nullptr);
+      return nullptr;
+    }
   }
 
   void* mapping;
@@ -212,7 +265,7 @@ VulkanUploadBufferPool::CreatePageImplementation() {
          uint64_t(allocation_size_));
 
   return new VulkanPage(vulkan_device_, buffer, memory, mapping,
-                        allocation_size_);
+                        allocation_size_, device_address);
 }
 
 void VulkanUploadBufferPool::FlushPageWrites(Page* page, size_t offset,

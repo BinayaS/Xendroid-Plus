@@ -23,11 +23,20 @@ class ControlOptionsTest {
 
     @Test fun aWriteStoresEveryValueAndRoundTrips() {
         val options = ControlOptions(touchCamera = true, gyroCamera = true, gyroAim = GyroAim.WHILE_LB,
-            gyroSensitivity = GyroSensitivity.LOW, unbufferedInput = false, rumble = RumbleIntensity.OFF)
+            gyroSensitivity = GyroSensitivity.LOW, unbufferedInput = false, rumble = RumbleIntensity.OFF,
+            deviceVibratorFallback = false)
         val dto = ControlOptionsDto.of(options)
         assertEquals(options, dto.resolve(ControlOptions()))
         val json = Json { encodeDefaults = true }
         assertEquals(dto, json.decodeFromString(ControlOptionsDto.serializer(), json.encodeToString(ControlOptionsDto.serializer(), dto)))
+    }
+
+    @Test fun legacyJsonWithoutDeviceVibratorFallbackDefaultsToEnabled() {
+        val legacyJson = """{"touchCamera":false,"gyroCamera":false,"gyroAim":"ALWAYS","gyroSensitivity":"NORMAL","unbufferedInput":true,"rumble":"MEDIUM","leftStickOuterDeadzone":0.0,"rightStickOuterDeadzone":0.0}"""
+        val json = Json { ignoreUnknownKeys = true }
+        val dto = json.decodeFromString(ControlOptionsDto.serializer(), legacyJson)
+        assertNull(dto.deviceVibratorFallback)
+        assertTrue(dto.resolve(ControlOptions()).deviceVibratorFallback)
     }
 
     @Test fun unknownNamesOfANewerBuildReadAsTheDefaults() {

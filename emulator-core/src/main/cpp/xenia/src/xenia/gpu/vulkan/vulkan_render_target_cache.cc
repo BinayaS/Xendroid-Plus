@@ -31,6 +31,7 @@
 #include "xenia/emulator.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/shader_storage.h"
 #include "xenia/gpu/spirv_builder.h"
@@ -38,6 +39,7 @@
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/texture_cache.h"
 #include "xenia/gpu/texture_info.h"
+#include "xenia/gpu/vulkan/d24s8_precision_probe.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/rt_height_policy.h"
 #include "xenia/gpu/vulkan/spirv_single_sample_patch.h"
@@ -355,6 +357,15 @@ DEFINE_bool(
     "driver supports it. Disable to force the float32 depth emulation path "
     "(what drivers without unorm24 support, like Adreno proprietary, always "
     "use) for debugging.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_depth_unorm24_probe, true,
+    "Startup probe verifying 24-bit UNORM bit-exactness of "
+    "VK_FORMAT_D24_UNORM_S8_UINT via shader-less Vulkan 1.0 depth clears and "
+    "readback. Automatically falls back to VK_FORMAT_D32_SFLOAT_S8_UINT if "
+    "the driver loses depth precision. Boot property override: "
+    "debug.xendroid.depth_unorm24_probe ('0'|'1').",
     "Vulkan");
 
 DEFINE_bool(
@@ -1337,6 +1348,52 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   depth_unorm24_vulkan_format_supported_ =
       (depth_unorm24_properties.optimalTilingFeatures &
        kUsedDepthFormatFeatures) == kUsedDepthFormatFeatures;
+  bool depth_unorm24_probe_enabled = cvars::vulkan_depth_unorm24_probe;
+#if defined(__ANDROID__)
+  {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.depth_unorm24_probe", prop) > 0) {
+      ParseBinaryDebugProperty(prop, depth_unorm24_probe_enabled);
+    }
+  }
+#endif
+  if (depth_unorm24_vulkan_format_supported_ && depth_unorm24_probe_enabled) {
+    if ((depth_unorm24_properties.optimalTilingFeatures &
+         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) == 0) {
+      depth_unorm24_vulkan_format_supported_ = false;
+      XELOGW(
+          "VulkanRenderTargetCache: D24_UNORM_S8_UINT lacks "
+          "VK_FORMAT_FEATURE_TRANSFER_SRC_BIT required for precision probe; "
+          "falling back to VK_FORMAT_D32_SFLOAT_S8_UINT");
+    } else {
+      D24S8PrecisionProbeResult probe_result{};
+      if (RunD24S8PrecisionProbe(vulkan_device, &probe_result)) {
+        XELOGI(
+            "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe PASS "
+            "({}/{} exact 24-bit UNORM values)",
+            kD24S8ProbeValueCount, kD24S8ProbeValueCount);
+      } else {
+        depth_unorm24_vulkan_format_supported_ = false;
+        if (probe_result.is_precision_mismatch()) {
+          const double ulp_err = D24S8ProbeMismatchUlpDelta(
+              probe_result.expected_word, probe_result.actual_word);
+          XELOGW(
+              "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe "
+              "FAILED (first mismatch index={} expected=0x{:06X} "
+              "actual=0x{:06X} ulp_err={:+.6f}); falling back to "
+              "VK_FORMAT_D32_SFLOAT_S8_UINT",
+              probe_result.first_mismatch_index, probe_result.expected_word,
+              probe_result.actual_word, ulp_err);
+        } else {
+          XELOGW(
+              "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe "
+              "aborted by Vulkan API error (stage={}); falling back to "
+              "VK_FORMAT_D32_SFLOAT_S8_UINT",
+              probe_result.error_stage ? probe_result.error_stage : "unknown");
+        }
+      }
+    }
+  }
   XELOGGPU(
       "VulkanRenderTargetCache: D24_UNORM_S8_UINT {} - guest 24-bit depth "
       "will use the {} path",
@@ -2349,6 +2406,7 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
                                          edram_snapshot_restore_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                          edram_snapshot_restore_buffer_memory_);
+  edram_snapshot_restore_buffer_memory_type_ = UINT32_MAX;
   EndEdramSnapshotReadback();
 
   descriptor_set_pool_sampled_image_x2_.reset();
@@ -3519,7 +3577,8 @@ bool VulkanRenderTargetCache::TryDirectHostResolveCopy(
     draw_util::ResolveCopyShaderIndex copy_shader, uint32_t dump_base,
     uint32_t dump_row_length_used, uint32_t dump_rows, uint32_t dump_pitch,
     VulkanSharedMemory& shared_memory, VulkanTextureCache& texture_cache,
-    uint32_t& written_address_out, uint32_t& written_length_out) {
+    uint32_t& written_address_out, uint32_t& written_length_out,
+    bool* written_scaled_out) {
   if (GetPath() != Path::kHostRenderTargets ||
       !direct_host_resolve_constants_pool_) {
     return false;
@@ -4510,6 +4569,9 @@ bool VulkanRenderTargetCache::TryDirectHostResolveCopy(
 
   written_address_out = resolve_info.copy_dest_extent_start;
   written_length_out = resolve_info.copy_dest_extent_length;
+  if (written_scaled_out) {
+    *written_scaled_out = scaled_buffer_ready;
+  }
   return true;
 }
 
@@ -4521,6 +4583,9 @@ bool VulkanRenderTargetCache::Resolve(
   SCOPE_profile_cpu_f("gpu");
   written_address_out = 0;
   written_length_out = 0;
+  if (copy_dest_info_out) {
+    *copy_dest_info_out = {};
+  }
   if (written_scaled_out) {
     *written_scaled_out = false;
   }
@@ -4736,12 +4801,14 @@ bool VulkanRenderTargetCache::Resolve(
           }
         }
       }
+      bool direct_host_scaled = false;
       if (!copied && cvars::vulkan_direct_host_resolve &&
           copy_shader != draw_util::ResolveCopyShaderIndex::kUnknown) {
         copied = TryDirectHostResolveCopy(
             resolve_info, copy_shader_constants, copy_shader, dump_base,
             dump_row_length_used, dump_rows, dump_pitch, shared_memory,
-            texture_cache, written_address_out, written_length_out);
+            texture_cache, written_address_out, written_length_out,
+            &direct_host_scaled);
         direct_host_used = copied;
         // vulkan_resolve_dest_diag: what a resolve the direct path refused
         // looks like (once per resolve kind), to tell which condition failed.
@@ -4768,6 +4835,14 @@ bool VulkanRenderTargetCache::Resolve(
               uint32_t(
                   resolve_info.copy_dest_coordinate_info.copy_sample_select),
               uint32_t(copy_shader), dump_row_length_used, dump_rows);
+        }
+      }
+      if (copied) {
+        if (copy_dest_info_out) {
+          *copy_dest_info_out = resolve_info.copy_dest_info;
+        }
+        if (written_scaled_out) {
+          *written_scaled_out = direct_host_scaled;
         }
       }
       if (!copied || cvars::vulkan_in_pass_resolve_debug_dump) {
@@ -5458,6 +5533,44 @@ bool VulkanRenderTargetCache::Update(
 
   switch (GetPath()) {
     case Path::kHostRenderTargets: {
+      // DXVK 815ca35f8: for rasterizer-discard / memexport-only draws on the
+      // host render target path, skip binding color/depth attachments and
+      // enter a zero-attachment render pass (opt-in via
+      // vulkan_rasterizer_discard_minimal_pass).
+      if (wave7_spirv::ShouldUseRasterizerDiscardMinimalPass(
+              cvars::vulkan_rasterizer_discard_minimal_pass,
+              is_rasterization_done, true)) {
+        VkRenderPass render_pass =
+            last_update_render_pass_key_ == render_pass_key
+                ? last_update_render_pass_
+                : VK_NULL_HANDLE;
+        const Framebuffer* framebuffer = last_update_framebuffer_;
+        if (render_pass == VK_NULL_HANDLE) {
+          render_pass = GetHostRenderTargetsRenderPass(render_pass_key);
+          if (render_pass == VK_NULL_HANDLE) {
+            return false;
+          }
+          framebuffer = nullptr;
+        }
+        if (framebuffer && last_update_framebuffer_pitch_tiles_at_32bpp_ != 0) {
+          framebuffer = nullptr;
+        }
+        if (!framebuffer) {
+          framebuffer = GetHostRenderTargetsFramebuffer(render_pass_key, 0,
+                                                        nullptr);
+          if (!framebuffer) {
+            return false;
+          }
+        }
+        last_update_render_pass_key_ = render_pass_key;
+        last_update_render_pass_ = render_pass;
+        last_update_framebuffer_pitch_tiles_at_32bpp_ = 0;
+        std::memset(last_update_framebuffer_attachments_, 0,
+                    sizeof(last_update_framebuffer_attachments_));
+        last_update_framebuffer_ = framebuffer;
+        return true;
+      }
+
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
 
@@ -9825,23 +9938,25 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
                 spv::OpBitcast, type_int,
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
-                    builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(
-                                            dest_tile_width_samples >>
-                                            uint32_t(key.source_msaa_samples >=
-                                                     xenos::MsaaSamples::k4X)),
-                                        host_depth_source_tile_index_x),
+                    builder.createBinOp(
+                        spv::OpIMul, type_uint,
+                        builder.makeUintConstant(
+                            dest_tile_width_samples >>
+                            uint32_t(key.host_depth_source_msaa_samples >=
+                                     xenos::MsaaSamples::k4X)),
+                        host_depth_source_tile_index_x),
                     host_depth_source_tile_pixel_x));
             spv::Id host_depth_source_pixel_y_int = builder.createUnaryOp(
                 spv::OpBitcast, type_int,
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
-                    builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(
-                                            dest_tile_height_samples >>
-                                            uint32_t(key.source_msaa_samples >=
-                                                     xenos::MsaaSamples::k2X)),
-                                        host_depth_source_tile_index_y),
+                    builder.createBinOp(
+                        spv::OpIMul, type_uint,
+                        builder.makeUintConstant(
+                            dest_tile_height_samples >>
+                            uint32_t(key.host_depth_source_msaa_samples >=
+                                     xenos::MsaaSamples::k2X)),
+                        host_depth_source_tile_index_y),
                     host_depth_source_tile_pixel_y));
             // Load the host depth source.
             spv::Builder::TextureParameters
@@ -9993,22 +10108,50 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
           spv::Id guest_depth32 = spv::NoResult;
           switch (dest_depth_format) {
             case xenos::DepthRenderTargetFormat::kD24S8: {
-              // Multiplying by 1.0 / 0xFFFFFF produces an incorrect result (for
-              // 0xC00000, for instance - which is 2_10_10_10 clear to 0001) -
-              // rescale from 0...0xFFFFFF to 0...0x1000000 doing what true
-              // float division followed by multiplication does (on x86-64 MSVC
-              // with default SSE rounding) - values starting from 0x800000
-              // become bigger by 1; then accurately bias the result's exponent.
-              guest_depth32 = builder.createBinOp(
-                  spv::OpFMul, type_float,
-                  builder.createUnaryOp(
-                      spv::OpConvertUToF, type_float,
-                      builder.createBinOp(
-                          spv::OpIAdd, type_uint, guest_depth24,
-                          builder.createBinOp(spv::OpShiftRightLogical,
-                                              type_uint, guest_depth24,
-                                              builder.makeUintConstant(23)))),
-                  builder.makeFloatConstant(1.0f / float(1 << 24)));
+              if (!depth_unorm24_vulkan_format_supported()) {
+                // Backing format is VK_FORMAT_D32_SFLOAT_S8_UINT: Mesa NIR's
+                // nir_opt_algebraic folds OpFDiv(d, float(0xFFFFFF)) into
+                // OpFMul(d, 1.0f / float(0xFFFFFF)), rounding 5,242,879 odd
+                // values in [0x600001, 0xFFFFFE] up by +1 under
+                // RoundEven(h * 0xFFFFFF) (Fable II y < 144 dithered seam).
+                // Use an exact power-of-2 two-term split with NoContraction on
+                // both products and the sum so neither fdiv folding nor
+                // algebraic reassociation can occur (bit-exact across all
+                // 16,777,216 values in both hi + lo and FMA modes).
+                const spv::Id guest_depth_float = builder.createUnaryOp(
+                    spv::OpConvertUToF, type_float, guest_depth24);
+                const spv::Id hi = builder.createBinOp(
+                    spv::OpFMul, type_float, guest_depth_float,
+                    builder.makeFloatConstant(1.0f / 16777216.0f));
+                const spv::Id lo = builder.createBinOp(
+                    spv::OpFMul, type_float, guest_depth_float,
+                    builder.makeFloatConstant(1.0f /
+                                              (16777216.0f * 16777215.0f)));
+                builder.addDecoration(hi, spv::DecorationNoContraction);
+                builder.addDecoration(lo, spv::DecorationNoContraction);
+                guest_depth32 =
+                    builder.createBinOp(spv::OpFAdd, type_float, hi, lo);
+                builder.addDecoration(guest_depth32,
+                                      spv::DecorationNoContraction);
+              } else {
+                // Multiplying by 1.0 / 0xFFFFFF produces an incorrect result
+                // (for 0xC00000, for instance - which is 2_10_10_10 clear to
+                // 0001) - rescale from 0...0xFFFFFF to 0...0x1000000 doing what
+                // true float division followed by multiplication does (on
+                // x86-64 MSVC with default SSE rounding) - values starting from
+                // 0x800000 become bigger by 1; then accurately bias the
+                // result's exponent.
+                guest_depth32 = builder.createBinOp(
+                    spv::OpFMul, type_float,
+                    builder.createUnaryOp(
+                        spv::OpConvertUToF, type_float,
+                        builder.createBinOp(
+                            spv::OpIAdd, type_uint, guest_depth24,
+                            builder.createBinOp(spv::OpShiftRightLogical,
+                                                type_uint, guest_depth24,
+                                                builder.makeUintConstant(23)))),
+                    builder.makeFloatConstant(1.0f / float(1 << 24)));
+              }
             } break;
             case xenos::DepthRenderTargetFormat::kD24FS8: {
               guest_depth32 = SpirvShaderTranslator::Depth20e4To32(
@@ -12424,8 +12567,11 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
   return pipeline;
 }
 
-void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
+void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot, bool* ok_out) {
   DiscardAllDeferredResolveClears();
+  if (ok_out) {
+    *ok_out = false;
+  }
   if (IsDrawResolutionScaled()) {
     // Scaled EDRAM has no 1:1 mapping to a guest snapshot.
     return;
@@ -12442,7 +12588,8 @@ void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             ui::vulkan::util::MemoryPurpose::kUpload,
             edram_snapshot_restore_buffer_,
-            edram_snapshot_restore_buffer_memory_)) {
+            edram_snapshot_restore_buffer_memory_,
+            &edram_snapshot_restore_buffer_memory_type_)) {
       XELOGE(
           "VulkanRenderTargetCache: Failed to create the EDRAM snapshot "
           "restore buffer");
@@ -12498,6 +12645,9 @@ void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
           }
         }
       }
+      ui::vulkan::util::FlushMappedMemoryRange(
+          vulkan_device, edram_snapshot_restore_buffer_memory_,
+          edram_snapshot_restore_buffer_memory_type_);
       dfn.vkUnmapMemory(device, edram_snapshot_restore_buffer_memory_);
 
       command_processor_.PushImageMemoryBarrier(
@@ -12536,6 +12686,9 @@ void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
 
     case Path::kPixelShaderInterlock: {
       std::memcpy(upload_mapping, snapshot, xenos::kEdramSizeBytes);
+      ui::vulkan::util::FlushMappedMemoryRange(
+          vulkan_device, edram_snapshot_restore_buffer_memory_,
+          edram_snapshot_restore_buffer_memory_type_);
       dfn.vkUnmapMemory(device, edram_snapshot_restore_buffer_memory_);
       UseEdramBuffer(EdramBufferUsage::kTransferWrite);
       command_processor_.SubmitBarriers(true);
@@ -12550,7 +12703,26 @@ void VulkanRenderTargetCache::RestoreEdramSnapshot(const void* snapshot) {
     default:
       dfn.vkUnmapMemory(device, edram_snapshot_restore_buffer_memory_);
       assert_unhandled_case(GetPath());
+      return;
   }
+  if (ok_out) {
+    *ok_out = true;
+  }
+}
+
+bool VulkanRenderTargetCache::BeginCheckpointEdramReadback() {
+  if (IsDrawResolutionScaled()) {
+    return false;
+  }
+  if (GetPath() == Path::kHostRenderTargets) {
+    bool dump_complete = true;
+    DumpRenderTargets(0, xenos::kEdramTileCount, 1, xenos::kEdramTileCount,
+                      false, &dump_complete);
+    if (!dump_complete) {
+      return false;
+    }
+  }
+  return BeginEdramSnapshotReadback();
 }
 
 void VulkanRenderTargetCache::DumpAllRenderTargetsToEdram() {
@@ -12632,14 +12804,19 @@ void VulkanRenderTargetCache::EndEdramSnapshotReadback() {
                                          edram_snapshot_download_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(
       dfn.vkFreeMemory, device, edram_snapshot_download_buffer_memory_);
+  edram_snapshot_download_buffer_memory_type_ = UINT32_MAX;
 }
 
 void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
                                                 uint32_t dump_row_length_used,
                                                 uint32_t dump_rows,
                                                 uint32_t dump_pitch,
-                                                bool native_layout) {
+                                                bool native_layout,
+                                                bool* complete_out) {
   assert_true(GetPath() == Path::kHostRenderTargets);
+  if (complete_out) {
+    *complete_out = true;
+  }
 
   FlushAllDeferredResolveClears();
 
@@ -12651,6 +12828,8 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
 
   command_processor_.PushDebugMarker(
       "DumpRenderTargets (EDRAM Write): base tile %u", dump_base);
+
+  bool complete = true;
 
   // Ensure dumped render targets cover all rows read by their dispatches.
   for (ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
@@ -12692,6 +12871,7 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
             "omitting rectangle from EDRAM dump",
             rt_key.GetDebugName(), needed_guest_height);
         rectangle.render_target = nullptr;
+        complete = false;
       }
     }
   }
@@ -12703,6 +12883,9 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
       dump_rectangles_.end());
   if (dump_rectangles_.empty()) {
     command_processor_.PopDebugMarker();
+    if (complete_out) {
+      *complete_out = complete;
+    }
     return;
   }
 
@@ -12772,6 +12955,7 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
     DumpPipelineKey pipeline_key = invocation.pipeline_key;
     VkPipeline pipeline = GetDumpPipeline(pipeline_key);
     if (!pipeline) {
+      complete = false;
       continue;
     }
     command_processor_.BindExternalComputePipeline(pipeline);
@@ -12853,6 +13037,9 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
   }
 
   command_processor_.PopDebugMarker();
+  if (complete_out) {
+    *complete_out = complete;
+  }
 }
 
 }  // namespace vulkan

@@ -25,7 +25,8 @@ class VulkanUploadBufferPool : public GraphicsUploadBufferPool {
 
   uint8_t* Request(uint64_t submission_index, size_t size, size_t alignment,
                    VkBuffer& buffer_out, VkDeviceSize& offset_out,
-                   size_t reserve = 0);
+                   size_t reserve = 0,
+                   VkDeviceAddress* device_address_out = nullptr);
   uint8_t* RequestPartial(uint64_t submission_index, size_t size,
                           size_t alignment, VkBuffer& buffer_out,
                           VkDeviceSize& offset_out, VkDeviceSize& size_out);
@@ -39,18 +40,21 @@ class VulkanUploadBufferPool : public GraphicsUploadBufferPool {
   struct VulkanPage : public Page {
     // Takes ownership of the buffer and its memory and mapping.
     VulkanPage(const VulkanDevice* vulkan_device, VkBuffer buffer,
-               VkDeviceMemory memory, void* mapping, VkDeviceSize mapping_size)
+               VkDeviceMemory memory, void* mapping, VkDeviceSize mapping_size,
+               VkDeviceAddress device_address = 0)
         : vulkan_device_(vulkan_device),
           buffer_(buffer),
           memory_(memory),
           mapping_(mapping),
-          mapping_size_(mapping_size) {}
+          mapping_size_(mapping_size),
+          device_address_(device_address) {}
     ~VulkanPage() override;
     const VulkanDevice* vulkan_device_;
     VkBuffer buffer_;
     VkDeviceMemory memory_;
     void* mapping_;
     VkDeviceSize mapping_size_;
+    VkDeviceAddress device_address_;
   };
 
   const VulkanDevice* vulkan_device_;

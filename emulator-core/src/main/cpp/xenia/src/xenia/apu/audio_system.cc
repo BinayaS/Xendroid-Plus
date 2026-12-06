@@ -503,13 +503,23 @@ void AudioSystem::WorkerThreadMain() {
       }
     }
 
-    // Test the pause flag on every iteration, not just after a wait on
+    // Test the pause state on every iteration, not just after a wait on
     // pending_work_event_ returns. When the worker is running behind, the
     // pacing wait below is skipped entirely, so a worker that only noticed a
     // pause through that wait would never acknowledge one and Pause() would
-    // block on pause_fence_ forever.
-    if (paused_) {
-      pause_fence_.Signal();
+    // time out on pause_fence_.
+    if (!worker_running_.load(std::memory_order_acquire)) {
+      break;
+    }
+    const auto pause_action = pause_state_.WorkerTryEnterPause();
+    if (pause_action != AudioWorkerPauseAction::kDoNotPause) {
+      if (pause_action == AudioWorkerPauseAction::kParkAndSignalFence) {
+        pause_fence_.Signal();
+      }
+      {
+        std::lock_guard<std::mutex> park_lock(worker_park_mutex_);
+      }
+      worker_park_cv_.notify_all();
       xe::threading::Wait(resume_event_.get(), false);
       // The deadlines the pause skipped are not lateness: start them over, as
       // for a new client.
@@ -565,6 +575,10 @@ void AudioSystem::WorkerThreadMain() {
       }
     }
     pump_stats.late_us_max = std::max(pump_stats.late_us_max, pump_late_us);
+
+    if (is_paused() || !worker_running_.load(std::memory_order_acquire)) {
+      continue;
+    }
 
     // Submit only if the host has a free output slot; otherwise drop (the host
     // queue is full, so it is already well buffered).
@@ -728,7 +742,7 @@ void AudioSystem::WorkerThreadMain() {
       if (driver && driver->ReportsQueuedFrameCount()) {
         driver->SetTargetQueueDepth(topup_below);
       }
-      if (submitted && cvars::apu_pump_topup && driver && !paused_ &&
+      if (submitted && cvars::apu_pump_topup && driver && !is_paused() &&
           worker_running_ && depth < topup_below &&
           xe::threading::Wait(client_semaphores_[client_index].get(), false,
                               std::chrono::milliseconds(0)) ==
@@ -739,7 +753,7 @@ void AudioSystem::WorkerThreadMain() {
                 driver->ReportsQueuedFrameCount(),
                 driver->GetQueuedFrameCount(), topup_below, exec_us + topup_us,
                 kAudioPumpInterval) &&
-            !paused_ && worker_running_ &&
+            !is_paused() && worker_running_ &&
             xe::threading::Wait(client_semaphores_[client_index].get(), false,
                                 std::chrono::milliseconds(0)) ==
                 xe::threading::WaitResult::kSuccess) {
@@ -751,7 +765,11 @@ void AudioSystem::WorkerThreadMain() {
   }
   XELOGW("AudioWorker: loop EXITED (worker_running_={})",
          worker_running_.load());
-  worker_running_ = false;
+  worker_running_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> park_lock(worker_park_mutex_);
+  }
+  worker_park_cv_.notify_all();
 
   // TODO(benvanik): call module API to kill?
 }
@@ -773,7 +791,7 @@ void AudioSystem::StopWorker() {
   worker_running_ = false;
   pending_work_event_->Set();
   // A worker parked on resume_event_ never sees worker_running_ go false.
-  if (paused_) {
+  if (is_paused()) {
     Resume();
   }
   if (worker_thread_) {
@@ -993,44 +1011,115 @@ void AudioSystem::UnregisterClient(size_t index) {
   assert_true(wait_result == xe::threading::WaitResult::kTimeout);
 }
 
+bool AudioSystem::WaitForWorkerParkedForCheckpoint(
+    std::chrono::milliseconds timeout) {
+  if (pause_state_.CanSerializeSafely(
+          worker_running_.load(std::memory_order_acquire))) {
+    return true;
+  }
+  if (pending_work_event_) {
+    pending_work_event_->Set();
+  }
+  std::unique_lock<std::mutex> park_lock(worker_park_mutex_);
+  return worker_park_cv_.wait_for(park_lock, timeout, [this]() {
+    return pause_state_.CanSerializeSafely(
+        worker_running_.load(std::memory_order_acquire));
+  });
+}
+
 bool AudioSystem::Save(ByteStream* stream) {
+  // Never serialize clients_ or xma_decoder_ while Audio Worker is still
+  // running concurrently (e.g. Pause() hit the 500 ms kTimedOutPause cap).
+  if (!WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(1000))) {
+    XELOGE(
+        "AudioSystem::Save: aborting because audio worker is still active "
+        "(pause_state={})",
+        static_cast<int>(pause_state_.state()));
+    return false;
+  }
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  if (!pause_state_.CanSerializeSafely(
+          worker_running_.load(std::memory_order_acquire))) {
+    XELOGE(
+        "AudioSystem::Save: audio worker left parked state concurrently "
+        "(pause_state={})",
+        static_cast<int>(pause_state_.state()));
+    return false;
+  }
+
   stream->Write(kAudioSaveSignature);
 
-  // Count the number of used clients first.
-  // Any gaps should be handled gracefully.
-  uint32_t used_clients = 0;
-  for (int i = 0; i < kMaximumClientCount; i++) {
-    if (clients_[i].in_use) {
-      used_clients++;
+  {
+    std::lock_guard<std::mutex> clients_lock(clients_mutex_);
+    // Count the number of used clients first.
+    // Any gaps should be handled gracefully.
+    uint32_t used_clients = 0;
+    for (size_t i = 0; i < kMaximumClientCount; i++) {
+      if (clients_[i].in_use) {
+        used_clients++;
+      }
+    }
+
+    stream->Write(used_clients);
+    for (uint32_t i = 0; i < kMaximumClientCount; i++) {
+      auto& client = clients_[i];
+      if (!client.in_use) {
+        continue;
+      }
+
+      stream->Write(i);
+      stream->Write(client.callback);
+      stream->Write(client.callback_arg);
+      stream->Write(client.wrapped_callback_arg);
     }
   }
 
-  stream->Write(used_clients);
-  for (uint32_t i = 0; i < kMaximumClientCount; i++) {
-    auto& client = clients_[i];
-    if (!client.in_use) {
-      continue;
+  if (xma_decoder_) {
+    if (!xma_decoder_->Save(stream)) {
+      return false;
     }
-
-    stream->Write(i);
-    stream->Write(client.callback);
-    stream->Write(client.callback_arg);
-    stream->Write(client.wrapped_callback_arg);
   }
-
-  return true;
+  return stream->ok();
 }
 
 bool AudioSystem::Restore(ByteStream* stream) {
-  if (stream->Read<uint32_t>() != kAudioSaveSignature) {
+  if (!WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(500))) {
+    XELOGE(
+        "AudioSystem::Restore: aborting because audio worker is still active "
+        "(pause_state={})",
+        static_cast<int>(pause_state_.state()));
+    return false;
+  }
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  if (!pause_state_.CanSerializeSafely(
+          worker_running_.load(std::memory_order_acquire))) {
+    XELOGE(
+        "AudioSystem::Restore: audio worker left parked state concurrently "
+        "(pause_state={})",
+        static_cast<int>(pause_state_.state()));
+    return false;
+  }
+
+  if (stream->Read<uint32_t>() != kAudioSaveSignature || stream->has_error()) {
     XELOGE("AudioSystem::Restore - Invalid magic value!");
     return false;
   }
 
-  uint32_t num_clients = stream->Read<uint32_t>();
+  const uint32_t num_clients = stream->Read<uint32_t>();
+  if (stream->has_error() || num_clients > kMaximumClientCount) {
+    XELOGE("AudioSystem::Restore - invalid client count {}", num_clients);
+    return false;
+  }
+
+  for (size_t i = 0; i < kMaximumClientCount; ++i) {
+    if (clients_[i].in_use) {
+      UnregisterClient(i);
+    }
+  }
+
   for (uint32_t i = 0; i < num_clients; i++) {
     auto id = stream->Read<uint32_t>();
-    if (id >= kMaximumClientCount) {
+    if (stream->has_error() || id >= kMaximumClientCount) {
       XELOGE("AudioSystem::Restore - client index {} out of range", id);
       return false;
     }
@@ -1045,6 +1134,10 @@ bool AudioSystem::Restore(ByteStream* stream) {
     client.callback = stream->Read<uint32_t>();
     client.callback_arg = stream->Read<uint32_t>();
     client.wrapped_callback_arg = stream->Read<uint32_t>();
+    if (stream->has_error()) {
+      XELOGE("AudioSystem::Restore - truncated client record {}", id);
+      return false;
+    }
 
     client.next_pump_us = 0;
     client.last_frame_silent = true;
@@ -1076,21 +1169,76 @@ bool AudioSystem::Restore(ByteStream* stream) {
     client.driver = driver;
   }
 
-  return true;
+  if (xma_decoder_) {
+    if (!xma_decoder_->Restore(stream)) {
+      return false;
+    }
+  }
+
+  return stream->ok();
+}
+
+void AudioSystem::RebindHostThreadHandle(kernel::KernelState* kernel_state) {
+  if (kernel_state && worker_thread_) {
+    kernel_state->RebindHostThreadHandle(worker_thread_.get());
+  }
+  if (xma_decoder_) {
+    xma_decoder_->RebindHostThreadHandle(kernel_state);
+  }
 }
 
 void AudioSystem::Pause() {
-  if (paused_) {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  if (!PauseClientWorkerLocked()) {
     return;
   }
-  paused_ = true;
+  PauseXmaDecoderLocked();
+}
 
-  // Kind of a hack, but it works.
-  pending_work_event_->Set();
-  pause_fence_.Wait();
+void AudioSystem::PauseClientWorker() {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  PauseClientWorkerLocked();
+}
 
-  // Only once the worker is parked: a running sink drains a queue nothing is
-  // refilling, which reads as a starving producer.
+void AudioSystem::PauseXmaDecoder() {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  PauseXmaDecoderLocked();
+}
+
+bool AudioSystem::PauseClientWorkerLocked() {
+  if (!pause_state_.BeginPause()) {
+    return false;
+  }
+
+  constexpr auto kPauseTimeout = AudioPauseStateMachine::kDefaultPauseTimeout;
+  const bool worker_active = worker_running_.load(std::memory_order_acquire);
+  bool worker_acknowledged = false;
+  if (worker_active) {
+    // Wake the worker if it is idle or pacing so it reaches the pause
+    // checkpoint promptly.
+    pending_work_event_->Set();
+    worker_acknowledged = pause_fence_.WaitFor(kPauseTimeout);
+  }
+  if (!worker_acknowledged) {
+    const auto outcome = pause_state_.OnPauseWaitTimeout();
+    if (outcome == AudioPauseTimeoutOutcome::kWorkerJustPaused) {
+      // Worker transitioned kPausing -> kPaused right as WaitFor() expired
+      // and is immediately calling pause_fence_.Signal(); consume it so the
+      // fence stays clean for subsequent pause cycles.
+      pause_fence_.Wait();
+    } else if (outcome == AudioPauseTimeoutOutcome::kTimedOut &&
+               worker_active) {
+      XELOGW(
+          "AudioSystem::Pause: audio worker did not acknowledge pause within "
+          "{} ms (likely blocked in guest audio callback); pausing audio "
+          "drivers anyway",
+          kPauseTimeout.count());
+    }
+  }
+
+  // Pause audio output drivers even after a worker acknowledgement timeout
+  // so Emulator::Pause() can still quiesce GPU and guest CPUs without
+  // blocking xe_lifecycle indefinitely.
   {
     std::lock_guard<std::mutex> clients_lock(clients_mutex_);
     for (size_t i = 0; i < kMaximumClientCount; ++i) {
@@ -1099,15 +1247,42 @@ void AudioSystem::Pause() {
       }
     }
   }
+  return true;
+}
 
-  xma_decoder_->Pause();
+void AudioSystem::PauseXmaDecoderLocked() {
+  if (xma_decoder_) {
+    xma_decoder_->Pause();
+  }
 }
 
 void AudioSystem::Resume() {
-  if (!paused_) {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  ResumeXmaDecoderLocked();
+  ResumeClientWorkerLocked();
+}
+
+void AudioSystem::ResumeXmaDecoder() {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  ResumeXmaDecoderLocked();
+}
+
+void AudioSystem::ResumeClientWorker() {
+  std::lock_guard<std::mutex> pause_lock(pause_mutex_);
+  ResumeClientWorkerLocked();
+}
+
+void AudioSystem::ResumeXmaDecoderLocked() {
+  if (xma_decoder_) {
+    xma_decoder_->Resume();
+  }
+}
+
+void AudioSystem::ResumeClientWorkerLocked() {
+  const auto action = pause_state_.BeginResume();
+  if (action == AudioResumeAction::kAlreadyRunning) {
     return;
   }
-  paused_ = false;
 
   {
     std::lock_guard<std::mutex> clients_lock(clients_mutex_);
@@ -1118,9 +1293,9 @@ void AudioSystem::Resume() {
     }
   }
 
-  resume_event_->Set();
-
-  xma_decoder_->Resume();
+  if (action == AudioResumeAction::kResumeAndWakeWorker) {
+    resume_event_->Set();
+  }
 }
 
 }  // namespace apu

@@ -29,6 +29,7 @@
     <string name="xd_ctl_slot_free">Free</string>
     <string name="xd_ctl_slot_other">Another controller or a phone</string>
     <string name="xd_ctl_slot_rumble">vibration %1$s</string>
+    <string name="xd_ctl_slot_rumble_device">vibration %1$s (device)</string>
     <string name="xd_ctl_slot_no_motor">no vibration motor</string>
     <string name="xd_ctl_touch_p1_hide">The touch controls are P1\'s and step aside while a physical controller plays as P1.</string>
     <string name="xd_ctl_touch_p1_keep">The touch controls are P1\'s and stay on the screen even with a physical controller.</string>
@@ -87,6 +88,8 @@
     <string name="xd_mo_rumble_group">Vibration</string>
     <string name="xd_mo_rumble">Controller vibration</string>
     <string name="xd_mo_rumble_desc">How strong the vibration is on controllers without their own; each controller can have its own. Whether games vibrate at all is the core setting below, under Physical controllers.</string>
+    <string name="xd_mo_device_rumble_fallback">Device vibration fallback (P1)</string>
+    <string name="xd_mo_device_rumble_fallback_desc">Use this device\'s vibration motor for Player 1 when the controller has no motor of its own (useful on handhelds like Odin). Never used for P2–P4.</string>
     <string name="xd_mo_gyro_group">The phone\'s gyroscope</string>
     <string name="xd_mo_gyro_camera">Gyro camera</string>
     <string name="xd_mo_gyro_camera_desc">Turning the phone turns the camera.</string>

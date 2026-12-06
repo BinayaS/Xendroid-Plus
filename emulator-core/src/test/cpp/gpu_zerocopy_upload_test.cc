@@ -458,9 +458,11 @@ void TestSourceContracts(const fs::path& cpp_root) {
   const std::string shmem_h = ReadSourceText(gpu_dir / "shared_memory.h");
   const std::string shmem_cc = ReadSourceText(gpu_dir / "shared_memory.cc");
   ZC_CHECK(shmem_h.find("class SubpageTracker") != std::string::npos);
-  ZC_CHECK(shmem_h.find("__atomic_load_n(&valid_mask_") != std::string::npos);
-  ZC_CHECK(shmem_h.find("__atomic_load_n(&gpu_written_mask_") !=
+  ZC_CHECK(shmem_h.find("std::unique_ptr<std::atomic<uint32_t>[]> page_state_;") !=
            std::string::npos);
+  ZC_CHECK(shmem_h.find("std::unique_ptr<std::atomic<uint64_t>[]> upload_hash_;") !=
+           std::string::npos);
+  ZC_CHECK(shmem_h.find("__atomic_load_n(&valid_mask_") == std::string::npos);
   ZC_CHECK(shmem_h.find("FilterBlockMaskWithAnyValidSubpage") !=
            std::string::npos);
   ZC_CHECK(shmem_h.find("VerifyAndInvalidateHostPageSubpages") !=

@@ -1,5 +1,12 @@
 add_library(xenia-gpu-vulkan STATIC)
 xe_platform_sources(xenia-gpu-vulkan ${CMAKE_CURRENT_SOURCE_DIR})
+get_target_property(_xenia_gpu_vulkan_sources xenia-gpu-vulkan SOURCES)
+if(NOT "${CMAKE_CURRENT_SOURCE_DIR}/d24s8_precision_probe.cc" IN_LIST _xenia_gpu_vulkan_sources)
+  target_sources(xenia-gpu-vulkan PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/d24s8_precision_probe.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/d24s8_precision_probe.cc"
+  )
+endif()
 # XenDroid (Android): edge's shader pipeline builds via the host tool xenia-shader-cc
 # (and slangc for .slang sources), which can't run in the arm64 NDK cross-build.
 # Skip shader regeneration on Android and consume the committed SPIR-V bytecode headers

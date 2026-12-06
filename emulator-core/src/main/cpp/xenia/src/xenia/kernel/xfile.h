@@ -143,13 +143,23 @@ class XFile : public XObject {
         bool alertable, bool buffered);
   ~XFile() override;
 
-  vfs::Device* device() const { return file_->entry()->device(); }
-  vfs::Entry* entry() const { return file_->entry(); }
+  vfs::Device* device() const {
+    return (file_ && file_->entry()) ? file_->entry()->device() : nullptr;
+  }
+  vfs::Entry* entry() const { return file_ ? file_->entry() : nullptr; }
   vfs::File* file() const { return file_; }
-  uint32_t file_access() const { return file_->file_access(); }
+  bool is_detached() const { return file_ == nullptr; }
+  uint32_t file_access() const {
+    return file_ ? file_->file_access() : saved_access_;
+  }
 
-  const std::string& path() const { return file_->entry()->path(); }
-  const std::string& name() const { return file_->entry()->name(); }
+  const std::string& path() const {
+    return (file_ && file_->entry()) ? file_->entry()->path() : saved_abs_path_;
+  }
+  const std::string& name() const {
+    static const std::string kEmptyName;
+    return (file_ && file_->entry()) ? file_->entry()->name() : kEmptyName;
+  }
 
   uint64_t position() const;
   void set_position(uint64_t value);
@@ -200,6 +210,7 @@ class XFile : public XObject {
   void RemoveIOCompletionPort(uint32_t key);
 
   bool Save(ByteStream* stream) override;
+  bool PostRestore() override;
   static object_ref<XFile> Restore(KernelState* kernel_state,
                                    ByteStream* stream);
 
@@ -264,6 +275,7 @@ class XFile : public XObject {
   XThread* posted_running_thread_ = nullptr;
   std::mutex completion_port_lock_;
   std::vector<std::pair<uint32_t, object_ref<XIOCompletion>>> completion_ports_;
+  std::vector<std::pair<uint32_t, uint32_t>> pending_completion_port_handles_;
 
   // TODO(benvanik): create flags, open state, etc.
 
@@ -277,6 +289,11 @@ class XFile : public XObject {
   bool is_synchronous_ = false;
   bool is_alertable_ = false;
   bool is_buffered_ = false;
+  // Preserved across cold-start Restore when a content:/cache: host file is
+  // temporarily unavailable, keeping detached XFile handles null-safe.
+  std::string saved_abs_path_;
+  uint32_t saved_access_ = 0;
+  bool saved_is_directory_ = false;
 };
 
 }  // namespace kernel

@@ -147,6 +147,25 @@ void InvalidateMappedMemoryRange(const VulkanDevice* vulkan_device,
                                  VkDeviceSize memory_size = VK_WHOLE_SIZE,
                                  VkDeviceSize size = VK_WHOLE_SIZE);
 
+inline VkDeviceAddress GetBufferDeviceAddress(
+    const VulkanDevice* const vulkan_device, const VkBuffer buffer) {
+  if (!vulkan_device || buffer == VK_NULL_HANDLE) {
+    return 0;
+  }
+  const VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const PFN_vkGetBufferDeviceAddress get_bda =
+      dfn.vkGetBufferDeviceAddress ? dfn.vkGetBufferDeviceAddress
+                                   : dfn.vkGetBufferDeviceAddressKHR;
+  if (!get_bda) {
+    return 0;
+  }
+  VkBufferDeviceAddressInfo bda_info;
+  bda_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+  bda_info.pNext = nullptr;
+  bda_info.buffer = buffer;
+  return get_bda(vulkan_device->device(), &bda_info);
+}
+
 inline VkExtent2D GetMax2DFramebufferExtent(
     const VulkanDevice::Properties& device_properties) {
   VkExtent2D max_extent;

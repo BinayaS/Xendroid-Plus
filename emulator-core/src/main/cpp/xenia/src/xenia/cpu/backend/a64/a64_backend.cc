@@ -15,9 +15,11 @@
 #include <cstring>
 #include <utility>
 
+#include "third_party/lz4/lz4.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/atomic.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/logging.h"
@@ -67,6 +69,8 @@ DECLARE_bool(a64_indirect_call_pic);
 DECLARE_bool(a64_align_hot_code);
 DECLARE_bool(a64_lrcpc_tso);
 DECLARE_bool(a64_skip_low_addr_skew_fixup);
+DECLARE_bool(a64_dynamic_return_site_helper);
+DECLARE_bool(a64_tail_branch_no_stackpoint);
 
 DECLARE_bool(record_mmio_access_exceptions);
 
@@ -164,15 +168,18 @@ class A64HelperEmitter : public A64Emitter {
  public:
   A64HelperEmitter(A64Backend* backend, XbyakA64Allocator* allocator);
 
-  HostToGuestThunk EmitHostToGuestThunk();
-  GuestToHostThunk EmitGuestToHostThunk();
-  GuestToHostThunk EmitGuestToHostThunkNoVec();
+  HostToGuestThunk EmitHostToGuestThunk(void** out_post_blr = nullptr);
+  HostToGuestResumeThunk EmitHostToGuestResumeThunk(void* post_call_full,
+                                                     void* post_call_novec);
+  GuestToHostThunk EmitGuestToHostThunk(void** out_post_call = nullptr);
+  GuestToHostThunk EmitGuestToHostThunkNoVec(void** out_post_call = nullptr);
   ResolveFunctionThunk EmitResolveFunctionThunk();
   void* EmitPatchDirectCallThunk();
   void* EmitPatchIndirectCallPicThunk();
   void* EmitReemitWithoutStackSkewThunk();
   void* EmitGuestAndHostSynchronizeStackHelper();
   void* EmitReturnToHostHelper();
+  void* EmitDynamicReturnSiteHelper();
   void* EmitVRsqrtefpHelper(void** out_vector_entry);
   void* EmitFrsqrteHelper();
   void* EmitTryAcquireReservationHelper();
@@ -226,7 +233,7 @@ void A64HelperEmitter::EmitRestoreGuestFpcr() {
 //
 // We save all callee-saved regs, set up context (x20) and membase (x21),
 // then call the target. On return, restore and return to host.
-HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
+HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk(void** out_post_blr) {
   struct {
     size_t prolog;
     size_t prolog_stack_alloc;
@@ -272,6 +279,19 @@ HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
   // Keep the host FPCR for the return, and enter in the guest's scalar mode.
   mrs(x12, 3, 3, 4, 4, 0);  // mrs x12, FPCR
   str(x12, ptr(sp, static_cast<uint32_t>(StackLayout::THUNK_HOST_FPCR)));
+  // Record pure-JIT stack boundary for cooperative fiber XSAV capture.
+  ldr(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_sp))));
+  str(x10, ptr(sp, static_cast<uint32_t>(
+                       StackLayout::THUNK_PREV_HOST_TO_GUEST_SP)));
+  add(x10, sp, 0);
+  str(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_sp))));
+  ldr(w10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_nest_depth))));
+  add(w10, w10, 1);
+  str(w10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_nest_depth))));
   ldr(w11,
       ptr(x19, static_cast<uint32_t>(offsetof(A64BackendContext, fpcr_fpu))));
   msr(3, 3, 4, 4, 0, x11);
@@ -285,6 +305,18 @@ HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
 
   // Call the guest function.
   blr(x9);
+  const size_t post_blr_offset = getSize();
+
+  // Restore previous host_to_guest_sp & decrement nest depth.
+  ldr(w10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_nest_depth))));
+  sub(w10, w10, 1);
+  str(w10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_nest_depth))));
+  ldr(x10, ptr(sp, static_cast<uint32_t>(
+                       StackLayout::THUNK_PREV_HOST_TO_GUEST_SP)));
+  str(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_sp))));
 
   // Host code after the guest returns runs in the host's FPCR, not the guest's.
   Xbyak_aarch64::Label host_fpcr_restored;
@@ -329,6 +361,9 @@ HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
   func_info.lr_save_offset = 0x058;  // stp x29, x30, [sp, #0x50]
 
   void* fn = Emplace(func_info);
+  if (out_post_blr) {
+    *out_post_blr = reinterpret_cast<uint8_t*>(fn) + post_blr_offset;
+  }
   return reinterpret_cast<HostToGuestThunk>(fn);
 }
 
@@ -342,7 +377,7 @@ HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
 //
 // We save volatile guest registers that we need to preserve across the
 // host call, then call the host function with context as the first arg.
-GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk() {
+GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk(void** out_post_call) {
   struct {
     size_t prolog;
     size_t prolog_stack_alloc;
@@ -353,32 +388,22 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk() {
 
   code_offsets.prolog = getSize();
 
-  // The guest JIT uses v4-v15, v16-v31 as allocatable VEC regs.
-  // v0-v7, v16-v31 are caller-saved in AAPCS64 (fully clobbered by C).
-  // v8-v15 lower 64 bits are callee-saved, but upper 64 bits are not.
-  // We must save all guest-allocated VEC regs (full 128-bit Q regs).
-  // GPRs x19-x28 are callee-saved in AAPCS64, so the C function preserves them.
+  // The guest JIT uses v4-v15, v16-v31 as allocatable VEC regs, and x22-x28 as
+  // callee-saved GPRs. Save all of them in this frame so cooperative fiber XSAV
+  // stack capture [guest_to_host_sp .. host_to_guest_sp) owns the complete live
+  // JIT register state across checkpoint/restore.
   //
   // Stack layout:
-  //   q4, q5       sp + 0x000  (32 bytes)
-  //   q6, q7       sp + 0x020
-  //   q8, q9       sp + 0x040
-  //   q10, q11     sp + 0x060
-  //   q12, q13     sp + 0x080
-  //   q14, q15     sp + 0x0A0
-  //   q16, q17     sp + 0x0C0
-  //   q18, q19     sp + 0x0E0
-  //   q20, q21     sp + 0x100
-  //   q22, q23     sp + 0x120
-  //   q24, q25     sp + 0x140
-  //   q26, q27     sp + 0x160
-  //   q28, q29     sp + 0x180
-  //   q30, q31     sp + 0x1A0
-  //   x29, x30     sp + 0x1C0
-  //   Total: 0x1D0 = 464 bytes (16-byte aligned)
-  const size_t g2h_stack = 464;
-  // x30's slot in the x29/x30 pair at the top of the frame.
-  constexpr int32_t lr_offset = 0x1C8;
+  //   q4..q31      sp + 0x000 .. 0x1BF (448 bytes)
+  //   x22, x23     sp + 0x1C0
+  //   x24, x25     sp + 0x1D0
+  //   x26, x27     sp + 0x1E0
+  //   x28, prev_sp sp + 0x1F0
+  //   prev_kind    sp + 0x200 (16 bytes slot)
+  //   x29, x30     sp + 0x210
+  //   Total: 0x220 = 544 bytes (16-byte aligned)
+  const size_t g2h_stack = 544;
+  constexpr int32_t lr_offset = 0x218;
   static_assert(g2h_stack - lr_offset == StackLayout::THUNK_CALLER_RET_ADDR);
   sub(sp, sp, static_cast<uint32_t>(g2h_stack));
   code_offsets.prolog_stack_alloc = getSize();
@@ -398,10 +423,29 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk() {
   stp(Xbyak_aarch64::QReg(26), Xbyak_aarch64::QReg(27), ptr(sp, 0x160));
   stp(Xbyak_aarch64::QReg(28), Xbyak_aarch64::QReg(29), ptr(sp, 0x180));
   stp(Xbyak_aarch64::QReg(30), Xbyak_aarch64::QReg(31), ptr(sp, 0x1A0));
-  // Save x29/x30 (FP/LR).
-  stp(x29, x30, ptr(sp, lr_offset - 8));
+  // Save JIT callee-saved GPRs x22-x28 + previous guest_to_host state.
+  stp(x22, x23, ptr(sp, 0x1C0));
+  stp(x24, x25, ptr(sp, 0x1D0));
+  stp(x26, x27, ptr(sp, 0x1E0));
+  ldr(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_sp))));
+  ldr(w11, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_kind))));
+  stp(x28, x10, ptr(sp, 0x1F0));
+  str(w11, ptr(sp, 0x200));
+  // Save x29/x30 (FP/LR). Offset 0x210 exceeds AArch64 64-bit stp signed
+  // imm7*8 range (max 0x1F8), so emit unsigned-offset str instructions.
+  str(x29, ptr(sp, static_cast<uint32_t>(lr_offset - 8)));
+  str(x30, ptr(sp, static_cast<uint32_t>(lr_offset)));
 
   code_offsets.body = getSize();
+
+  add(x10, sp, 0);
+  str(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_sp))));
+  mov(w11, 1);
+  str(w11, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_kind))));
 
   // Host C code runs with the AAPCS64 default FPCR (round to nearest, no
   // flush-to-zero), not the guest's scalar mode: mtfsf can put rounding
@@ -415,14 +459,29 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk() {
   // x1, x2, x3 already hold args from the caller.
   blr(x9);
 
+  const size_t post_call_offset = getSize();
+
   // Host callbacks may change FPCR. Restore the guest scalar FPCR before
   // resuming the JIT so later guest ops observe the cached PPC mode.
   EmitRestoreGuestFpcr();
 
   code_offsets.epilog = getSize();
 
-  // Restore.
-  ldp(x29, x30, ptr(sp, lr_offset - 8));
+  ldr(x10, ptr(sp, 0x1F8));
+  ldr(w11, ptr(sp, 0x200));
+  str(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_sp))));
+  str(w11, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_kind))));
+
+  // Restore. Offset 0x210 exceeds AArch64 64-bit ldp signed imm7*8 range
+  // (max 0x1F8), so emit unsigned-offset ldr instructions.
+  ldr(x29, ptr(sp, static_cast<uint32_t>(lr_offset - 8)));
+  ldr(x30, ptr(sp, static_cast<uint32_t>(lr_offset)));
+  ldr(x28, ptr(sp, 0x1F0));
+  ldp(x26, x27, ptr(sp, 0x1E0));
+  ldp(x24, x25, ptr(sp, 0x1D0));
+  ldp(x22, x23, ptr(sp, 0x1C0));
   ldp(Xbyak_aarch64::QReg(30), Xbyak_aarch64::QReg(31), ptr(sp, 0x1A0));
   ldp(Xbyak_aarch64::QReg(28), Xbyak_aarch64::QReg(29), ptr(sp, 0x180));
   ldp(Xbyak_aarch64::QReg(26), Xbyak_aarch64::QReg(27), ptr(sp, 0x160));
@@ -455,6 +514,9 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk() {
   func_info.lr_save_offset = lr_offset;
 
   void* fn = Emplace(func_info);
+  if (out_post_call) {
+    *out_post_call = reinterpret_cast<uint8_t*>(fn) + post_call_offset;
+  }
   return reinterpret_cast<GuestToHostThunk>(fn);
 }
 
@@ -469,7 +531,8 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk() {
 // (FpValueLiveAcross) only guards a call in the middle of a block, which
 // nothing emits now. CallNativeSafe, which sequences emit with operands in
 // flight, always takes the full thunk.
-GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunkNoVec() {
+GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunkNoVec(
+    void** out_post_call) {
   struct {
     size_t prolog;
     size_t prolog_stack_alloc;
@@ -480,14 +543,31 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunkNoVec() {
 
   code_offsets.prolog = getSize();
 
-  const size_t g2h_stack = 16;  // x29/x30 only
-  constexpr int32_t lr_offset = 0x08;
+  // Save x22-x28 + previous guest_to_host state + x29/x30.
+  const size_t g2h_stack = 96;
+  constexpr int32_t lr_offset = 0x58;
   static_assert(g2h_stack - lr_offset == StackLayout::THUNK_CALLER_RET_ADDR);
   sub(sp, sp, static_cast<uint32_t>(g2h_stack));
   code_offsets.prolog_stack_alloc = getSize();
+  stp(x22, x23, ptr(sp, 0x00));
+  stp(x24, x25, ptr(sp, 0x10));
+  stp(x26, x27, ptr(sp, 0x20));
+  ldr(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_sp))));
+  ldr(w11, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_kind))));
+  stp(x28, x10, ptr(sp, 0x30));
+  str(w11, ptr(sp, 0x40));
   stp(x29, x30, ptr(sp, lr_offset - 8));
 
   code_offsets.body = getSize();
+
+  add(x10, sp, 0);
+  str(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_sp))));
+  mov(w11, 2);
+  str(w11, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_kind))));
 
   // The FPCR handling of GuestToHostThunk.
   EmitEnterHostFpcr();
@@ -496,11 +576,24 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunkNoVec() {
   mov(x0, x20);  // x0 = PPCContext* (our context reg)
   blr(x9);
 
+  const size_t post_call_offset = getSize();
+
   EmitRestoreGuestFpcr();
 
   code_offsets.epilog = getSize();
 
+  ldr(x10, ptr(sp, 0x38));
+  ldr(w11, ptr(sp, 0x40));
+  str(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_sp))));
+  str(w11, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_kind))));
+
   ldp(x29, x30, ptr(sp, lr_offset - 8));
+  ldr(x28, ptr(sp, 0x30));
+  ldp(x26, x27, ptr(sp, 0x20));
+  ldp(x24, x25, ptr(sp, 0x10));
+  ldp(x22, x23, ptr(sp, 0x00));
   add(sp, sp, static_cast<uint32_t>(g2h_stack));
   ret();
 
@@ -518,7 +611,134 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunkNoVec() {
   func_info.lr_save_offset = lr_offset;
 
   void* fn = Emplace(func_info);
+  if (out_post_call) {
+    *out_post_call = reinterpret_cast<uint8_t*>(fn) + post_call_offset;
+  }
   return reinterpret_cast<GuestToHostThunk>(fn);
+}
+
+HostToGuestResumeThunk A64HelperEmitter::EmitHostToGuestResumeThunk(
+    void* post_call_full, void* post_call_novec) {
+  using namespace Xbyak_aarch64;
+  struct {
+    size_t prolog;
+    size_t prolog_stack_alloc;
+    size_t body;
+    size_t epilog;
+    size_t tail;
+  } code_offsets = {};
+
+  code_offsets.prolog = getSize();
+
+  const size_t thunk_stack = StackLayout::THUNK_STACK_SIZE;
+  sub(sp, sp, static_cast<uint32_t>(thunk_stack));
+  code_offsets.prolog_stack_alloc = getSize();
+
+  // Exact match to HostToGuestThunk frame layout so DWARF unwinding & final
+  // outermost JIT return work identically.
+  stp(x19, x20, ptr(sp, 0x00));
+  stp(x21, x22, ptr(sp, 0x10));
+  stp(x23, x24, ptr(sp, 0x20));
+  stp(x25, x26, ptr(sp, 0x30));
+  stp(x27, x28, ptr(sp, 0x40));
+  stp(x29, x30, ptr(sp, 0x50));
+  stp(QReg(8), QReg(9), ptr(sp, 0x60));
+  stp(QReg(10), QReg(11), ptr(sp, 0x80));
+  stp(QReg(12), QReg(13), ptr(sp, 0xA0));
+  stp(QReg(14), QReg(15), ptr(sp, 0xC0));
+
+  code_offsets.body = getSize();
+
+  // x0 = PPCContext*, x1 = saved_stack, x2 = saved_stack_size,
+  // w3 = g2h_kind (1=full, 2=no_vec), x4 = old_host_to_guest_sp
+  mov(x20, x0);
+  sub(x19, x20, static_cast<uint32_t>(sizeof(A64BackendContext)));
+  ldr(x21, ptr(x20, static_cast<int32_t>(
+                        offsetof(ppc::PPCContext, virtual_membase))));
+  mrs(x12, 3, 3, 4, 4, 0);  // mrs x12, FPCR
+  str(x12, ptr(sp, static_cast<uint32_t>(StackLayout::THUNK_HOST_FPCR)));
+
+  ldr(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_sp))));
+  str(x10, ptr(sp, static_cast<uint32_t>(
+                       StackLayout::THUNK_PREV_HOST_TO_GUEST_SP)));
+  add(x10, sp, 0);
+  str(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_sp))));
+  ldr(w11, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_nest_depth))));
+  add(w11, w11, 1);
+  str(w11, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, host_to_guest_nest_depth))));
+
+  // Relocate stackpoints[0..current_stackpoint_depth - 1].host_stack_ by
+  // delta = new_h2g_sp - old_h2g_sp (x10 - x4).
+  Label reloc_loop, reloc_done;
+  sub(x10, x10, x4);
+  ldr(w11, ptr(x19, static_cast<uint32_t>(offsetof(A64BackendContext,
+                                                   current_stackpoint_depth))));
+  cbz(w11, reloc_done);
+  ldr(x12, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, stackpoints))));
+  cbz(x12, reloc_done);
+  L(reloc_loop);
+  ldr(x13, ptr(x12));
+  add(x13, x13, x10);
+  str(x13, ptr(x12));
+  add(x12, x12, static_cast<uint32_t>(sizeof(A64BackendStackpoint)));
+  sub(w11, w11, 1);
+  cbnz(w11, reloc_loop);
+  L(reloc_done);
+
+  // Copy saved pure-JIT stack [guest_to_host_sp .. host_to_guest_sp).
+  Label copy_loop, copy_done;
+  cbz(x2, copy_done);
+  sub(sp, sp, x2, UXTX);
+  add(x10, sp, 0);
+  mov(x11, x1);
+  mov(x12, x2);
+  L(copy_loop);
+  ldp(x13, x14, ptr(x11));
+  add(x11, x11, 16);
+  stp(x13, x14, ptr(x10));
+  add(x10, x10, 16);
+  sub(x12, x12, 16);
+  cbnz(x12, copy_loop);
+  L(copy_done);
+
+  add(x10, sp, 0);
+  str(x10, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, guest_to_host_sp))));
+  str(w3, ptr(x19, static_cast<uint32_t>(
+                       offsetof(A64BackendContext, guest_to_host_kind))));
+
+  Label jump_novec;
+  cmp(w3, 2);
+  b(EQ, jump_novec);
+  mov(x9, reinterpret_cast<uint64_t>(post_call_full));
+  mov(x0, 0);
+  br(x9);
+  L(jump_novec);
+  mov(x9, reinterpret_cast<uint64_t>(post_call_novec));
+  mov(x0, 0);
+  br(x9);
+
+  code_offsets.epilog = getSize();
+  code_offsets.tail = getSize();
+
+  EmitFunctionInfo func_info = {};
+  func_info.code_size.total = getSize();
+  func_info.code_size.prolog = code_offsets.body - code_offsets.prolog;
+  func_info.code_size.body = code_offsets.epilog - code_offsets.body;
+  func_info.code_size.epilog = code_offsets.tail - code_offsets.epilog;
+  func_info.code_size.tail = getSize() - code_offsets.tail;
+  func_info.prolog_stack_alloc_offset =
+      code_offsets.prolog_stack_alloc - code_offsets.prolog;
+  func_info.stack_size = thunk_stack;
+  func_info.lr_save_offset = 0x058;
+
+  void* fn = Emplace(func_info);
+  return reinterpret_cast<HostToGuestResumeThunk>(fn);
 }
 
 // --------------------------------------------------------------------------
@@ -904,6 +1124,134 @@ void* A64HelperEmitter::EmitReturnToHostHelper() {
   ldr(x9, ptr(x19, static_cast<uint32_t>(
                        offsetof(A64BackendContext, host_return_stack))));
   mov(sp, x9);
+  ret();
+
+  code_offsets.epilog = getSize();
+  code_offsets.tail = getSize();
+
+  EmitFunctionInfo func_info = {};
+  func_info.code_size.total = getSize();
+  func_info.code_size.prolog = code_offsets.body - code_offsets.prolog;
+  func_info.code_size.body = code_offsets.epilog - code_offsets.body;
+  func_info.code_size.epilog = code_offsets.tail - code_offsets.epilog;
+  func_info.code_size.tail = getSize() - code_offsets.tail;
+  func_info.prolog_stack_alloc_offset =
+      code_offsets.prolog_stack_alloc - code_offsets.prolog;
+  func_info.stack_size = 0;
+
+  return Emplace(func_info);
+}
+
+// --------------------------------------------------------------------------
+// DynamicReturnSiteHelper
+// --------------------------------------------------------------------------
+// What ResolveCachedReturnSite answers for most branches to a return site, in
+// a few instructions rather than a host call with two searches of the code
+// cache: the innermost live frame returns to the target with nothing popped,
+// or no live frame returns there and the function entered at it is taken.
+// Anything else is left to ResolveCachedReturnSite.
+//
+// In: x14 = the target's dynamic call cache entry, of the return site kind;
+// w16 = the target; w17 = the stackpoints the branch still pops, as
+// FindLiveReturn's pending_pops. Out: x9 = where the branch continues, or 0
+// for ResolveCachedReturnSite to decide. Uses x10-x13 and x15.
+void* A64HelperEmitter::EmitDynamicReturnSiteHelper() {
+  using namespace Xbyak_aarch64;
+  struct {
+    size_t prolog;
+    size_t prolog_stack_alloc;
+    size_t body;
+    size_t epilog;
+    size_t tail;
+  } code_offsets = {};
+
+  code_offsets.prolog = getSize();
+  code_offsets.prolog_stack_alloc = getSize();
+  code_offsets.body = getSize();
+
+  static_assert(sizeof(A64BackendStackpoint) == 16);
+  const uint32_t guest_stack_offset =
+      static_cast<uint32_t>(offsetof(A64BackendStackpoint, guest_stack_));
+  const uint32_t guest_return_offset = static_cast<uint32_t>(
+      offsetof(A64BackendStackpoint, guest_return_address_));
+  Label scan;
+  Label scan_done;
+  Label slow;
+  Label take_function;
+
+  // w10 = the live frames, FindLiveReturn's live_frames.
+  ldr(w10, ptr(x19, static_cast<uint32_t>(offsetof(A64BackendContext,
+                                                   current_stackpoint_depth))));
+  subs(w10, w10, w17);
+  b(LS, take_function);
+  // Index 0 was entered from host code and is no frame to return into.
+  cmp(w10, 2);
+  b(LO, take_function);
+  ldr(x11, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, stackpoints))));
+  ldr(w12, ptr(x20, static_cast<uint32_t>(offsetof(ppc::PPCContext, r[1]))));
+  // x13 = the innermost live frame's stackpoint, the first FindLiveReturn
+  // looks at.
+  sub(w13, w10, 1);
+  add(x13, x11, w13, UXTW, 4);
+  ldr(w15, ptr(x13, guest_return_offset));
+  cmp(w15, w16);
+  b(NE, scan);
+  // It returns to the target. With the guest stack where its call left it,
+  // nothing was popped and FindLiveReturn stops at this frame, once the host
+  // return address is the code the target continues at.
+  ldr(w15, ptr(x13, guest_stack_offset));
+  cmp(w15, w12);
+  b(NE, slow);
+  ldr(x15, ptr(x13, static_cast<uint32_t>(
+                        offsetof(A64BackendStackpoint, host_stack_))));
+  ldr(x15, ptr(x15, static_cast<uint32_t>(StackLayout::HOST_RET_ADDR)));
+  ldr(x9, ptr(x14, static_cast<uint32_t>(offsetof(A64DynamicCallCacheEntry,
+                                                  return_host_address))));
+  cbz(x9, slow);
+  cmp(x9, x15);
+  b(NE, slow);
+  // As FindLiveReturn and its caller leave them: the stack synchronization
+  // helper at the target restores the calling frame.
+  sub(w13, w10, 1);
+  str(w13, ptr(x19, static_cast<uint32_t>(offsetof(
+                        A64BackendContext, pending_stackpoint_sync_depth))));
+  mov(w13, 1);
+  str(w13, ptr(x19, static_cast<uint32_t>(
+                        offsetof(A64BackendContext, dynamic_target_in_body))));
+  ret();
+
+  // Any deeper frame that returns to the target takes the full search.
+  L(scan);
+  sub(x13, x13, static_cast<uint32_t>(sizeof(A64BackendStackpoint)));
+  cmp(x13, x11);
+  b(LS, scan_done);
+  ldr(w15, ptr(x13, guest_return_offset));
+  cmp(w15, w16);
+  b(NE, scan);
+  L(slow);
+  mov(x9, 0);
+  ret();
+
+  // No live frame returns to the target, so FindLiveReturn finds none. The
+  // function is taken unless MayResolveLongjmp: the top two live frames below
+  // the guest stack.
+  L(scan_done);
+  cmp(w10, 3);
+  b(LO, take_function);
+  sub(w13, w10, 2);
+  add(x13, x11, w13, UXTW, 4);
+  ldr(w15, ptr(x13, static_cast<uint32_t>(sizeof(A64BackendStackpoint)) +
+                        guest_stack_offset));
+  cmp(w12, w15);
+  b(LS, take_function);
+  ldr(w15, ptr(x13, guest_stack_offset));
+  cmp(w12, w15);
+  b(HI, slow);
+  // 0 while no function was resolved at the target.
+  L(take_function);
+  ldr(x9, ptr(x14, static_cast<uint32_t>(
+                       offsetof(A64DynamicCallCacheEntry, host_address))));
   ret();
 
   code_offsets.epilog = getSize();
@@ -1880,6 +2228,45 @@ static uint64_t ResolveHostReturn(ppc::PPCContext* guest_context) {
   return 0;
 }
 
+static uint32_t DynamicCallCacheIndex(uint32_t guest_address) {
+  return ((guest_address >> 2) ^ (guest_address >> 14)) &
+         (kA64DynamicCallCacheSize - 1);
+}
+
+// The thread's dynamic call cache, allocated by the first resolve that has
+// something to keep. Published filled under the global critical region that
+// InvalidateDynamicCalls walks backend_contexts_ with.
+static A64DynamicCallCacheEntry* EnsureDynamicCallCache(
+    A64BackendContext* backend_context) {
+  if (!backend_context->dynamic_call_cache) {
+    auto cache = new A64DynamicCallCacheEntry[kA64DynamicCallCacheSize];
+    for (uint32_t i = 0; i < kA64DynamicCallCacheSize; ++i) {
+      cache[i] = {UINT32_MAX, kA64DynamicCallAny, 0, 0};
+    }
+    auto global_lock = xe::global_critical_region::Acquire();
+    backend_context->dynamic_call_cache = cache;
+  }
+  return backend_context->dynamic_call_cache;
+}
+
+// Keeps what FindLiveReturn matched for the dynamic return site helper:
+// |host_address| is the code |guest_address| continues at in the function
+// that called from it. A matched return address proves the address follows a
+// call, so an entry of another kind becomes a return site's.
+static void RecordLiveReturn(A64BackendContext* backend_context,
+                             uint32_t guest_address, uint64_t host_address) {
+  auto& entry = EnsureDynamicCallCache(
+      backend_context)[DynamicCallCacheIndex(guest_address)];
+  if (entry.guest_address != guest_address) {
+    // No function is known at the address yet. The lookups take a zero
+    // address as a miss.
+    entry.host_address = 0;
+    entry.guest_address = guest_address;
+  }
+  entry.kind = kA64DynamicCallReturnSite;
+  entry.return_host_address = host_address;
+}
+
 // The host address in a live frame that a dynamic code branch to the
 // instruction after its call returns to, or 0. The branch returns there however
 // many frames it skips or bytes the callee popped. The stack synchronization
@@ -1927,6 +2314,7 @@ static uint64_t FindLiveReturn(ppc::PPCContext* guest_context,
     // frame, whose record is the host stack it called with because a64 records
     // one after the prolog allocation.
     backend_context->pending_stackpoint_sync_depth = found_index;
+    RecordLiveReturn(backend_context, target_address, found_host_address);
   }
   return found_host_address;
 }
@@ -1976,11 +2364,6 @@ static uint64_t ResolveDynamicReturn(ppc::PPCContext* guest_context,
   return ResolveLongjmp(guest_context, target_address, pending_pops);
 }
 
-static uint32_t DynamicCallCacheIndex(uint32_t guest_address) {
-  return ((guest_address >> 2) ^ (guest_address >> 14)) &
-         (kA64DynamicCallCacheSize - 1);
-}
-
 // Resolves a target without an indirection slot and caches it per thread. A
 // direct bl is never a return and skips the return site checks.
 static uint64_t ResolveDynamicFunction(void* raw_context,
@@ -2016,20 +2399,14 @@ static uint64_t ResolveDynamicFunction(void* raw_context,
   }
   auto backend = static_cast<A64Backend*>(guest_context->processor->backend());
   auto bctx = backend->BackendContextForGuestContext(raw_context);
-  if (!bctx->dynamic_call_cache) {
-    auto cache = new A64DynamicCallCacheEntry[kA64DynamicCallCacheSize];
-    for (uint32_t i = 0; i < kA64DynamicCallCacheSize; ++i) {
-      cache[i] = {UINT32_MAX, kA64DynamicCallAny, 0};
-    }
-    // Published filled, under the lock InvalidateDynamicCalls walks it with.
-    auto global_lock = xe::global_critical_region::Acquire();
-    bctx->dynamic_call_cache = cache;
-  }
   // An unwind lands at an address only valid for the frame it found and is
-  // never cached. A return site's entry has a branch look for a live frame
-  // first.
-  auto& entry = bctx->dynamic_call_cache[DynamicCallCacheIndex(
+  // never cached as the target. A return site's entry has a branch look for a
+  // live frame first.
+  auto& entry = EnsureDynamicCallCache(bctx)[DynamicCallCacheIndex(
       static_cast<uint32_t>(target_address))];
+  if (entry.guest_address != static_cast<uint32_t>(target_address)) {
+    entry.return_host_address = 0;
+  }
   entry.host_address = host_address;
   entry.kind = direct           ? kA64DynamicCallDirectOnly
                : is_return_site ? kA64DynamicCallReturnSite
@@ -2041,6 +2418,7 @@ static uint64_t ResolveDynamicFunction(void* raw_context,
   std::atomic_thread_fence(std::memory_order_seq_cst);
   if (guest_context->processor->code_sweep_count() != sweep_count) {
     entry.host_address = 0;
+    entry.return_host_address = 0;
     entry.guest_address = UINT32_MAX;
   }
   return host_address;
@@ -2334,6 +2712,12 @@ bool A64Backend::Initialize(Processor* processor) {
     apply_strict_bool_prop("debug.xendroid.a64_low_addr_skew",
                            cvars::a64_skip_low_addr_skew_fixup,
                            "a64_skip_low_addr_skew_fixup");
+    apply_strict_bool_prop("debug.xendroid.a64_dyn_ret_helper",
+                           cvars::a64_dynamic_return_site_helper,
+                           "a64_dynamic_return_site_helper");
+    apply_strict_bool_prop("debug.xendroid.a64_tail_no_sp",
+                           cvars::a64_tail_branch_no_stackpoint,
+                           "a64_tail_branch_no_stackpoint");
   }
 #endif
 
@@ -2378,14 +2762,21 @@ bool A64Backend::Initialize(Processor* processor) {
       thunk_emitter.EmitPatchIndirectCallPicThunk();
   reemit_without_stack_skew_thunk_ =
       thunk_emitter.EmitReemitWithoutStackSkewThunk();
-  host_to_guest_thunk_ = thunk_emitter.EmitHostToGuestThunk();
-  guest_to_host_thunk_ = thunk_emitter.EmitGuestToHostThunk();
-  guest_to_host_thunk_no_vec_ = thunk_emitter.EmitGuestToHostThunkNoVec();
+  void* g2h_post_call_full = nullptr;
+  void* g2h_post_call_novec = nullptr;
+  host_to_guest_thunk_ =
+      thunk_emitter.EmitHostToGuestThunk(&host_to_guest_post_blr_);
+  guest_to_host_thunk_ =
+      thunk_emitter.EmitGuestToHostThunk(&g2h_post_call_full);
+  guest_to_host_thunk_no_vec_ =
+      thunk_emitter.EmitGuestToHostThunkNoVec(&g2h_post_call_novec);
+  host_to_guest_resume_thunk_ = thunk_emitter.EmitHostToGuestResumeThunk(
+      g2h_post_call_full, g2h_post_call_novec);
 
-  if (!host_to_guest_thunk_ || !guest_to_host_thunk_ ||
-      !guest_to_host_thunk_no_vec_ || !resolve_function_thunk_ ||
-      !patch_direct_call_thunk_ || !patch_indirect_call_pic_thunk_ ||
-      !reemit_without_stack_skew_thunk_) {
+  if (!host_to_guest_thunk_ || !host_to_guest_resume_thunk_ ||
+      !guest_to_host_thunk_ || !guest_to_host_thunk_no_vec_ ||
+      !resolve_function_thunk_ || !patch_direct_call_thunk_ ||
+      !patch_indirect_call_pic_thunk_ || !reemit_without_stack_skew_thunk_) {
     XELOGE("A64Backend: Failed to generate thunks");
     return false;
   }
@@ -2394,6 +2785,7 @@ bool A64Backend::Initialize(Processor* processor) {
     synchronize_guest_and_host_stack_helper_ =
         thunk_emitter.EmitGuestAndHostSynchronizeStackHelper();
     return_to_host_helper_ = thunk_emitter.EmitReturnToHostHelper();
+    dynamic_return_site_helper_ = thunk_emitter.EmitDynamicReturnSiteHelper();
   }
 
   // Wire up reservation helpers used by RESERVED_LOAD/STORE codegen.
@@ -2582,6 +2974,8 @@ void A64Backend::InitializeBackendContext(void* ctx) {
       reinterpret_cast<uint64_t>(guest_to_host_thunk_);
   a64_ctx->guest_to_host_thunk_no_vec_address =
       reinterpret_cast<uint64_t>(guest_to_host_thunk_no_vec_);
+  a64_ctx->dynamic_return_site_helper_address =
+      reinterpret_cast<uint64_t>(dynamic_return_site_helper_);
   a64_ctx->try_acquire_reservation_helper_address =
       reinterpret_cast<uint64_t>(try_acquire_reservation_helper_);
   a64_ctx->reserved_store_32_helper_address =
@@ -2640,6 +3034,7 @@ void A64Backend::InvalidateDynamicCalls(uint32_t start, uint32_t end) {
     if (entry.guest_address >= start && entry.guest_address <= end) {
       // The lookup only rejects an entry whose host address is zero.
       entry.host_address = 0;
+      entry.return_host_address = 0;
       entry.guest_address = UINT32_MAX;
     }
   };
@@ -2662,10 +3057,463 @@ void A64Backend::InvalidateDynamicCalls(uint32_t start, uint32_t end) {
   }
 }
 
+void A64Backend::ClearAllDynamicCallCaches() {
+  auto global_lock = global_critical_region_.Acquire();
+  for (void* ctx : backend_contexts_) {
+    A64BackendContext* bctx = BackendContextForGuestContext(ctx);
+    if (!bctx->dynamic_call_cache) {
+      continue;
+    }
+    for (uint32_t i = 0; i < kA64DynamicCallCacheSize; ++i) {
+      auto& entry = bctx->dynamic_call_cache[i];
+      entry.host_address = 0;
+      entry.return_host_address = 0;
+      entry.guest_address = UINT32_MAX;
+    }
+  }
+}
+
+void A64Backend::OnPostMemoryRestore(bool dynamic_code_enabled) {
+  // Always flush per-thread dynamic call / return-site caches (including
+  // return_host_address used by a64_dynamic_return_site_helper=true) across
+  // every active context so no stale entry survives restore. When dynamic code
+  // is enabled, Processor::Restore already invalidated each dynamic code
+  // function's direct-call/PIC sites and indirection entries.
+  (void)dynamic_code_enabled;
+  ClearAllDynamicCallCaches();
+}
+
 void A64Backend::PrepareForReentry(void* ctx) {
   auto* a64_ctx = BackendContextForGuestContext(ctx);
   a64_ctx->current_stackpoint_depth = 0;
   a64_ctx->pending_stackpoint_sync_depth = 0;
+  a64_ctx->host_to_guest_sp = 0;
+  a64_ctx->guest_to_host_sp = 0;
+  a64_ctx->guest_to_host_kind = 0;
+  a64_ctx->host_to_guest_nest_depth = 0;
+}
+
+bool A64Backend::Save(ByteStream* stream) {
+  constexpr uint32_t kReserveSaveMagic = make_fourcc('A', 'R', 'S', '4');
+  stream->Write<uint32_t>(kReserveSaveMagic);
+  stream->Write<uint32_t>(A64_RESERVE_NUM_ENTRIES);
+  std::vector<uint32_t> raw(A64_RESERVE_NUM_ENTRIES);
+  for (uint32_t i = 0; i < A64_RESERVE_NUM_ENTRIES; ++i) {
+    raw[i] = reserve_helper_.generations[i].load(std::memory_order_relaxed);
+  }
+  const int raw_bytes =
+      static_cast<int>(A64_RESERVE_NUM_ENTRIES * sizeof(uint32_t));
+  const int max_comp = LZ4_compressBound(raw_bytes);
+  std::vector<char> comp(static_cast<size_t>(max_comp));
+  const int comp_size = LZ4_compress_default(
+      reinterpret_cast<const char*>(raw.data()), comp.data(), raw_bytes,
+      max_comp);
+  if (comp_size > 0 && comp_size < raw_bytes) {
+    stream->Write<uint32_t>(static_cast<uint32_t>(comp_size));
+    stream->Write(comp.data(), static_cast<size_t>(comp_size));
+  } else {
+    stream->Write<uint32_t>(0);
+    stream->Write(raw.data(), static_cast<size_t>(raw_bytes));
+  }
+  return true;
+}
+
+bool A64Backend::Restore(ByteStream* stream) {
+  constexpr uint32_t kReserveSaveMagic = make_fourcc('A', 'R', 'S', '4');
+  if (stream->Read<uint32_t>() != kReserveSaveMagic || stream->has_error()) {
+    XELOGE("A64Backend::Restore: bad ReserveHelper magic");
+    return false;
+  }
+  const uint32_t count = stream->Read<uint32_t>();
+  if (stream->has_error() || count != A64_RESERVE_NUM_ENTRIES) {
+    XELOGE("A64Backend::Restore: ReserveHelper count mismatch {} != {}", count,
+           A64_RESERVE_NUM_ENTRIES);
+    return false;
+  }
+  const size_t raw_bytes = size_t(A64_RESERVE_NUM_ENTRIES) * sizeof(uint32_t);
+  std::vector<uint32_t> raw(A64_RESERVE_NUM_ENTRIES);
+  const uint32_t comp_size = stream->Read<uint32_t>();
+  if (stream->has_error()) {
+    XELOGE("A64Backend::Restore: truncated ReserveHelper header");
+    return false;
+  }
+  if (comp_size == 0) {
+    if (raw_bytes > stream->remaining()) {
+      XELOGE("A64Backend::Restore: truncated raw ReserveHelper payload");
+      stream->set_error();
+      return false;
+    }
+    stream->Read(raw.data(), raw_bytes);
+    if (stream->has_error()) {
+      return false;
+    }
+  } else {
+    if (comp_size > stream->remaining() || comp_size >= raw_bytes) {
+      XELOGE("A64Backend::Restore: invalid ReserveHelper comp_size {}",
+             comp_size);
+      stream->set_error();
+      return false;
+    }
+    std::vector<char> comp(comp_size);
+    stream->Read(comp.data(), comp_size);
+    if (stream->has_error()) {
+      return false;
+    }
+    const int decoded = LZ4_decompress_safe(
+        comp.data(), reinterpret_cast<char*>(raw.data()),
+        static_cast<int>(comp_size), static_cast<int>(raw_bytes));
+    if (decoded != static_cast<int>(raw_bytes)) {
+      XELOGE("A64Backend::Restore: LZ4 decode failed");
+      return false;
+    }
+  }
+  for (uint32_t i = 0; i < A64_RESERVE_NUM_ENTRIES; ++i) {
+    reserve_helper_.generations[i].store(raw[i] & ~1u,
+                                         std::memory_order_relaxed);
+  }
+  ClearAllDynamicCallCaches();
+  return stream->ok();
+}
+
+bool A64Backend::SaveThreadContext(ByteStream* stream, void* ctx) {
+  auto* bctx = BackendContextForGuestContext(ctx);
+  constexpr uint32_t kCtxMagic = make_fourcc('A', 'B', 'C', 'X');
+  stream->Write<uint32_t>(kCtxMagic);
+  stream->Write<uint32_t>(bctx->flags);
+  stream->Write<uint32_t>(bctx->fpcr_fpu);
+  stream->Write<uint32_t>(bctx->fpcr_vmx);
+  stream->Write<uint32_t>(bctx->reserve_address);
+  stream->Write<uint32_t>(bctx->reserve_generation);
+  stream->Write<uint64_t>(bctx->cached_reserve_value_);
+  stream->Write<int64_t>(bctx->spin_park_episode_start_ns);
+  stream->Write<int64_t>(bctx->spin_park_last_ns);
+  stream->Write<uint32_t>(bctx->spin_park_last_generation);
+  stream->Write<uint32_t>(bctx->dynamic_target_in_body);
+  const uint32_t depth = bctx->stackpoints ? bctx->current_stackpoint_depth : 0;
+  stream->Write<uint32_t>(depth);
+  stream->Write<uint32_t>(bctx->pending_stackpoint_sync_depth);
+  if (depth > 0) {
+    stream->Write(bctx->stackpoints, depth * sizeof(A64BackendStackpoint));
+  }
+  return true;
+}
+
+bool A64Backend::RestoreThreadContext(ByteStream* stream, void* ctx) {
+  auto* bctx = BackendContextForGuestContext(ctx);
+  constexpr uint32_t kCtxMagic = make_fourcc('A', 'B', 'C', 'X');
+  if (stream->Read<uint32_t>() != kCtxMagic || stream->has_error()) {
+    XELOGE("A64Backend::RestoreThreadContext: bad magic");
+    return false;
+  }
+  bctx->flags = stream->Read<uint32_t>();
+  bctx->fpcr_fpu = stream->Read<uint32_t>();
+  bctx->fpcr_vmx = stream->Read<uint32_t>();
+  bctx->reserve_address = stream->Read<uint32_t>();
+  bctx->reserve_generation = stream->Read<uint32_t>();
+  bctx->cached_reserve_value_ = stream->Read<uint64_t>();
+  bctx->spin_park_episode_start_ns = stream->Read<int64_t>();
+  bctx->spin_park_last_ns = stream->Read<int64_t>();
+  bctx->spin_park_last_generation = stream->Read<uint32_t>();
+  bctx->dynamic_target_in_body = stream->Read<uint32_t>();
+  const uint32_t depth = stream->Read<uint32_t>();
+  const uint32_t pending_sync_depth = stream->Read<uint32_t>();
+  if (stream->has_error()) {
+    XELOGE("A64Backend::RestoreThreadContext: truncated context fields");
+    return false;
+  }
+  if (depth > 0) {
+    const uint32_t max_depth =
+        cvars::a64_max_stackpoints > 0
+            ? static_cast<uint32_t>(cvars::a64_max_stackpoints)
+            : 0u;
+    const size_t stackpoint_bytes = size_t(depth) * sizeof(A64BackendStackpoint);
+    if (!bctx->stackpoints || depth > max_depth ||
+        pending_sync_depth > depth || stackpoint_bytes > stream->remaining()) {
+      XELOGE(
+          "A64Backend::RestoreThreadContext: invalid stackpoint depth={} "
+          "pending={} max={} rem={}",
+          depth, pending_sync_depth, max_depth, stream->remaining());
+      stream->set_error();
+      return false;
+    }
+    stream->Read(bctx->stackpoints, stackpoint_bytes);
+    if (stream->has_error()) {
+      return false;
+    }
+    bctx->current_stackpoint_depth = depth;
+    bctx->pending_stackpoint_sync_depth = pending_sync_depth;
+  } else {
+    bctx->current_stackpoint_depth = 0;
+    bctx->pending_stackpoint_sync_depth = 0;
+  }
+  return stream->ok();
+}
+
+uint32_t A64Backend::HostToGuestNestDepth(void* ctx) const {
+  if (!ctx) {
+    return 0;
+  }
+  auto* bctx = const_cast<A64Backend*>(this)->BackendContextForGuestContext(ctx);
+  return bctx->host_to_guest_nest_depth;
+}
+
+namespace {
+A64CodegenFingerprint CurrentA64CodegenFingerprint() {
+  return MakeA64CodegenFingerprint(
+      cvars::a64_dynamic_return_site_helper, cvars::a64_direct_calls,
+      cvars::a64_indirect_call_pic, cvars::a64_tail_branch_no_stackpoint);
+}
+}  // namespace
+
+bool A64Backend::CapturePureJitStack(
+    void* ctx, std::vector<uint8_t>& out_stack, uint32_t& out_g2h_kind,
+    uint64_t& out_old_h2g_sp, std::vector<uint8_t>* out_reloc_blob) const {
+  if (out_reloc_blob) {
+    out_reloc_blob->clear();
+  }
+  if (!ctx) {
+    return false;
+  }
+  auto* bctx = const_cast<A64Backend*>(this)->BackendContextForGuestContext(ctx);
+  if (bctx->host_to_guest_nest_depth == 0) {
+    out_stack.clear();
+    out_g2h_kind = 0;
+    out_old_h2g_sp = 0;
+    return true;
+  }
+  if (bctx->host_to_guest_nest_depth != 1 || !bctx->guest_to_host_sp ||
+      bctx->host_to_guest_sp <= bctx->guest_to_host_sp ||
+      (bctx->guest_to_host_kind != 1 && bctx->guest_to_host_kind != 2)) {
+    XELOGE(
+        "A64Backend::CapturePureJitStack: invalid state nest={} h2g={:X} "
+        "g2h={:X} kind={}",
+        bctx->host_to_guest_nest_depth, bctx->host_to_guest_sp,
+        bctx->guest_to_host_sp, bctx->guest_to_host_kind);
+    return false;
+  }
+  const uint64_t span = bctx->host_to_guest_sp - bctx->guest_to_host_sp;
+  if ((span & 15u) != 0 || span > 8ull * 1024ull * 1024ull) {
+    XELOGE("A64Backend::CapturePureJitStack: invalid span {}", span);
+    return false;
+  }
+  out_stack.resize(static_cast<size_t>(span));
+  std::memcpy(out_stack.data(),
+              reinterpret_cast<const void*>(bctx->guest_to_host_sp),
+              static_cast<size_t>(span));
+  out_g2h_kind = bctx->guest_to_host_kind;
+  out_old_h2g_sp = bctx->host_to_guest_sp;
+
+  // Build cross-process cold-start relocation table walking every captured
+  // frame from GuestToHostThunk up to HostToGuestThunk. Failure to classify
+  // any frame leaves |out_reloc_blob| empty (same-session restore still works;
+  // cross-session restore will detect non-relocatable cleanly).
+  if (out_reloc_blob && code_cache_ && host_to_guest_post_blr_) {
+    size_t g2h_stack = 0;
+    size_t g2h_lr_off = 0;
+    if (GetA64GuestToHostFrameLayout(out_g2h_kind, &g2h_stack, nullptr,
+                                     &g2h_lr_off) &&
+        out_stack.size() >= g2h_stack) {
+      std::vector<A64JitStackFrameReloc> relocs;
+      std::vector<A64SourceMapViewEntry> sm_view;
+      size_t slot_off = g2h_lr_off;
+      size_t cursor = g2h_stack;
+      bool has_callee_guest_ret = false;
+      uint32_t callee_guest_ret = 0;
+      bool all_ok = false;
+      const uint64_t expected_h2g_ret =
+          reinterpret_cast<uint64_t>(host_to_guest_post_blr_);
+
+      for (uint32_t frame_idx = 0; frame_idx < kA64MaxJitRelocFrames;
+           ++frame_idx) {
+        if (slot_off + sizeof(uint64_t) > out_stack.size()) {
+          break;
+        }
+        uint64_t host_ret = 0;
+        std::memcpy(&host_ret, out_stack.data() + slot_off, sizeof(uint64_t));
+        if (cursor == out_stack.size()) {
+          if (host_ret == expected_h2g_ret) {
+            A64JitStackFrameReloc term{};
+            term.stack_slot_offset = static_cast<uint32_t>(slot_off);
+            term.kind =
+                static_cast<uint8_t>(A64JitFrameRelocKind::kHostToGuestReturn);
+            relocs.push_back(term);
+            all_ok = true;
+          }
+          break;
+        }
+        if (host_ret < 4u) {
+          break;
+        }
+        auto* fn =
+            static_cast<A64Function*>(code_cache_->LookupFunction(host_ret - 4));
+        if (!fn) {
+          break;
+        }
+        const uint8_t* fn_code = fn->machine_code();
+        const size_t fn_size = fn->machine_code_length();
+        const size_t fn_stack = fn->stack_size();
+        const uintptr_t fn_base = reinterpret_cast<uintptr_t>(fn_code);
+        if (!fn_code || fn_size < 4u || fn_stack < StackLayout::GUEST_STACK_SIZE ||
+            (fn_stack & 15u) != 0u || cursor + fn_stack > out_stack.size() ||
+            host_ret < fn_base + 4u || host_ret > fn_base + fn_size) {
+          break;
+        }
+        sm_view.clear();
+        {
+          std::lock_guard<std::mutex> sm_lock(fn->source_map_mutex());
+          const auto& sm = fn->source_map();
+          sm_view.reserve(sm.size());
+          for (const auto& entry : sm) {
+            sm_view.push_back(
+                A64SourceMapViewEntry{entry.guest_address, entry.code_offset});
+          }
+        }
+        A64JitStackFrameReloc entry{};
+        if (!ClassifyA64CallReturnSite(
+                fn_code, fn_size, fn->tail_code_offset(), sm_view.data(),
+                sm_view.size(), fn->address(),
+                static_cast<uint32_t>(fn_stack),
+                static_cast<uint32_t>(slot_off),
+                static_cast<size_t>(host_ret - fn_base), has_callee_guest_ret,
+                callee_guest_ret, fn->forbid_stack_skew_skip(), &entry)) {
+          break;
+        }
+        relocs.push_back(entry);
+
+        uint32_t this_guest_ret = 0;
+        std::memcpy(&this_guest_ret,
+                    out_stack.data() + cursor + StackLayout::GUEST_RET_ADDR,
+                    sizeof(uint32_t));
+        slot_off = cursor + StackLayout::HOST_RET_ADDR;
+        callee_guest_ret = this_guest_ret;
+        has_callee_guest_ret = true;
+        cursor += fn_stack;
+      }
+
+      if (all_ok) {
+        SerializeA64JitRelocBlob(relocs, *out_reloc_blob,
+                                 CurrentA64CodegenFingerprint());
+      } else {
+        XELOGW(
+            "A64Backend::CapturePureJitStack: unable to classify frame at "
+            "cursor={}/{} (snapshot will remain same-session only)",
+            cursor, out_stack.size());
+      }
+    }
+  }
+
+  return true;
+}
+
+bool A64Backend::RelocatePureJitStack(std::vector<uint8_t>& jit_stack,
+                                      uint32_t g2h_kind,
+                                      const std::vector<uint8_t>& reloc_blob) {
+  if (jit_stack.empty()) {
+    return true;
+  }
+  if (!processor_ || !host_to_guest_post_blr_) {
+    XELOGE("A64Backend::RelocatePureJitStack: backend not initialized");
+    return false;
+  }
+  std::vector<A64JitStackFrameReloc> relocs;
+  uint32_t saved_codegen_fp = kA64CodegenBitNone;
+  bool has_saved_codegen_fp = false;
+  if (!DeserializeA64JitRelocBlob(reloc_blob.data(), reloc_blob.size(), relocs,
+                                  &saved_codegen_fp, &has_saved_codegen_fp)) {
+    XELOGE(
+        "A64Backend::RelocatePureJitStack: missing or corrupt relocation "
+        "table (blob_size={})",
+        reloc_blob.size());
+    return false;
+  }
+  const uint32_t current_codegen_fp = CurrentA64CodegenFingerprint();
+  const bool codegen_fp_mismatch =
+      has_saved_codegen_fp && saved_codegen_fp != current_codegen_fp;
+  if (codegen_fp_mismatch) {
+    XELOGW(
+        "A64Backend::RelocatePureJitStack: A64 codegen config changed since "
+        "snapshot (saved=0x{:X}, current=0x{:X}, changed=[{}]); attempting "
+        "fail-closed return-site relocation",
+        saved_codegen_fp, current_codegen_fp,
+        FormatA64CodegenFingerprintDiff(saved_codegen_fp, current_codegen_fp));
+  }
+
+  std::vector<A64SourceMapViewEntry> sm_view;
+  const bool ok = ApplyA64PureJitStackRelocations(
+      jit_stack, g2h_kind, relocs,
+      reinterpret_cast<uint64_t>(host_to_guest_post_blr_),
+      [&](const A64JitStackFrameReloc& r, uint64_t* new_host_ret) -> bool {
+        if ((r.flags & kA64JitRelocFlagForbidStackSkewSkip) != 0u) {
+          MarkForbidStackSkewSkip(r.guest_func_addr);
+        }
+        Function* base_fn = processor_->ResolveFunction(r.guest_func_addr);
+        if (!base_fn || !base_fn->is_guest()) {
+          XELOGE(
+              "A64Backend::RelocatePureJitStack: ResolveFunction({:08X}) "
+              "failed",
+              r.guest_func_addr);
+          return false;
+        }
+        auto* fn = static_cast<A64Function*>(base_fn);
+        const uint8_t* fn_code = fn->machine_code();
+        const size_t fn_size = fn->machine_code_length();
+        const size_t fn_stack = fn->stack_size();
+        if (!fn_code || fn_size < 4u) {
+          XELOGE(
+              "A64Backend::RelocatePureJitStack: {:08X} has no machine code",
+              r.guest_func_addr);
+          return false;
+        }
+        sm_view.clear();
+        {
+          std::lock_guard<std::mutex> sm_lock(fn->source_map_mutex());
+          const auto& sm = fn->source_map();
+          sm_view.reserve(sm.size());
+          for (const auto& entry : sm) {
+            sm_view.push_back(
+                A64SourceMapViewEntry{entry.guest_address, entry.code_offset});
+          }
+        }
+        size_t new_ret_off = 0;
+        if (!ResolveA64RelocatedReturnOffset(
+                r, fn_code, fn_size, fn->tail_code_offset(),
+                static_cast<uint32_t>(fn_stack), sm_view.data(), sm_view.size(),
+                &new_ret_off)) {
+          XELOGE(
+              "A64Backend::RelocatePureJitStack: failed to match return site "
+              "in {:08X} (kind={}, target_pc={:08X}, ord={}/{}, "
+              "stack_size={}/{})",
+              r.guest_func_addr, static_cast<unsigned>(r.kind),
+              r.guest_target_pc, r.call_ordinal, r.total_calls, fn_stack,
+              r.frame_stack_size);
+          return false;
+        }
+        *new_host_ret =
+            reinterpret_cast<uint64_t>(fn_code) + static_cast<uint64_t>(new_ret_off);
+        return true;
+      });
+  if (!ok) {
+    if (codegen_fp_mismatch) {
+      XELOGE(
+          "A64Backend::RelocatePureJitStack: cold-start relocation failed "
+          "after A64 codegen config change (saved=0x{:X}, current=0x{:X}, "
+          "changed=[{}])",
+          saved_codegen_fp, current_codegen_fp,
+          FormatA64CodegenFingerprintDiff(saved_codegen_fp,
+                                          current_codegen_fp));
+    } else {
+      XELOGE("A64Backend::RelocatePureJitStack: stack relocation failed");
+    }
+  }
+  return ok;
+}
+
+void A64Backend::ResumePureJitStack(void* ctx, const void* saved_stack,
+                                    size_t saved_stack_size, uint32_t g2h_kind,
+                                    uint64_t old_h2g_sp) {
+  assert_not_null(host_to_guest_resume_thunk_);
+  host_to_guest_resume_thunk_(ctx, saved_stack, saved_stack_size, g2h_kind,
+                              old_h2g_sp);
 }
 
 A64BackendStackpoint* A64Backend::AllocStackpoints() {

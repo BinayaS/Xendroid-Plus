@@ -613,16 +613,50 @@ void GraphicsSystem::Resume() {
   paused_.store(false, std::memory_order_seq_cst);
 }
 
+void GraphicsSystem::RebindHostThreadHandle() {
+  if (kernel_state_ && frame_limiter_worker_thread_) {
+    kernel_state_->RebindHostThreadHandle(frame_limiter_worker_thread_.get());
+  }
+  if (command_processor_) {
+    command_processor_->RebindHostThreadHandle();
+  }
+}
+
+bool GraphicsSystem::CanSaveOrRestoreState(std::string* reject_reason) const {
+  if (!command_processor_) {
+    if (reject_reason) {
+      *reject_reason = "no active command processor";
+    }
+    return false;
+  }
+  return command_processor_->CanSaveOrRestoreState(reject_reason);
+}
+
 bool GraphicsSystem::Save(ByteStream* stream) {
+  if (!stream || !command_processor_) {
+    return false;
+  }
   stream->Write<uint32_t>(interrupt_callback_);
   stream->Write<uint32_t>(interrupt_callback_data_);
+  stream->Write<uint32_t>(scaled_aspect_x_);
+  stream->Write<uint32_t>(scaled_aspect_y_);
 
   return command_processor_->Save(stream);
 }
 
 bool GraphicsSystem::Restore(ByteStream* stream) {
+  if (!stream || !command_processor_ ||
+      stream->offset() > stream->data_length() ||
+      stream->data_length() - stream->offset() < 4 * sizeof(uint32_t)) {
+    return false;
+  }
   interrupt_callback_ = stream->Read<uint32_t>();
   interrupt_callback_data_ = stream->Read<uint32_t>();
+  scaled_aspect_x_ = stream->Read<uint32_t>();
+  scaled_aspect_y_ = stream->Read<uint32_t>();
+  last_vblank_guest_tick_.store(0, std::memory_order_release);
+  vblank_period_ticks_.store(0, std::memory_order_release);
+  vblank_skip_period_sample_ = false;
 
   return command_processor_->Restore(stream);
 }

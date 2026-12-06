@@ -25,6 +25,7 @@
 #include "xenia/base/string_buffer.h"
 #include "xenia/base/threading.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/spirv_compatibility.h"
 #include "xenia/gpu/spirv_nonfinite_analysis.h"
 #include "xenia/gpu/spirv_shader.h"
@@ -371,7 +372,8 @@ SpirvShaderTranslator::Features::Features(bool all)
       fragment_shader_sample_interlock(all),
       demote_to_helper_invocation(all),
       fragment_shader_barycentric(all),
-      samples_as_pixels_coarse(all) {}
+      samples_as_pixels_coarse(all),
+      sample_rate_shading(all) {}
 
 bool SpirvShaderTranslator::IsDrawSamplesAsPixelsCoarse() const {
   return IsDrawSamplesAsPixels() && features_.samples_as_pixels_coarse &&
@@ -416,7 +418,8 @@ SpirvShaderTranslator::Features::Features(
       rewrite_scalar_select(vulkan_device->properties().maliRewriteScalarSelect),
       buffer_device_address(vulkan_device->properties().bufferDeviceAddress),
       samples_as_pixels_coarse(
-          vulkan_device->properties().pipelineFragmentShadingRate) {
+          vulkan_device->properties().pipelineFragmentShadingRate),
+      sample_rate_shading(vulkan_device->properties().sampleRateShading) {
   // Check for SPIR-V version override from CVAR.
   const std::string& override_version = cvars::spirv_version_override;
   if (override_version == "1.0") {
@@ -551,6 +554,7 @@ void SpirvShaderTranslator::Reset() {
   input_fragment_coordinates_ = spv::NoResult;
   input_front_facing_ = spv::NoResult;
   input_sample_mask_ = spv::NoResult;
+  input_sample_id_ = spv::NoResult;
   // Barycentric interpolation inputs.
   input_barycentric_coord_ = spv::NoResult;
   input_barycentric_coord_no_persp_ = spv::NoResult;
@@ -616,6 +620,12 @@ void SpirvShaderTranslator::Reset() {
   main_segment_merge_ = nullptr;
   main_segment_guard_merge_ = nullptr;
   main_forward_guest_loops_.clear();
+  forward_cf_ = false;
+  var_forward_active_ = spv::NoResult;
+  var_forward_reach_.clear();
+  forward_section_merge_ = nullptr;
+  forward_loops_.clear();
+  var_forward_ended_ = spv::NoResult;
   main_rect_list_loop_header_ = nullptr;
   main_rect_list_loop_continue_ = nullptr;
   main_rect_list_loop_merge_ = nullptr;
@@ -1289,12 +1299,43 @@ void SpirvShaderTranslator::StartTranslation() {
   main_loop_merge_ = new spv::Block(builder_->getUniqueId(), *function_main_);
 
   // If no jumps, don't create a switch, but still create a loop so exece can
-  // break. Acyclic forward-only shaders use segments instead of OpSwitch.
+  // break. Forward-only shaders use either loop-free guarded forward sections
+  // (vulkan_spirv_structured_forward_cf, Kiwi360 BSD) or forward segments
+  // instead of OpSwitch.
   AnalyzeStructuredJumps();
   if (structured_jumps_.main_switch_needed &&
-      cvars::spirv_forward_jump_segments &&
+      cvars::vulkan_spirv_structured_forward_cf &&
       !current_shader().label_addresses().empty() &&
-      current_shader().has_only_forward_jumps()) {
+      IsForwardOnlyControlFlow()) {
+    structured_jumps_ = StructuredJumps();
+    structured_jumps_.main_switch_needed = false;
+    forward_cf_ = true;
+    // Reinitialized here rather than once, as the rect list loop runs the
+    // guest shader several times.
+    var_forward_active_ = builder_->createVariable(
+        spv::NoPrecision, spv::StorageClassFunction, type_bool_,
+        "xe_var_forward_active");
+    builder_->createStore(builder_->makeBoolConstant(true),
+                          var_forward_active_);
+    for (uint32_t label : current_shader().label_addresses()) {
+      if (!label) {
+        continue;
+      }
+      spv::Id var_reach = builder_->createVariable(
+          spv::NoPrecision, spv::StorageClassFunction, type_bool_,
+          fmt::format("xe_var_forward_reach_{}", label).c_str());
+      builder_->createStore(builder_->makeBoolConstant(false), var_reach);
+      var_forward_reach_[label] = var_reach;
+    }
+    var_forward_ended_ = builder_->createVariable(
+        spv::NoPrecision, spv::StorageClassFunction, type_bool_,
+        "xe_var_forward_ended");
+    builder_->createStore(builder_->makeBoolConstant(false),
+                          var_forward_ended_);
+  } else if (structured_jumps_.main_switch_needed &&
+             cvars::spirv_forward_jump_segments &&
+             !current_shader().label_addresses().empty() &&
+             current_shader().has_only_forward_jumps()) {
     structured_jumps_ = StructuredJumps();
     structured_jumps_.main_switch_needed = false;
     main_forward_segments_ = true;
@@ -1421,7 +1462,9 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
     // Close flow control within the last switch case.
     CloseExecConditionals();
     bool has_main_switch = structured_jumps_.main_switch_needed;
-    if (main_forward_segments_) {
+    if (forward_cf_) {
+      CloseForwardSection();
+    } else if (main_forward_segments_) {
       CloseForwardSegment();
     }
     // After the final exec (if it happened to be not exece, which would already
@@ -1576,10 +1619,14 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
       // Truncating float24 conversion of the rasterizer's own depth rounds
       // towards zero, so the output is always <= the original - announce that
       // to keep coarse early-Z culling possible. Matches SV_DepthLessEqual in
-      // the DXBC backend.
-      if (!current_shader().writes_depth() && !DSV_IsApplyingPolygonOffset() &&
-          GetSpirvShaderModification().pixel.depth_stencil_mode ==
-              Modification::DepthStencilMode::kFloat24Truncating) {
+      // the DXBC backend. Under MSAA, only emit DepthLess when per-sample
+      // shading is guaranteed; evaluating gl_FragCoord.z at pixel center can
+      // exceed a deeper sample's depth and cause early-Z to drop it.
+      if (wave7_spirv::ShouldEmitFloat24DepthLessMode(
+              current_shader().writes_depth(), DSV_IsApplyingPolygonOffset(),
+              GetSpirvShaderModification().pixel.depth_stencil_mode ==
+                  Modification::DepthStencilMode::kFloat24Truncating,
+              IsSampleRate(), features_.sample_rate_shading)) {
         builder_->addExecutionMode(function_main_, spv::ExecutionModeDepthLess);
       }
     }
@@ -1766,6 +1813,26 @@ void SpirvShaderTranslator::ProcessLabel(uint32_t cf_index) {
   // Close flow control within the previous switch case.
   CloseExecConditionals();
 
+  if (forward_cf_) {
+    CloseForwardSection();
+    EnsureBuildPointAvailable();
+    auto reach_it = var_forward_reach_.find(cf_index);
+    if (reach_it != var_forward_reach_.end()) {
+      spv::Id active = builder_->createBinOp(
+          spv::OpLogicalOr, type_bool_,
+          builder_->createLoad(var_forward_active_, spv::NoPrecision),
+          builder_->createLoad(reach_it->second, spv::NoPrecision));
+      active = builder_->createBinOp(
+          spv::OpLogicalAnd, type_bool_, active,
+          builder_->createUnaryOp(
+              spv::OpLogicalNot, type_bool_,
+              builder_->createLoad(var_forward_ended_, spv::NoPrecision)));
+      builder_->createStore(active, var_forward_active_);
+    }
+    OpenForwardSection();
+    return;
+  }
+
   if (main_forward_segments_) {
     CloseForwardSegment();
     OpenForwardSegment(cf_index);
@@ -1815,7 +1882,20 @@ void SpirvShaderTranslator::ProcessExecInstructionEnd(
   if (instr.is_end) {
     // Break out of the main switch (if exists) and the main loop.
     CloseInstructionPredication();
-    if (main_forward_segments_) {
+    if (forward_cf_ && !forward_loops_.empty()) {
+      // Can't break out of several nested loops at once - stop executing
+      // instead so subsequent instructions/labels/loops remain inactive.
+      if (!builder_->getBuildPoint()->isTerminated()) {
+        builder_->createStore(builder_->makeBoolConstant(true),
+                              var_forward_ended_);
+        builder_->createStore(builder_->makeBoolConstant(false),
+                              var_forward_active_);
+      }
+      CloseExecConditionals();
+      CloseForwardSection();
+      OpenForwardSection();
+      return;
+    } else if (main_forward_segments_) {
       if (!builder_->getBuildPoint()->isTerminated()) {
         builder_->createStore(builder_->makeIntConstant(INT32_MAX),
                               var_main_forward_target_);
@@ -1834,6 +1914,11 @@ void SpirvShaderTranslator::ProcessExecInstructionEnd(
 void SpirvShaderTranslator::ProcessLoopStartInstruction(
     const ParsedLoopStartInstruction& instr) {
   // loop il<idx>, L<idx> - loop with loop data il<idx>, end @ L<idx>
+
+  if (forward_cf_) {
+    StructuredLoopStart(instr);
+    return;
+  }
 
   // Loop control is outside execs - actually close the last exec.
   CloseExecConditionals();
@@ -1969,6 +2054,11 @@ void SpirvShaderTranslator::ProcessLoopStartInstruction(
 void SpirvShaderTranslator::ProcessLoopEndInstruction(
     const ParsedLoopEndInstruction& instr) {
   // endloop il<idx>, L<idx> - end loop w/ data il<idx>, head @ L<idx>
+
+  if (forward_cf_) {
+    StructuredLoopEnd(instr);
+    return;
+  }
 
   // Loop control is outside execs - actually close the last exec.
   CloseExecConditionals();
@@ -2276,6 +2366,21 @@ void SpirvShaderTranslator::ProcessJumpInstruction(
 
   if (builder_->getBuildPoint()->isTerminated()) {
     // Unreachable for some reason.
+    return;
+  }
+  if (forward_cf_) {
+    auto reach_it = var_forward_reach_.find(instr.target_address);
+    if (reach_it != var_forward_reach_.end()) {
+      builder_->createStore(builder_->makeBoolConstant(true),
+                            reach_it->second);
+    }
+    builder_->createStore(builder_->makeBoolConstant(false),
+                          var_forward_active_);
+    // Whatever follows up to the next label runs only if the jump was not
+    // taken.
+    CloseExecConditionals();
+    CloseForwardSection();
+    OpenForwardSection();
     return;
   }
   if (main_forward_segments_) {
@@ -4093,14 +4198,24 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
         spv::NoPrecision, spv::StorageClassInput, type_float4_, "gl_FragCoord");
     builder_->addDecoration(input_fragment_coordinates_, spv::DecorationBuiltIn,
                             static_cast<int>(spv::BuiltIn::FragCoord));
-    if (IsSampleRate()) {
-      // Per the Vulkan spec, a Sample-decorated fragment input forces
-      // per-sample shader invocation - no explicit sampleShadingEnable needed.
-      builder_->addCapability(spv::CapabilitySampleRateShading);
-      builder_->addDecoration(input_fragment_coordinates_,
-                              spv::DecorationSample);
-    }
     main_interface_.push_back(input_fragment_coordinates_);
+  }
+
+  // Sample ID input to guarantee true per-sample invocation (e.g. for MSAA
+  // in-PS float24 depth conversion). Never apply DecorationSample to
+  // BuiltIn::FragCoord, which is invalid on a system value and ignored by
+  // Mesa spirv_to_nir / Turnip. Combined with sampleShadingEnable in
+  // VulkanPipelineCache, declaring and statically reading BuiltIn::SampleId
+  // enforces sample-rate shading for both graphics pipelines and
+  // VK_EXT_shader_object.
+  if (IsSampleRate() && features_.sample_rate_shading) {
+    builder_->addCapability(spv::CapabilitySampleRateShading);
+    input_sample_id_ = builder_->createVariable(
+        spv::NoPrecision, spv::StorageClassInput, type_int_, "gl_SampleID");
+    builder_->addDecoration(input_sample_id_, spv::DecorationFlat);
+    builder_->addDecoration(input_sample_id_, spv::DecorationBuiltIn,
+                            static_cast<int>(spv::BuiltIn::SampleId));
+    main_interface_.push_back(input_sample_id_);
   }
 
   // Is front facing.
@@ -4810,6 +4925,319 @@ void SpirvShaderTranslator::UpdateInstructionPredication(bool predicated,
   builder_->setBuildPoint(&predicated_block);
 }
 
+bool SpirvShaderTranslator::IsForwardOnlyControlFlow() const {
+  const Shader& shader = current_shader();
+  const std::vector<uint32_t>& ucode = shader.ucode_data();
+  std::vector<wave7_spirv::ControlFlowNodeInfo> nodes;
+  nodes.reserve(size_t(shader.cf_pair_index_bound()) * 2);
+  for (uint32_t i = 0; i < shader.cf_pair_index_bound(); ++i) {
+    if (size_t(i) * 3 + 3 > ucode.size()) {
+      return false;
+    }
+    ucode::ControlFlowInstruction cf_ab[2];
+    ucode::UnpackControlFlowInstructions(ucode.data() + i * 3, cf_ab);
+    for (uint32_t j = 0; j < 2; ++j) {
+      const ucode::ControlFlowInstruction& cf = cf_ab[j];
+      const uint32_t address = i * 2 + j;
+      switch (cf.opcode()) {
+        case ucode::ControlFlowOpcode::kCondCall:
+          nodes.push_back(
+              {address, wave7_spirv::ControlFlowEdgeKind::kCondCall, 0});
+          break;
+        case ucode::ControlFlowOpcode::kReturn:
+          nodes.push_back(
+              {address, wave7_spirv::ControlFlowEdgeKind::kReturn, 0});
+          break;
+        case ucode::ControlFlowOpcode::kLoopStart:
+          nodes.push_back({address,
+                           wave7_spirv::ControlFlowEdgeKind::kLoopStart,
+                           cf.loop_start.address()});
+          break;
+        case ucode::ControlFlowOpcode::kLoopEnd:
+          nodes.push_back({address, wave7_spirv::ControlFlowEdgeKind::kLoopEnd,
+                           cf.loop_end.address()});
+          break;
+        case ucode::ControlFlowOpcode::kCondJmp:
+          nodes.push_back({address, wave7_spirv::ControlFlowEdgeKind::kCondJmp,
+                           cf.cond_jmp.address()});
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  return wave7_spirv::IsForwardOnlyControlFlowGraph(nodes.data(), nodes.size());
+}
+
+void SpirvShaderTranslator::StoreBoolsIf(
+    spv::Id condition, const std::vector<std::pair<spv::Id, bool>>& stores) {
+  EnsureBuildPointAvailable();
+  spv::Block* merge = new spv::Block(builder_->getUniqueId(),
+                                     builder_->getBuildPoint()->getParent());
+  builder_->createSelectionMerge(merge, spv::SelectionControlMaskNone);
+  spv::Block& then_block = builder_->makeNewBlock();
+  builder_->createConditionalBranch(condition, &then_block, merge);
+  builder_->setBuildPoint(&then_block);
+  for (const auto& [variable, value] : stores) {
+    builder_->createStore(builder_->makeBoolConstant(value), variable);
+  }
+  builder_->createBranch(merge);
+  then_block.getParent().addBlock(merge);
+  builder_->setBuildPoint(merge);
+}
+
+void SpirvShaderTranslator::StructuredLoopStart(
+    const ParsedLoopStartInstruction& instr) {
+  CloseExecConditionals();
+  CloseForwardSection();
+
+  // The pushes and the zero count check only happen if control reaches here.
+  OpenForwardSection();
+
+  id_vector_temp_.clear();
+  id_vector_temp_.push_back(builder_->makeIntConstant(1));
+  id_vector_temp_.push_back(
+      builder_->makeIntConstant(int(instr.loop_constant_index >> 2)));
+  id_vector_temp_.push_back(
+      builder_->makeIntConstant(int(instr.loop_constant_index & 3)));
+  spv::Id loop_constant =
+      builder_->createLoad(builder_->createAccessChain(
+                               spv::StorageClassUniform,
+                               uniform_bool_loop_constants_, id_vector_temp_),
+                           spv::NoPrecision);
+  spv::Id const_int_8 = builder_->makeIntConstant(8);
+
+  // Push the count (same as the program counter switch path).
+  spv::Id loop_count_stack_old =
+      builder_->createLoad(var_main_loop_count_, spv::NoPrecision);
+  spv::Id loop_count_new =
+      builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, loop_constant,
+                            const_int_0_, const_int_8);
+  id_vector_temp_.clear();
+  id_vector_temp_.push_back(loop_count_new);
+  for (unsigned int i = 0; i < 3; ++i) {
+    id_vector_temp_.push_back(
+        builder_->createCompositeExtract(loop_count_stack_old, type_uint_, i));
+  }
+  builder_->createStore(
+      builder_->createCompositeConstruct(type_uint4_, id_vector_temp_),
+      var_main_loop_count_);
+
+  // Push aL.
+  spv::Id address_relative_stack_old =
+      builder_->createLoad(var_main_loop_address_, spv::NoPrecision);
+  id_vector_temp_.clear();
+  if (instr.is_repeat) {
+    id_vector_temp_.emplace_back();
+  } else {
+    id_vector_temp_.push_back(builder_->createUnaryOp(
+        spv::OpBitcast, type_int_,
+        builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_,
+                              loop_constant, const_int_8, const_int_8)));
+  }
+  for (unsigned int i = 0; i < 3; ++i) {
+    id_vector_temp_.push_back(builder_->createCompositeExtract(
+        address_relative_stack_old, type_int_, i));
+  }
+  if (instr.is_repeat) {
+    id_vector_temp_[0] = id_vector_temp_[1];
+  }
+  builder_->createStore(
+      builder_->createCompositeConstruct(type_int4_, id_vector_temp_),
+      var_main_loop_address_);
+
+  // A zero count skips the loop, like a jump to the skip label (not popping,
+  // as with the program counter switch).
+  std::vector<std::pair<spv::Id, bool>> skip_stores;
+  auto skip_reach_it = var_forward_reach_.find(instr.loop_skip_address);
+  if (skip_reach_it != var_forward_reach_.end()) {
+    skip_stores.emplace_back(skip_reach_it->second, true);
+  }
+  skip_stores.emplace_back(var_forward_active_, false);
+  StoreBoolsIf(builder_->createBinOp(spv::OpIEqual, type_bool_,
+                                     loop_count_new, const_uint_0_),
+               skip_stores);
+  CloseForwardSection();
+
+  // The host loop. Its body is guarded, so it also runs (and leaves at once)
+  // when control didn't reach the guest loop.
+  EnsureBuildPointAvailable();
+  ForwardLoop loop;
+  loop.skip_address = instr.loop_skip_address;
+  loop.var_continue = builder_->createVariable(
+      spv::NoPrecision, spv::StorageClassFunction, type_bool_,
+      fmt::format("xe_var_forward_loop_continue_{}", instr.loop_skip_address)
+          .c_str());
+  spv::Function& function = builder_->getBuildPoint()->getParent();
+  loop.header = &builder_->makeNewBlock();
+  spv::Block& body = builder_->makeNewBlock();
+  loop.continue_block = new spv::Block(builder_->getUniqueId(), function);
+  loop.merge = new spv::Block(builder_->getUniqueId(), function);
+  builder_->createBranch(loop.header);
+  builder_->setBuildPoint(loop.header);
+  uint_vector_temp_.clear();
+  builder_->createLoopMerge(loop.merge, loop.continue_block,
+                            spv::LoopControlDontUnrollMask, uint_vector_temp_);
+  builder_->createBranch(&body);
+  builder_->setBuildPoint(&body);
+  builder_->createStore(builder_->makeBoolConstant(false), loop.var_continue);
+  forward_loops_.push_back(loop);
+  OpenForwardSection();
+}
+
+void SpirvShaderTranslator::StructuredLoopEnd(
+    const ParsedLoopEndInstruction& instr) {
+  CloseExecConditionals();
+  CloseForwardSection();
+  assert_false(forward_loops_.empty());
+  if (forward_loops_.empty()) {
+    return;
+  }
+  ForwardLoop loop = forward_loops_.back();
+  forward_loops_.pop_back();
+
+  // Only if control reaches the end of the body.
+  OpenForwardSection();
+
+  spv::Id loop_count_stack_old =
+      builder_->createLoad(var_main_loop_count_, spv::NoPrecision);
+  spv::Id loop_count = builder_->createBinOp(
+      spv::OpISub, type_uint_,
+      builder_->createCompositeExtract(loop_count_stack_old, type_uint_, 0),
+      builder_->makeUintConstant(1));
+  spv::Id address_relative_stack_old =
+      builder_->createLoad(var_main_loop_address_, spv::NoPrecision);
+  // Continue if (loop_count != 0), with a predicated break as in the program
+  // counter switch path.
+  bool break_is_true = instr.is_predicated_break && instr.predicate_condition;
+  spv::Id condition =
+      builder_->createBinOp(break_is_true ? spv::OpIEqual : spv::OpINotEqual,
+                            type_bool_, loop_count, const_uint_0_);
+  if (instr.is_predicated_break) {
+    condition = builder_->createBinOp(
+        instr.predicate_condition ? spv::OpLogicalOr : spv::OpLogicalAnd,
+        type_bool_, condition,
+        builder_->createLoad(var_main_predicate_, spv::NoPrecision));
+  }
+  spv::Id continue_condition =
+      break_is_true
+          ? builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, condition)
+          : condition;
+
+  spv::Block* if_merge = new spv::Block(
+      builder_->getUniqueId(), builder_->getBuildPoint()->getParent());
+  builder_->createSelectionMerge(if_merge, spv::SelectionControlMaskNone);
+  spv::Block& continue_case = builder_->makeNewBlock();
+  spv::Block& break_case = builder_->makeNewBlock();
+  builder_->createConditionalBranch(continue_condition, &continue_case,
+                                    &break_case);
+
+  // Continue: decrement, step aL, reset the labels inside the body.
+  builder_->setBuildPoint(&continue_case);
+  builder_->createStore(builder_->createCompositeInsert(
+                            loop_count, loop_count_stack_old, type_uint4_, 0),
+                        var_main_loop_count_);
+  id_vector_temp_.clear();
+  id_vector_temp_.push_back(builder_->makeIntConstant(1));
+  id_vector_temp_.push_back(
+      builder_->makeIntConstant(int(instr.loop_constant_index >> 2)));
+  id_vector_temp_.push_back(
+      builder_->makeIntConstant(int(instr.loop_constant_index & 3)));
+  spv::Id loop_constant =
+      builder_->createLoad(builder_->createAccessChain(
+                               spv::StorageClassUniform,
+                               uniform_bool_loop_constants_, id_vector_temp_),
+                           spv::NoPrecision);
+  spv::Id address_relative_old = builder_->createCompositeExtract(
+      address_relative_stack_old, type_int_, 0);
+  builder_->createStore(
+      builder_->createCompositeInsert(
+          builder_->createBinOp(
+              spv::OpIAdd, type_int_, address_relative_old,
+              builder_->createTriOp(
+                  spv::OpBitFieldSExtract, type_int_,
+                  builder_->createUnaryOp(spv::OpBitcast, type_int_,
+                                          loop_constant),
+                  builder_->makeIntConstant(16), builder_->makeIntConstant(8))),
+          address_relative_stack_old, type_int4_, 0),
+      var_main_loop_address_);
+  for (const auto& [label, var_reach] : var_forward_reach_) {
+    if (label >= instr.loop_body_address && label < loop.skip_address) {
+      builder_->createStore(builder_->makeBoolConstant(false), var_reach);
+    }
+  }
+  builder_->createStore(builder_->makeBoolConstant(true), loop.var_continue);
+  builder_->createBranch(if_merge);
+
+  // Break: pop the loop counter and the relative address stacks.
+  builder_->setBuildPoint(&break_case);
+  id_vector_temp_.clear();
+  for (unsigned int i = 1; i < 4; ++i) {
+    id_vector_temp_.push_back(
+        builder_->createCompositeExtract(loop_count_stack_old, type_uint_, i));
+  }
+  id_vector_temp_.push_back(const_uint_0_);
+  builder_->createStore(
+      builder_->createCompositeConstruct(type_uint4_, id_vector_temp_),
+      var_main_loop_count_);
+  id_vector_temp_.clear();
+  for (unsigned int i = 1; i < 4; ++i) {
+    id_vector_temp_.push_back(builder_->createCompositeExtract(
+        address_relative_stack_old, type_int_, i));
+  }
+  id_vector_temp_.push_back(const_int_0_);
+  builder_->createStore(
+      builder_->createCompositeConstruct(type_int4_, id_vector_temp_),
+      var_main_loop_address_);
+  builder_->createBranch(if_merge);
+
+  break_case.getParent().addBlock(if_merge);
+  builder_->setBuildPoint(if_merge);
+  CloseForwardSection();
+
+  // Continue block with the back edge.
+  EnsureBuildPointAvailable();
+  builder_->createBranch(loop.continue_block);
+  spv::Function& function = loop.continue_block->getParent();
+  function.addBlock(loop.continue_block);
+  builder_->setBuildPoint(loop.continue_block);
+  builder_->createConditionalBranch(
+      builder_->createLoad(loop.var_continue, spv::NoPrecision), loop.header,
+      loop.merge);
+  function.addBlock(loop.merge);
+  builder_->setBuildPoint(loop.merge);
+  // Leaving normally keeps "active"; a jump out or exece has cleared it.
+  OpenForwardSection();
+}
+
+void SpirvShaderTranslator::OpenForwardSection() {
+  assert_null(forward_section_merge_);
+  EnsureBuildPointAvailable();
+  spv::Id active = builder_->createLoad(var_forward_active_, spv::NoPrecision);
+  forward_section_merge_ = new spv::Block(
+      builder_->getUniqueId(), builder_->getBuildPoint()->getParent());
+  builder_->createSelectionMerge(forward_section_merge_,
+                                 spv::SelectionControlDontFlattenMask);
+  spv::Block& inner_block = builder_->makeNewBlock();
+  builder_->createConditionalBranch(active, &inner_block,
+                                    forward_section_merge_);
+  builder_->setBuildPoint(&inner_block);
+}
+
+void SpirvShaderTranslator::CloseForwardSection() {
+  if (!forward_section_merge_) {
+    return;
+  }
+  CloseExecConditionals();
+  spv::Block& inner_block = *builder_->getBuildPoint();
+  if (!inner_block.isTerminated()) {
+    builder_->createBranch(forward_section_merge_);
+  }
+  inner_block.getParent().addBlock(forward_section_merge_);
+  builder_->setBuildPoint(forward_section_merge_);
+  forward_section_merge_ = nullptr;
+}
+
 void SpirvShaderTranslator::CloseInstructionPredication() {
   if (!cf_instruction_predicate_merge_) {
     return;
@@ -4940,8 +5368,43 @@ spv::Id SpirvShaderTranslator::LoadOperandStorage(
       vec4_pointer = builder_->createAccessChain(
           spv::StorageClassFunction, var_main_registers_, id_vector_temp_util_);
       break;
-    case InstructionStorageSource::kConstantFloat:
+    case InstructionStorageSource::kConstantFloat: {
       assert_true(uniform_float_constants_ != spv::NoResult);
+      if (cvars::spirv_bounds_check_float_constants &&
+          operand.storage_addressing_mode !=
+              InstructionStorageAddressingMode::kAbsolute) {
+        // Xenos / D3D12 CBV hardware returns vec4(0.0) for out-of-bounds
+        // dynamic float constant accesses (uint(index) >= float_count), which
+        // can occur when storage_index + a0 exceeds 255 (e.g. c[76+a0] with
+        // maxas clamping a0 to [0, 255]) or when maxa yields a negative index.
+        // Vulkan robustBufferAccess permits OOB UBO reads to return arbitrary
+        // data from anywhere inside the backing 2 MiB upload pool VkBuffer
+        // (adjacent draws' constant slices). Clamp the access index to 0 and
+        // select vec4(0.0) when out of bounds, using a bvec4 condition for
+        // SPIR-V 1.3 / Mali Valhall compatibility.
+        const uint32_t float_count =
+            current_shader().constant_register_map().float_count;
+        spv::Id index_uint =
+            builder_->createUnaryOp(spv::OpBitcast, type_uint_, index);
+        spv::Id in_bounds = builder_->createBinOp(
+            spv::OpULessThan, type_bool_, index_uint,
+            builder_->makeUintConstant(float_count));
+        spv::Id safe_index = builder_->createTriOp(
+            spv::OpSelect, type_uint_, in_bounds, index_uint, const_uint_0_);
+        id_vector_temp_util_.clear();
+        // The first and the only structure member.
+        id_vector_temp_util_.push_back(const_int_0_);
+        // Array element (always in [0, float_count - 1]).
+        id_vector_temp_util_.push_back(safe_index);
+        vec4_pointer = builder_->createAccessChain(spv::StorageClassUniform,
+                                                   uniform_float_constants_,
+                                                   id_vector_temp_util_);
+        spv::Id loaded = builder_->createLoad(vec4_pointer, spv::NoPrecision);
+        return builder_->createTriOp(
+            spv::OpSelect, type_float4_,
+            builder_->smearScalar(spv::NoPrecision, in_bounds, type_bool4_),
+            loaded, const_float4_0_);
+      }
       id_vector_temp_util_.clear();
       // The first and the only structure member.
       id_vector_temp_util_.push_back(const_int_0_);
@@ -4951,6 +5414,7 @@ spv::Id SpirvShaderTranslator::LoadOperandStorage(
                                                  uniform_float_constants_,
                                                  id_vector_temp_util_);
       break;
+    }
     default:
       assert_unhandled_case(operand.storage_source);
   }

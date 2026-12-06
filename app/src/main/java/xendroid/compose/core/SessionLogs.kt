@@ -5,7 +5,11 @@ import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
+import xendroid.compose.Application
 import xendroid.compose.Utils
+import xendroid.compose.sessions.Tombstones
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.text.SimpleDateFormat
@@ -195,38 +199,149 @@ object SessionLogs {
         }
     }
 
+    private fun primaryAbi(): String? =
+        Build.SUPPORTED_ABIS.firstOrNull()?.takeIf { it.isNotBlank() }
+
+    private fun readStreamBounded(input: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(minOf(64 * 1024, maxBytes.coerceAtLeast(1)))
+        while (out.size() < maxBytes) {
+            val r = input.read(buf, 0, minOf(buf.size, maxBytes - out.size()))
+            if (r < 0) break
+            out.write(buf, 0, r)
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Read-only snapshot of recent API 30+ process exit reasons (CRASH, CRASH_NATIVE, ANR,
+     * LOW_MEMORY, SIGNALED, ...) formatted and PII-redacted via [ExitInfoFormatter].
+     * Never advances [EXIT_TS_MARKER], so cold-start shelving still archives new exits.
+     */
+    fun collectLiveExitInfoSummary(
+        context: Context,
+        maxRecords: Int = ExitInfoFormatter.DEFAULT_MAX_RECORDS,
+    ): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return runCatching {
+            Api30ExitInfo.collectLiveExitInfoSummary(context, maxRecords, primaryAbi())
+        }.onFailure { Log.w(TAG, "Collecting live ApplicationExitInfo failed", it) }.getOrNull()
+    }
+
     /** Exit reasons newer than the last shelve (crash/ANR/OOM/...), API 30+,
-     *  with the platform trace attached for crashes and ANRs. */
+     *  with structured redacted summaries and platform traces for crashes and ANRs. */
     private fun writeExitInfo(context: Context, logsDir: File, zip: ZipOutputStream) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         runCatching {
+            Api30ExitInfo.writeExitInfo(context, logsDir, zip, primaryAbi())
+        }
+    }
+
+    /** Isolated API 30+ helper so ART on API 29 never soft-verifies ApplicationExitInfo references. */
+    @RequiresApi(Build.VERSION_CODES.R)
+    private object Api30ExitInfo {
+        fun collectLiveExitInfoSummary(
+            context: Context,
+            maxRecords: Int,
+            abi: String?,
+        ): String? {
+            val am = context.getSystemService(ActivityManager::class.java) ?: return null
+            val limit = maxRecords.coerceIn(1, 16)
+            val infos = am.getHistoricalProcessExitReasons(null, 0, limit)
+            if (infos.isEmpty()) return null
+            val records = infos.take(limit).map { info ->
+                var nativeSummary: String? = null
+                var anrSummary: String? = null
+                if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                ) {
+                    nativeSummary = runCatching {
+                        info.traceInputStream?.use { trace ->
+                            ExitInfoFormatter.formatTombstoneSummary(Tombstones.read(trace), abi = abi)
+                        }
+                    }.getOrNull()
+                } else if (info.reason == ApplicationExitInfo.REASON_ANR) {
+                    anrSummary = runCatching {
+                        info.traceInputStream?.use { trace ->
+                            val raw = readStreamBounded(trace, ExitInfoFormatter.MAX_TRACE_BYTES + 1)
+                            ExitInfoFormatter.formatAnrTraceSummary(String(raw, Charsets.UTF_8))
+                        }
+                    }.getOrNull()
+                }
+                ExitInfoFormatter.ExitRecord(
+                    reasonCode = info.reason,
+                    processName = info.processName.orEmpty(),
+                    pid = info.pid,
+                    timestampMs = info.timestamp,
+                    status = info.status,
+                    pssKiB = info.pss,
+                    rssKiB = info.rss,
+                    importance = info.importance,
+                    description = info.description,
+                    nativeTraceSummary = nativeSummary,
+                    anrTraceSummary = anrSummary,
+                )
+            }
+            return ExitInfoFormatter.formatRecords(records, maxRecords = limit).takeIf { it.isNotBlank() }
+        }
+
+        fun writeExitInfo(
+            context: Context,
+            logsDir: File,
+            zip: ZipOutputStream,
+            abi: String?,
+        ) {
             val marker = File(logsDir, EXIT_TS_MARKER)
             val lastSeen = marker.takeIf { it.isFile }?.readText()?.toLongOrNull() ?: 0L
-            val am = context.getSystemService(ActivityManager::class.java)
+            val am = context.getSystemService(ActivityManager::class.java) ?: return
             val infos = am.getHistoricalProcessExitReasons(null, 0, 16)
                 .filter { it.timestamp > lastSeen }
+                .take(ExitInfoFormatter.DEFAULT_MAX_RECORDS)
             if (infos.isEmpty()) return
-            zip.putNextEntry(ZipEntry("exit-info.txt"))
-            zip.write(infos.joinToString("\n") { it.toString() }.toByteArray())
-            zip.closeEntry()
+            val records = infos.map { info ->
+                ExitInfoFormatter.ExitRecord(
+                    reasonCode = info.reason,
+                    processName = info.processName.orEmpty(),
+                    pid = info.pid,
+                    timestampMs = info.timestamp,
+                    status = info.status,
+                    pssKiB = info.pss,
+                    rssKiB = info.rss,
+                    importance = info.importance,
+                    description = info.description,
+                )
+            }
+            val formatted = ExitInfoFormatter.formatRecords(records)
+            if (formatted.isNotBlank()) {
+                zip.putNextEntry(ZipEntry("exit-info.txt"))
+                zip.write(formatted.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+            }
             infos.forEachIndexed { i, info ->
                 if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
-                    info.reason == ApplicationExitInfo.REASON_ANR) {
+                    info.reason == ApplicationExitInfo.REASON_ANR
+                ) {
                     runCatching {
                         info.traceInputStream?.use { trace ->
-                            val name = if (info.reason ==
-                                ApplicationExitInfo.REASON_CRASH_NATIVE)
-                                "exit-trace-$i.tombstone.pb" else "exit-trace-$i.txt"
-                            zip.putNextEntry(ZipEntry(name))
-                            var left = MAX_TRACE_BYTES
-                            val buf = ByteArray(64 * 1024)
-                            while (left > 0) {
-                                val r = trace.read(buf, 0,
-                                    minOf(buf.size.toLong(), left).toInt())
-                                if (r < 0) break
-                                zip.write(buf, 0, r); left -= r
-                            }
+                            val rawBytes = readStreamBounded(trace, MAX_TRACE_BYTES.toInt())
+                            val isNative = info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE
+                            val rawName = if (isNative) "exit-trace-$i.tombstone.pb" else "exit-trace-$i.txt"
+                            zip.putNextEntry(ZipEntry(rawName))
+                            zip.write(rawBytes)
                             zip.closeEntry()
+
+                            val summary = if (isNative && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                ExitInfoFormatter.formatTombstoneSummary(rawBytes, abi = abi)
+                            } else if (!isNative) {
+                                ExitInfoFormatter.formatAnrTraceSummary(String(rawBytes, Charsets.UTF_8))
+                            } else {
+                                null
+                            }
+                            if (!summary.isNullOrBlank()) {
+                                zip.putNextEntry(ZipEntry("exit-trace-$i-summary.txt"))
+                                zip.write(summary.toByteArray(Charsets.UTF_8))
+                                zip.closeEntry()
+                            }
                         }
                     }
                 }
@@ -245,7 +360,7 @@ object SessionLogs {
     /** Bundles every shelved session zip plus the CURRENT run's live logs
      *  into Download/xendroid-logs-<stamp>.zip. Live files are snapshot
      *  prefixes (the emulator/capture keep appending); safe to read. */
-    fun exportAll(): File? {
+    fun exportAll(context: Context? = null): File? {
         val xeLog = File(Utils.get_log_file_path())
         val logsDir = File(xeLog.parentFile, "logs")
         val shelved = logsDir.listFiles { f ->
@@ -255,7 +370,9 @@ object SessionLogs {
             xeLog to "current/xe.log",
             File(logsDir, CAPTURE_NAME) to "current/logcat.txt",
         ).filter { it.first.isFile && it.first.length() > 0 }
-        if (shelved.isEmpty() && current.isEmpty()) return null
+        val resolvedContext = context ?: runCatching { Application.ctx }.getOrNull()
+        val liveExitSummary = resolvedContext?.let { collectLiveExitInfoSummary(it) }
+        if (shelved.isEmpty() && current.isEmpty() && liveExitSummary == null) return null
 
         val downloads = android.os.Environment.getExternalStoragePublicDirectory(
             android.os.Environment.DIRECTORY_DOWNLOADS).apply { mkdirs() }
@@ -272,6 +389,11 @@ object SessionLogs {
                 for ((f, entryName) in current) {
                     zip.putNextEntry(ZipEntry(entryName))
                     copyTail(f, zip, MAX_SHELVED_BYTES)
+                    zip.closeEntry()
+                }
+                if (liveExitSummary != null) {
+                    zip.putNextEntry(ZipEntry("current/exit-info-live.txt"))
+                    zip.write(liveExitSummary.toByteArray(Charsets.UTF_8))
                     zip.closeEntry()
                 }
             }
@@ -292,19 +414,38 @@ object SessionLogs {
         val histories = logsDir.listFiles { f ->
             f.name.startsWith("session_") && f.name.endsWith(".zip")
         }?.sortedBy { it.lastModified() }?.filter { selectedId == null || it.name == selectedId } ?: emptyList()
+        val includeCurrent = selectedId == null || selectedId == CURRENT_ID
         val current = listOf(
             xeLog to "xe.log",
             File(logsDir, CAPTURE_NAME) to "logcat.txt",
             File(logsDir, CONTEXT_NAME) to "context.json",
-        ).filter { (selectedId == null || selectedId == CURRENT_ID) && it.first.isFile && it.first.length() > 0 }
+        ).filter { includeCurrent && it.first.isFile && it.first.length() > 0 }.toMutableList()
 
         val sharedDir = File(context.cacheDir, "shared-logs").apply { mkdirs() }
         sharedDir.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 86_400_000L }
             ?.forEach { it.delete() }
+        var liveExitTemp: File? = null
+        if (includeCurrent) {
+            val liveExitSummary = collectLiveExitInfoSummary(context)
+            if (liveExitSummary != null) {
+                liveExitTemp = runCatching {
+                    File.createTempFile(".exit-info-live.", ".txt", sharedDir).apply {
+                        writeText(liveExitSummary, Charsets.UTF_8)
+                    }
+                }.getOrNull()
+                if (liveExitTemp != null) {
+                    current += liveExitTemp to "exit-info-live.txt"
+                }
+            }
+        }
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
-        return SanitizedSessionExport.create(
-            File(sharedDir, "xendroid-diagnostics-$stamp.zip"), histories, current,
-        )
+        return try {
+            SanitizedSessionExport.create(
+                File(sharedDir, "xendroid-diagnostics-$stamp.zip"), histories, current,
+            )
+        } finally {
+            liveExitTemp?.delete()
+        }
     }
 
     /** Unprivileged logcat sees exactly this uid's entries (both processes);

@@ -18,6 +18,7 @@
 #include <arm_neon.h>
 #endif
 
+#include "xenia/apu/xma_context_atomic.h"
 #include "xenia/apu/xma_helpers.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/logging.h"
@@ -240,6 +241,11 @@ bool XmaContextNew::Work() {
     current_frame_remaining_subframes_ = 0;
     advance_ = {};
   }
+  if (pending_buffer_start_ &&
+      (data.input_buffer_read_offset != held_offset_ ||
+       data.current_buffer != held_buffer_)) {
+    pending_buffer_start_ = false;
+  }
 
   RingBuffer output_rb = PrepareOutputRingBuffer(&data);
 
@@ -376,12 +382,30 @@ bool XmaContextNew::Work() {
 void XmaContextNew::Enable() { set_is_enabled(true); }
 
 void XmaContextNew::Clear() {
-  std::lock_guard<xe_mutex> lock(lock_);
+  {
+    auto lock = LockCooperative();
 
-  auto context_ptr = memory()->TranslateVirtual(guest_ptr());
-  XMA_CONTEXT_DATA data(context_ptr);
-  ClearLocked(&data);
-  data.Store(context_ptr);
+    auto context_ptr = memory()->TranslateVirtual(guest_ptr());
+    XMA_CONTEXT_DATA data(context_ptr);
+    ClearLocked(&data);
+    data.Store(context_ptr);
+  }
+  kick_handshake_.NotifyFiberWaitersIfAny();
+}
+
+void XmaContextNew::ResetHostStateLocked() {
+  set_is_enabled(false);
+  remaining_subframe_blocks_in_output_buffer_ = 0;
+  current_frame_remaining_subframes_ = 0;
+  current_frame_end_block_ = 0;
+  frame_skipped_ = false;
+  advance_ = {};
+  decode_stop_ = kDecodeStop::kNone;
+  held_offset_ = 0;
+  held_subframe_ = 0;
+  held_buffer_ = 0;
+  pending_buffer_start_ = false;
+  FlushDecoder();
 }
 
 void XmaContextNew::ClearLocked(XMA_CONTEXT_DATA* data) {
@@ -395,11 +419,7 @@ void XmaContextNew::ClearLocked(XMA_CONTEXT_DATA* data) {
   data->output_buffer_read_offset = 0;
   data->output_buffer_write_offset = 0;
 
-  current_frame_remaining_subframes_ = 0;
-  current_frame_end_block_ = 0;
-  frame_skipped_ = false;
-  advance_ = {};
-  FlushDecoder();
+  ResetHostStateLocked();
 }
 
 void XmaContextNew::FlushDecoder() {
@@ -413,12 +433,15 @@ void XmaContextNew::FlushDecoder() {
 void XmaContextNew::Disable() { set_is_enabled(false); }
 
 void XmaContextNew::Release() {
-  // Lock it in case the decoder thread is working on it now.
-  std::lock_guard<xe_mutex> lock(lock_);
-  assert_true(is_allocated());
+  {
+    // Lock cooperatively in case the decoder thread is working on it now.
+    auto lock = LockCooperative();
+    assert_true(is_allocated());
 
-  set_is_allocated(false);
-  FlushDecoder();
+    set_is_allocated(false);
+    ResetHostStateLocked();
+  }
+  kick_handshake_.NotifyFiberWaitersIfAny();
 }
 
 int XmaContextNew::GetSampleRate(int id) {
@@ -444,24 +467,26 @@ void XmaContextNew::Consume(RingBuffer* XE_RESTRICT output_rb,
     return;
   }
 
-  // Guard against subframe_decode_count == 0 which would cause zero progress
-  // and an infinite loop in Work(). Treat 0 as 1 (minimum progress).
-  const uint8_t effective_sdc =
-      std::max(static_cast<uint32_t>(1), data->subframe_decode_count);
-  // A pass writes whole subframes, two blocks each in stereo.
-  const int8_t subframes_to_write =
-      std::min((int8_t)current_frame_remaining_subframes_,
-               (int8_t)(effective_sdc << data->is_stereo));
+  // A pass writes whole subframes, two blocks each in stereo, clamped by the
+  // remaining free blocks in the output ring so consume-only contexts never
+  // overwrite unread PCM.
+  const int32_t subframes_to_write = ClampXmaConsumeSubframeBlocks(
+      current_frame_remaining_subframes_, data->subframe_decode_count,
+      bool(data->is_stereo), remaining_subframe_blocks_in_output_buffer_);
+  if (subframes_to_write <= 0) {
+    return;
+  }
 
-  const int8_t raw_frame_read_offset =
+  const int32_t raw_frame_read_offset =
       current_frame_end_block_ - current_frame_remaining_subframes_;
 
   output_rb->Write(
       raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset),
-      subframes_to_write * kOutputBytesPerBlock);
+      static_cast<size_t>(subframes_to_write) * kOutputBytesPerBlock);
 
   remaining_subframe_blocks_in_output_buffer_ -= subframes_to_write;
-  current_frame_remaining_subframes_ -= subframes_to_write;
+  current_frame_remaining_subframes_ -=
+      static_cast<uint8_t>(subframes_to_write);
 
   XELOGAPU("XmaContext {}: Consume: {} - {} - {} - {} - {}", id(),
            remaining_subframe_blocks_in_output_buffer_,
@@ -486,15 +511,64 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
     XELOGAPU("XmaContext {}: Current buffer {} invalid, swapping to other",
              id(), data->current_buffer);
     SwapInputBuffer(data);
+    pending_buffer_start_ = true;
     if (!data->IsCurrentInputBufferValid()) {
       XELOGAPU("XmaContext {}: Both buffers invalid after swap, aborting",
                id());
       return;
     }
-    const uint32_t first_frame_offset =
-        xma::GetPacketFrameOffset(GetCurrentInputBuffer(data));
-    if (first_frame_offset <= kMaxFrameSizeinBits) {
-      data->input_buffer_read_offset = first_frame_offset;
+  }
+
+  if (!data->output_buffer_block_count) {
+    XELOGE("XmaContext {}: Error - Received 0 for output_buffer_block_count!",
+           id());
+    return;
+  }
+
+  if (pending_buffer_start_) {
+    pending_buffer_start_ = false;
+    const uint32_t current_input_size = GetCurrentInputBufferSize(data);
+    const uint32_t current_input_packet_count =
+        current_input_size / kBytesPerPacket;
+    const uint32_t start_packet_index =
+        data->input_buffer_read_offset / kBitsPerPacket;
+    const kNextFrame resolved =
+        FindNextFrame(data, start_packet_index, current_input_packet_count);
+    for (uint32_t i = 0; i < resolved.buffers_consumed_; ++i) {
+      SwapInputBuffer(data);
+    }
+    data->input_buffer_read_offset = resolved.offset_;
+    pending_buffer_start_ = resolved.pending_buffer_start_;
+    if (!data->IsCurrentInputBufferValid()) {
+      return;
+    }
+  }
+
+  // Offset 0 (or any packet-aligned bit offset, compatible with XmaContextOld)
+  // resolves the packet's first frame offset rather than tripping a permanent
+  // kParserErrorNoFrame.
+  if (data->input_buffer_read_offset % kBitsPerPacket == 0) {
+    const uint32_t current_input_size = GetCurrentInputBufferSize(data);
+    const uint32_t current_input_packet_count =
+        current_input_size / kBytesPerPacket;
+    const uint32_t start_packet_index =
+        data->input_buffer_read_offset / kBitsPerPacket;
+    if (!data->GetCurrentInputBufferAddress() ||
+        start_packet_index >= current_input_packet_count) {
+      XELOGAPU("XmaContext {}: Packet-aligned read offset {} out of bounds",
+               id(), data->input_buffer_read_offset);
+      StopOnParserError(data, kParserErrorNoFrame);
+      return;
+    }
+    const kNextFrame resolved =
+        FindNextFrame(data, start_packet_index, current_input_packet_count);
+    for (uint32_t i = 0; i < resolved.buffers_consumed_; ++i) {
+      SwapInputBuffer(data);
+    }
+    data->input_buffer_read_offset = resolved.offset_;
+    pending_buffer_start_ = resolved.pending_buffer_start_;
+    if (!data->IsCurrentInputBufferValid()) {
+      return;
     }
   }
 
@@ -506,12 +580,6 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
   const bool at_loop_end =
       data->loop_count > 0 && data->input_buffer_read_offset == data->loop_end;
   const bool is_loop_end_frame = IsLoopEndFrame(data);
-
-  if (!data->output_buffer_block_count) {
-    XELOGE("XmaContext {}: Error - Received 0 for output_buffer_block_count!",
-           id());
-    return;
-  }
 
   XELOGAPU(
       "Processing context {} (offset {}, buffer {}, ptr {:p}, output buffer "
@@ -559,6 +627,7 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
       SwapInputBuffer(data);
     }
     data->input_buffer_read_offset = next.offset_;
+    pending_buffer_start_ = next.pending_buffer_start_;
     return;
   }
 
@@ -775,15 +844,18 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
   const bool split_into_other_buffer =
       split_tail_bits && next_packet_index >= current_input_packet_count;
   AdvanceAfterFrame(data, next.offset_, next.buffers_consumed_, false,
-                    next.buffers_consumed_ && !split_into_other_buffer);
+                    next.buffers_consumed_ && !split_into_other_buffer,
+                    next.pending_buffer_start_);
 }
 
 void XmaContextNew::AdvanceAfterFrame(XMA_CONTEXT_DATA* data, uint32_t offset,
                                       uint32_t buffers_consumed, bool loop_jump,
-                                      bool ends_pass) {
+                                      bool ends_pass,
+                                      bool pending_buffer_start) {
   advance_.pending_ = true;
   advance_.loop_jump_ = loop_jump;
   advance_.ends_pass_ = loop_jump || ends_pass;
+  advance_.pending_buffer_start_ = pending_buffer_start;
   advance_.offset_ = offset;
   advance_.buffers_consumed_ = buffers_consumed;
   if (!current_frame_remaining_subframes_) {
@@ -800,6 +872,7 @@ void XmaContextNew::ApplyAdvance(XMA_CONTEXT_DATA* data) {
   // The next frame starts at its first subframe.
   data->decode_subframe = 0;
   if (advance.loop_jump_) {
+    pending_buffer_start_ = false;
     UpdateLoopStatus(data);
     return;
   }
@@ -807,6 +880,7 @@ void XmaContextNew::ApplyAdvance(XMA_CONTEXT_DATA* data) {
     SwapInputBuffer(data);
   }
   data->input_buffer_read_offset = advance.offset_;
+  pending_buffer_start_ = advance.pending_buffer_start_;
 }
 
 void XmaContextNew::WritePosition(XMA_CONTEXT_DATA* data) {
@@ -934,51 +1008,23 @@ kNextFrame XmaContextNew::FindNextFrame(XMA_CONTEXT_DATA* data,
                                         uint32_t current_input_packet_count,
                                         uint32_t split_tail_bits,
                                         bool ends_on_packet_end) {
-  kNextFrame result;
-  uint32_t buffer_index = data->current_buffer;
-  uint32_t packet_index = next_packet_index;
-  uint32_t packet_count = current_input_packet_count;
-  while (true) {
-    if (packet_index >= packet_count) {
-      if (++result.buffers_consumed_ == 2) {
-        result.offset_ = kBitsPerPacketHeader;
-        return result;
-      }
-      buffer_index ^= 1;
-      packet_index -= packet_count;
-      packet_count = data->GetInputBufferPacketCount(buffer_index);
-      if (!data->IsInputBufferValid(buffer_index) ||
-          !data->GetInputBufferAddress(buffer_index)) {
-        result.offset_ = packet_index * kBitsPerPacket + kBitsPerPacketHeader;
-        return result;
-      }
-      continue;
-    }
-
-    // The next frame starts right after the header, whatever it says. EA's
-    // XMA1 headers say no frame starts there.
-    if (ends_on_packet_end) {
-      result.offset_ = packet_index * kBitsPerPacket + kBitsPerPacketHeader;
-      return result;
-    }
-
-    const uint8_t* packet =
-        memory()->TranslatePhysical(data->GetInputBufferAddress(buffer_index)) +
-        packet_index * kBytesPerPacket;
-    const uint32_t frame_offset = xma::GetPacketFrameOffset(packet);
-    if (frame_offset <= kMaxFrameSizeinBits) {
-      result.offset_ = packet_index * kBitsPerPacket +
-                       (split_tail_bits ? kBitsPerPacketHeader + split_tail_bits
-                                        : frame_offset);
-      return result;
-    }
-    split_tail_bits = 0;
-
-    // No frame starts in this packet, only the tail of one split across the
-    // packet boundary. Follow its skip count to the stream's next packet.
-    const uint8_t skip = xma::GetPacketSkipCount(packet);
-    packet_index = skip == 0xFF ? packet_count : packet_index + skip + 1;
+  XmaInputBufferView buffers[2];
+  for (uint32_t i = 0; i < 2; ++i) {
+    const uint32_t addr = data->GetInputBufferAddress(i);
+    buffers[i].data = addr ? memory()->TranslatePhysical(addr) : nullptr;
+    buffers[i].packet_count = (i == data->current_buffer)
+                                  ? current_input_packet_count
+                                  : data->GetInputBufferPacketCount(i);
+    buffers[i].valid = data->IsInputBufferValid(static_cast<uint8_t>(i));
   }
+  const XmaNextFrameResult resolved = FindNextXmaFrameInBuffers(
+      buffers, data->current_buffer, next_packet_index, split_tail_bits,
+      ends_on_packet_end);
+  kNextFrame result;
+  result.offset_ = resolved.offset;
+  result.buffers_consumed_ = resolved.buffers_consumed;
+  result.pending_buffer_start_ = resolved.pending_buffer_start;
+  return result;
 }
 
 const uint32_t XmaContextNew::GetAmountOfBitsToRead(
@@ -1162,43 +1208,11 @@ void XmaContextNew::StopOnParserError(XMA_CONTEXT_DATA* data, uint32_t status) {
 void XmaContextNew::StoreContextMerged(const XMA_CONTEXT_DATA& data,
                                        const XMA_CONTEXT_DATA& initial_data,
                                        uint8_t* context_ptr) {
-  std::atomic_thread_fence(std::memory_order_release);
-
-  XMA_CONTEXT_DATA fresh(context_ptr);
-
-  // DWORD 0: decoder owns loop_count, output_buffer_write_offset.
-  fresh.loop_count = data.loop_count;
-  fresh.output_buffer_write_offset = data.output_buffer_write_offset;
-  if (initial_data.input_buffer_0_valid && !data.input_buffer_0_valid) {
-    fresh.input_buffer_0_valid = 0;
-  }
-  if (initial_data.input_buffer_1_valid && !data.input_buffer_1_valid) {
-    fresh.input_buffer_1_valid = 0;
-  }
-
-  // DWORD 1: decoder owns decode_subframe, conditionally clears
-  // output_buffer_valid
-  fresh.decode_subframe = data.decode_subframe;
-  if (initial_data.output_buffer_valid && !data.output_buffer_valid) {
-    fresh.output_buffer_valid = 0;
-  }
-
-  // DWORD 2: decoder owns input_buffer_read_offset, error_status, error_set
-  fresh.input_buffer_read_offset = data.input_buffer_read_offset;
-  fresh.error_status = data.error_status;
-  fresh.error_set = data.error_set;
-
-  // DWORD 3: decoder owns parser_error_status, parser_error_set
-  fresh.parser_error_status = data.parser_error_status;
-  fresh.parser_error_set = data.parser_error_set;
-
-  // DWORD 4: decoder owns current_buffer
-  fresh.current_buffer = data.current_buffer;
-
-  // DWORD 9: decoder owns output_buffer_read_offset (reset by ClearLocked)
-  fresh.output_buffer_read_offset = data.output_buffer_read_offset;
-
-  fresh.Store(context_ptr);
+  uint32_t data_words[kXmaContextDwordCount];
+  uint32_t initial_words[kXmaContextDwordCount];
+  std::memcpy(data_words, &data, sizeof(data_words));
+  std::memcpy(initial_words, &initial_data, sizeof(initial_words));
+  StoreXmaContextMergedAtomic(data_words, initial_words, context_ptr);
 }
 
 }  // namespace apu

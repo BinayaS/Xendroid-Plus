@@ -5,8 +5,16 @@ file(GLOB _core_sources CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/*.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/*.cc"
 )
+list(APPEND _core_sources
+  "${CMAKE_CURRENT_SOURCE_DIR}/guest_ram_opaque_fd.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/guest_ram_opaque_fd.cc"
+)
+list(REMOVE_DUPLICATES _core_sources)
 target_sources(xenia-core PRIVATE ${_core_sources})
-target_link_libraries(xenia-core PUBLIC fmt xenia-base)
+target_include_directories(xenia-core PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/Vulkan-Headers/include
+)
+target_link_libraries(xenia-core PUBLIC fmt lz4 xxhash xenia-base)
 xe_target_defaults(xenia-core)
 
 add_subdirectory(base)

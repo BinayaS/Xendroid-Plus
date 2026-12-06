@@ -743,6 +743,36 @@ typedef struct {
 } X_SWAPDISC_ERROR_MESSAGE;
 static_assert_size(X_SWAPDISC_ERROR_MESSAGE, 12);
 
+namespace {
+// Reads title ID and disc number from the XEX2 ExecutionInfo optional header
+// of a mounted disc's default.xex, as a fallback when ISO/ZAR metadata
+// extraction is unavailable (e.g. extracted folders or raw disc devices).
+bool ReadDiscExecutionInfoFromDefaultXex(vfs::VirtualFileSystem* filesystem,
+                                         const std::string& device_path,
+                                         uint32_t& title_id_out,
+                                         uint8_t& disc_number_out) {
+  vfs::Entry* entry = filesystem->ResolvePath(device_path + "\\default.xex");
+  vfs::File* file = nullptr;
+  if (!entry ||
+      entry->Open(vfs::FileAccess::kFileReadData, &file) != X_STATUS_SUCCESS ||
+      !file) {
+    return false;
+  }
+  // Optional headers precede the PE image and fit well within 64 KiB.
+  std::vector<uint8_t> header(64 * 1024);
+  size_t bytes_read = 0;
+  bool result = false;
+  if (file->ReadSync(std::span<uint8_t>(header), 0, &bytes_read) ==
+          X_STATUS_SUCCESS &&
+      bytes_read >= 24) {
+    result = xe::ParseXex2ExecutionInfo(header.data(), bytes_read, title_id_out,
+                                        disc_number_out);
+  }
+  file->Destroy();
+  return result;
+}
+}  // namespace
+
 dword_result_t XamSwapDisc_entry(
     dword_t disc_number, pointer_t<X_KEVENT> completion_handle,
     pointer_t<X_SWAPDISC_ERROR_MESSAGE> error_message) {
@@ -954,8 +984,32 @@ dword_result_t XamSwapDisc_entry(
           continue;
         }
       } else {
-        XELOGW("XamSwapDisc: could not read a header from {}; accepting it",
-               new_disc_path.string());
+        uint32_t xex_title_id = 0;
+        uint8_t xex_disc_number = 0;
+        if (ReadDiscExecutionInfoFromDefaultXex(filesystem, mount_path,
+                                                xex_title_id,
+                                                xex_disc_number)) {
+          if (xex_title_id != info->title_id ||
+              (xex_disc_number && xex_disc_number != disc_number)) {
+            XELOGE(
+                "XamSwapDisc: default.xex reports title {:08X} disc {}, "
+                "expected {:08X} disc {}",
+                xex_title_id, uint32_t(xex_disc_number),
+                uint32_t(info->title_id), uint32_t(disc_number));
+            filesystem->UnregisterDevice(mount_path);
+            error_dialog_message = fmt::format(
+                "ERROR: Wrong Disc!\n\n"
+                "Requested: Disc {}\n\n"
+                "Please insert the correct disc.",
+                uint32_t(disc_number));
+            continue;  // Ask again
+          }
+          XELOGI("XamSwapDisc: validated via default.xex: title {:08X} disc {}",
+                 xex_title_id, uint32_t(xex_disc_number));
+        } else {
+          XELOGW("XamSwapDisc: could not read a header from {}; accepting it",
+                 new_disc_path.string());
+        }
       }
 
       // Update the host_path in loader_data so title restarts use the new disc

@@ -248,11 +248,20 @@ void SharedMemory::InvalidateAllPages() {
   }
   std::memset(system_page_flags_valid_and_gpu_written_, 0,
               num_system_page_flags_ * sizeof(uint64_t));
+  std::memset(system_page_flags_preserve_exempt_, 0,
+              num_system_page_flags_ * sizeof(uint64_t));
   std::memset(system_page_flags_invalidated_in_submission_, 0xFF,
               num_system_page_flags_ * sizeof(uint64_t));
   std::fill(system_page_flags_used_in_submission_.begin(),
             system_page_flags_used_in_submission_.end(), UINT64_MAX);
   std::fill(page_upload_hash_valid_.begin(), page_upload_hash_valid_.end(), 0);
+  std::fill(unwatched_pages_.begin(), unwatched_pages_.end(), 0);
+  std::fill(dirty_this_frame_.begin(), dirty_this_frame_.end(), 0);
+  std::fill(dirty_score_nonzero_.begin(), dirty_score_nonzero_.end(), 0);
+  std::fill(unwatch_candidates_.begin(), unwatch_candidates_.end(), 0);
+  std::fill(dirty_score_.begin(), dirty_score_.end(), 0);
+  unwatched_page_count_ = 0;
+  unwatch_decay_counter_ = 0;
   subpage_tracker_.InvalidateAll();
 
   // Mark all chunks dirty so the next copy refreshes everything.
@@ -376,6 +385,10 @@ void SharedMemory::ClearCache() {
     delete[] pool;
   }
   watch_range_pools_.clear();
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    std::fill(texture_watched_pages_.begin(), texture_watched_pages_.end(), 0);
+  }
   SetSystemPageBlocksValidWithGpuDataWritten();
 }
 
@@ -1000,8 +1013,9 @@ void SharedMemory::VerifyUnwatchedSubpages(uint32_t start, uint32_t length) {
       uint8_t hash_valid = 0;
       {
         auto global_lock = global_critical_region_.Acquire();
-        valid_req = uint8_t(subpage_tracker_.valid_mask(hp) & req_mask);
-        hash_valid = subpage_tracker_.hash_valid_mask(hp);
+        const uint32_t state = subpage_tracker_.page_state(hp);
+        valid_req = uint8_t(SubpageTracker::UnpackValid(state) & req_mask);
+        hash_valid = SubpageTracker::UnpackHashValid(state);
       }
       if (!valid_req) {
         continue;
@@ -1450,6 +1464,51 @@ bool SharedMemory::IsRangeGpuWritten(uint32_t start, uint32_t length) const {
     }
   }
   return true;
+}
+
+bool SharedMemory::IsAnyPageGpuWritten(uint32_t start, uint32_t length) const {
+  if (!length || start >= kBufferSize) {
+    return false;
+  }
+  length = std::min(length, kBufferSize - start);
+  if (subpage_tracker_.active()) {
+    const uint32_t sp_first = start >> SubpageTracker::kSubpageSizeLog2;
+    const uint32_t sp_last =
+        (start + length - 1) >> SubpageTracker::kSubpageSizeLog2;
+    const uint32_t shift = subpage_tracker_.subpages_per_host_page_log2();
+    const uint32_t hp_first = sp_first >> shift;
+    const uint32_t hp_last = sp_last >> shift;
+    for (uint32_t hp = hp_first; hp <= hp_last; ++hp) {
+      const uint8_t req_mask =
+          subpage_tracker_.SubpageMaskForHostPage(hp, sp_first, sp_last);
+      const uint32_t state = subpage_tracker_.page_state(hp);
+      if ((SubpageTracker::UnpackValid(state) &
+           SubpageTracker::UnpackGpuWritten(state) & req_mask) != 0u) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!system_page_flags_valid_and_gpu_written_) {
+    return false;
+  }
+  const uint32_t page_first = start >> page_size_log2_;
+  const uint32_t page_last = (start + length - 1) >> page_size_log2_;
+  const uint32_t block_first = page_first >> 6;
+  const uint32_t block_last = page_last >> 6;
+  for (uint32_t i = block_first; i <= block_last; ++i) {
+    uint64_t valid_mask = UINT64_MAX;
+    if (i == block_first) {
+      valid_mask &= ~((uint64_t(1) << (page_first & 63)) - 1);
+    }
+    if (i == block_last && (page_last & 63) != 63) {
+      valid_mask &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+    }
+    if ((system_page_flags_valid_and_gpu_written_[i] & valid_mask) != 0u) {
+      return true;
+    }
+  }
+  return false;
 }
 
 template <typename T>

@@ -10,9 +10,11 @@
 #ifndef XENIA_KERNEL_GUEST_SCHEDULER_H_
 #define XENIA_KERNEL_GUEST_SCHEDULER_H_
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -20,8 +22,10 @@
 #include <unordered_set>
 #include <vector>
 
+#if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 #include "xenia/base/threading.h"
 #include "xenia/kernel/adpf_tid_registry.h"
+#endif
 
 namespace xe {
 namespace kernel {
@@ -29,6 +33,255 @@ namespace kernel {
 class KernelState;
 class XObject;
 class XThread;
+
+// POSIX nice bounds for GuestScheduler background I/O worker threads.
+inline constexpr int32_t kGuestIoThreadNiceMin = -20;
+inline constexpr int32_t kGuestIoThreadNiceMax = 19;
+
+// Resolves the effective nice value for GuestScheduler background I/O threads
+// from |cvar_value| and an optional strict decimal |prop_override| string
+// (e.g. Android debug.xendroid.guest_io_nice), clamped to [-20, 19]. Invalid
+// or empty override strings fall back to the clamped cvar value.
+inline int32_t ResolveGuestIoThreadNice(int32_t cvar_value,
+                                        const char* prop_override) {
+  auto clamp_nice = [](int64_t v) -> int32_t {
+    if (v < kGuestIoThreadNiceMin) {
+      return kGuestIoThreadNiceMin;
+    }
+    if (v > kGuestIoThreadNiceMax) {
+      return kGuestIoThreadNiceMax;
+    }
+    return static_cast<int32_t>(v);
+  };
+  if (prop_override && prop_override[0] != '\0') {
+    const char* p = prop_override;
+    bool negative = false;
+    if (*p == '-') {
+      negative = true;
+      ++p;
+    } else if (*p == '+') {
+      ++p;
+    }
+    if (*p >= '0' && *p <= '9') {
+      int64_t parsed = 0;
+      bool valid = true;
+      while (*p != '\0') {
+        if (*p < '0' || *p > '9') {
+          valid = false;
+          break;
+        }
+        if (parsed < 1000000) {
+          parsed = parsed * 10 + (*p - '0');
+        }
+        ++p;
+      }
+      if (valid) {
+        return clamp_nice(negative ? -parsed : parsed);
+      }
+    }
+  }
+  return clamp_nice(cvar_value);
+}
+
+// Pure watchdog progress/stall evaluation helpers shared by GuestScheduler
+// and host unit tests. Suspends no-progress and per-CPU stall accumulation
+// while the emulator is paused, guest time is held (e.g. synchronous pipeline
+// compile), or initial frame-0 JIT precompilation is actively progressing,
+// while preserving real deadlock detection once running normally.
+struct WatchdogTickInput {
+  bool is_paused = false;
+  int32_t guest_time_hold_count = 0;
+  bool dispatched_any = false;
+  uint32_t frame_number = 0;
+  uint32_t active_code_emitters = 0;
+  uint64_t code_compile_epoch = 0;
+};
+
+struct WatchdogProgressState {
+  uint32_t last_frame_number = 0;
+  uint32_t no_progress_ticks = 0;
+  bool no_progress_reported = false;
+  uint64_t last_compile_epoch = 0;
+};
+
+struct WatchdogTickDecision {
+  bool paused_or_held = false;
+  bool suspended = false;
+  bool should_report_no_progress = false;
+};
+
+inline WatchdogTickDecision EvaluateWatchdogProgress(
+    WatchdogProgressState& state, const WatchdogTickInput& input,
+    uint32_t no_progress_threshold) {
+  WatchdogTickDecision decision{};
+  decision.paused_or_held =
+      input.is_paused || input.guest_time_hold_count > 0;
+  const bool compile_progressed =
+      input.code_compile_epoch != state.last_compile_epoch;
+  state.last_compile_epoch = input.code_compile_epoch;
+  const bool initial_precompiling =
+      input.frame_number == 0 &&
+      (!input.dispatched_any || input.active_code_emitters > 0 ||
+       compile_progressed);
+  decision.suspended = decision.paused_or_held || initial_precompiling;
+
+  if (decision.suspended || input.frame_number != state.last_frame_number ||
+      !input.dispatched_any) {
+    state.last_frame_number = input.frame_number;
+    state.no_progress_ticks = 0;
+    state.no_progress_reported = false;
+  } else if (++state.no_progress_ticks >= no_progress_threshold &&
+             !state.no_progress_reported) {
+    state.no_progress_reported = true;
+    decision.should_report_no_progress = true;
+  }
+  return decision;
+}
+
+inline bool EvaluateWatchdogCpuStallTick(bool suspended, bool has_running,
+                                         uint64_t switch_seq,
+                                         uint64_t& stall_last_seq,
+                                         uint32_t& stall_ticks,
+                                         bool& stall_reported,
+                                         uint32_t stall_threshold) {
+  if (suspended || !has_running || switch_seq != stall_last_seq) {
+    stall_last_seq = switch_seq;
+    stall_ticks = 0;
+    stall_reported = false;
+    return false;
+  }
+  if (++stall_ticks < stall_threshold || stall_reported) {
+    return false;
+  }
+  stall_reported = true;
+  return true;
+}
+
+// Safepoints a guest at DISPATCH_LEVEL (IRQL >= 2) may decline before one is
+// forced through. Bounded regardless of dispatch CPU count so a fiber stuck at
+// elevated IRQL can never freeze switch_seq indefinitely.
+inline constexpr uint32_t kMaxIrqlPreemptDefers = 4096;
+
+enum class IrqlPreemptDecision : uint8_t {
+  kAllowNormal = 0,
+  kDefer,
+  kForcePreempt,
+};
+
+inline IrqlPreemptDecision EvaluateIrqlPreemptDefer(
+    bool in_user_code, uint8_t current_irql, bool shutting_down,
+    uint32_t& preempt_defers_irql,
+    uint32_t max_defers = kMaxIrqlPreemptDefers) noexcept {
+  if (in_user_code || current_irql < 2 || shutting_down) {
+    preempt_defers_irql = 0;
+    return IrqlPreemptDecision::kAllowNormal;
+  }
+  if (++preempt_defers_irql < max_defers) {
+    return IrqlPreemptDecision::kDefer;
+  }
+  return IrqlPreemptDecision::kForcePreempt;
+}
+
+// Remote spinlock iterations a fiber may spin before yielding cooperatively to
+// break cross-CPU dependency inversions.
+inline constexpr uint32_t kMaxRemoteSpinLockIters = 64;
+
+inline bool ShouldSpinLockYieldFiber(
+    bool remote_owner, bool shutting_down, uint32_t& remote_spin_iters,
+    uint32_t max_remote_iters = kMaxRemoteSpinLockIters) noexcept {
+  if (!remote_owner || shutting_down) {
+    remote_spin_iters = 0;
+    return true;
+  }
+  if (++remote_spin_iters >= max_remote_iters) {
+    remote_spin_iters = 0;
+    return true;
+  }
+  return false;
+}
+
+// Returns true when lowering IRQL from >= DISPATCH_LEVEL (2) to < 2 with a
+// deferred preemption pending, so the fiber dispatches preemption immediately.
+inline constexpr bool ShouldDispatchDeferredPreemptOnLowerIrql(
+    uint8_t old_irql, uint8_t new_irql, uint8_t preempt_requested) noexcept {
+  return old_irql >= 2 && new_irql < 2 && preempt_requested != 0;
+}
+
+// Anti-starvation thresholds for real-time guest priorities (>= 18), which do
+// not decay in OnQuantumEnd() and remain enabled in kBackgroundReadyMask.
+inline constexpr int kRealtimePriorityFloor = 18;
+inline constexpr uint32_t kRealtimeStarvationQuanta = 8;
+inline constexpr uint64_t kRealtimeStarvationWaitUs = 8000;
+
+inline constexpr bool ShouldPromoteStarvedReadyFiber(
+    int runner_prio, uint32_t runner_unyielded_quanta,
+    uint64_t victim_waited_ticks, uint64_t quantum_ticks,
+    uint32_t spin_quanta_override,
+    uint64_t realtime_starvation_wait_ticks) noexcept {
+  if (spin_quanta_override > 0 &&
+      runner_unyielded_quanta >= spin_quanta_override &&
+      victim_waited_ticks >= quantum_ticks) {
+    return true;
+  }
+  if (runner_prio >= kRealtimePriorityFloor) {
+    if (runner_unyielded_quanta >= kRealtimeStarvationQuanta &&
+        victim_waited_ticks >= quantum_ticks) {
+      return true;
+    }
+    if (realtime_starvation_wait_ticks > 0 &&
+        victim_waited_ticks >= realtime_starvation_wait_ticks) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Microsecond-resolution interruptible wait primitive used by
+// GuestScheduler::IdleWaitOnFiber() so Delay(0) backoff sleeps on a dispatch
+// CPU wake immediately on MarkReady / WakeForSignal / WakeAll / Pause /
+// Shutdown instead of stalling in an uninterruptible NanoSleep().
+class InterruptibleIdleWaiter {
+ public:
+  void Notify() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      signaled_ = true;
+    }
+    cv_.notify_one();
+  }
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    signaled_ = false;
+  }
+
+  // Waits up to |timeout_us| microseconds or until Notify() is called.
+  // Returns true if woken early by Notify(), false if timed out.
+  bool WaitForMicros(uint32_t timeout_us) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (signaled_) {
+      signaled_ = false;
+      return true;
+    }
+    if (timeout_us == 0) {
+      return false;
+    }
+    const bool woken =
+        cv_.wait_for(lock, std::chrono::microseconds(timeout_us),
+                     [this]() { return signaled_; });
+    if (woken) {
+      signaled_ = false;
+    }
+    return woken;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool signaled_ = false;
+};
+
+#if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 
 // Cooperative, in-kernel scheduler for guest threads.
 //
@@ -54,6 +307,16 @@ class GuestScheduler {
   void EnsureStarted();
   void Shutdown();
 
+  // Cooperatively parks all dispatch threads, the watchdog, and I/O workers
+  // at checkpointable safepoints so XSAV can snapshot memory and fibers race-free.
+  void Pause();
+  void Resume();
+  bool is_paused() const { return world_paused_.load(std::memory_order_acquire); }
+  // Detaches and reclaims all cooperative fibers while paused for in-process restore.
+  void PrepareForRestore();
+  // Re-links a restored cooperative fiber into ready/suspended queues post-memory restore.
+  void EnqueueRestoredThread(XThread* thread);
+
   // Adds |thread| to its CPU's ready queue by guest affinity and wakes that
   // CPU. Idempotent and safe to call from any host thread. A thread already
   // running, queued, blocked or suspended is left alone.
@@ -76,6 +339,17 @@ class GuestScheduler {
   // next ready fiber, since a co-resident holder can only run if we yield.
   // Off the fiber path it yields (or briefly sleeps) the host thread.
   static void SpinYield(std::chrono::milliseconds host_sleep = {});
+
+  // Dispatches a preemption that was deferred while running at IRQL >= 2 once
+  // IRQL drops below DISPATCH_LEVEL (called from xeKfLowerIrql).
+  static void DispatchDeferredPreempt(void* raw_context);
+
+  // Interruptible microsecond backoff wait for Delay(0) on a fiber. Arms
+  // cpu.parked=true under lock_ and waits on the CPU's idle waiter so
+  // MarkReady / WakeForSignal / WakeAll wake this dispatch CPU immediately
+  // instead of stalling in an uninterruptible NanoSleep(). Returns true if
+  // woken early by new work or a signal.
+  bool IdleWaitOnFiber(uint32_t sleep_us);
 
   // Pokes every dispatch thread with a blocked waiter so it re-polls now rather
   // than waiting out the backoff, flagging its running fiber to yield at the
@@ -253,6 +527,8 @@ class GuestScheduler {
     std::atomic<uint32_t> host_tid{0};
     std::unique_ptr<xe::threading::Fiber> idle_fiber;
     std::unique_ptr<xe::threading::Event> ready_event;
+    InterruptibleIdleWaiter idle_waiter;
+    std::atomic<bool> idle_waiting{false};
     // Hint read lock-free by WakeAll so it only wakes CPUs with a parked
     // waiter. A stale value costs a spurious wake or one backoff interval.
     std::atomic<bool> has_blocked{false};
@@ -347,9 +623,12 @@ class GuestScheduler {
   }
   // Out-of-line so the yield fast path stays a single relaxed bool load.
   void ReportGlobalLockHazard();
+  // Signals both ready_event and idle_waiter (if a Delay(0) fiber is parked
+  // inside IdleWaitOnFiber) on |cpu_index|.
+  void WakeCpu(int cpu_index);
   // Counts and reports one starvation promotion on |cpu_index|.
   void NoteStarvation(int cpu_index, XThread* runner, XThread* victim,
-                      uint32_t spun);
+                      uint32_t spun, bool by_spin_quanta_cvar);
   // Microseconds |thread| has spent in a ready list, 0 if never stamped.
   uint64_t ready_wait_us(XThread* thread) const;
 
@@ -357,6 +636,9 @@ class GuestScheduler {
 
   // Preemption timeslice in raw host ticks, calibrated once in EnsureStarted.
   uint64_t quantum_ticks_ = 0;
+  // Wait threshold (8 ms in raw host ticks) for promoting starved ready fibers
+  // behind real-time (prio >= 18) fibers.
+  uint64_t realtime_starvation_wait_ticks_ = 0;
   // Length of a background-scheduling window, in raw host ticks.
   uint64_t background_ticks_ = 0;
   // Minimum spacing between windows, in raw host ticks.
@@ -369,10 +651,10 @@ class GuestScheduler {
   // waiting on something none of them will produce. Triggered off the present
   // counter, it dumps what every CPU is running or waiting on.
   static constexpr uint32_t kNoProgressReportTicks = 2000;  // ~2 s
-  uint32_t last_frame_number_ = 0;
-  uint32_t no_progress_ticks_ = 0;
-  bool no_progress_reported_ = false;
+  WatchdogProgressState watchdog_progress_{};
   void ReportNoProgress();
+  WatchdogTickInput SampleWatchdogInput() const;
+  bool IsPausedOrInitialPrecompiling() const;
 
   // Watchdog-only stall detection state, touched under lock_.
   static constexpr uint32_t kStallReportTicks = 2000;  // ~2 s at a 1 ms period
@@ -397,6 +679,19 @@ class GuestScheduler {
   // Set once Shutdown has joined the dispatch threads and reclaimed every
   // leftover fiber. TerminateThread then frees threads directly.
   std::atomic<bool> stopped_{false};
+  // Cooperative stop-the-world pause state for XSAV / Emulator::Pause.
+  std::atomic<bool> world_paused_{false};
+  std::atomic<bool> stop_world_requested_{false};
+  std::atomic<bool> watchdog_paused_{false};
+  std::atomic<bool> io_paused_{false};
+  std::atomic<uint32_t> pause_parked_count_{0};
+  std::atomic<bool> io_worker_busy_{false};
+  std::atomic<bool> io_worker_parked_{false};
+  bool watchdog_in_pause_{false};
+  std::atomic<size_t> io_pool_parked_{0};
+  std::mutex pause_mutex_;
+  std::condition_variable pause_cv_;
+  bool HasUncheckpointableOnCpuLocked(int cpu_index) const;
   // Until something has been dispatched, idle CPUs poll slowly instead of
   // sleeping so a title that never starts can be reported.
   std::atomic<bool> dispatched_any_{false};
@@ -493,6 +788,8 @@ class GuestScheduler {
   GuestCpuTidRegistry cpu_tid_registry_;
   CpuPerformanceHintSession adpf_session_;
 };
+
+#endif  // !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 
 }  // namespace kernel
 }  // namespace xe

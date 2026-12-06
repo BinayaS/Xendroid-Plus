@@ -108,7 +108,23 @@ foreach ($Pair in @(
   @("wave6_onda4a_rt_quirks_test", $Cpp),
   @("wave6_onda4b_wx_a64_test", $Cpp),
   @("wave7_onda1a_gpu_p0_test", $Cpp),
-  @("wave7_onda1b_cpu_wx_test", $Cpp)
+  @("wave7_onda1b_cpu_wx_test", $Cpp),
+  @("wave7_onda2a_cpu_xenios_test", $Cpp),
+  @("wave7_onda2b_gpu_spirv_test", $Root),
+  @("wave7_onda3a_vk_desc_rings_test", $Cpp),
+  @("wave7_onda3b_mem_watch_tex_test", $Cpp),
+  @("wave7_onda3c_ram_d24_arch_test", $Root),
+  @("wave7_onda3d_content_disc_test", $Root),
+  @("wave7_onda3e_pause_guard_test", $Root),
+  @("wave7_onda3f_readback_fix_test", $Root),
+  @("wave7_onda4a_gpu_mobile_test", $Cpp),
+  @("wave7_onda4b_ram_pause_fix_test", $Root),
+  @("wave7_onda4c_xsav_jni_contract_test", $Root),
+  @("wave7_onda5b_engine_p2_test", $Cpp),
+  @("fiber_crash_dladdr_test", $Cpp),
+  @("gpu_float24_sample_rate_test", $Cpp),
+  @("gpu_spirv_const_oob_test", $Cpp),
+  @("gpu_tiling_band_merge_test", $Cpp)
 )) {
   $TName = $Pair[0]
   $TArg = $Pair[1]
@@ -144,6 +160,54 @@ if (Test-Path $Onda1cSrc) {
   & $Onda1cExe $Root
   if ($LASTEXITCODE -ne 0) { throw "Test failed: wave7_onda1c_platform_present_test" }
   $Passed++
+}
+
+# Wave 7 Onda 2C (Clean-room present pre-rotation + Adreno detection + Android 15 platform hygiene)
+$Onda2cSrc = Join-Path $TestDir "wave7_onda2c_platform_hygiene_test.cc"
+if (Test-Path $Onda2cSrc) {
+  $Onda2cExe = Join-Path $BuildDir "wave7_onda2c_platform_hygiene_test.exe"
+  $VulkanHeadersInc = Join-Path $Xenia "third_party\Vulkan-Headers\include"
+  & $Compiler @CommonFlags "-I" $VulkanHeadersInc "-DXE_DISABLE_ANDROID_DLOPEN=1" $Onda2cSrc -o $Onda2cExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for wave7_onda2c_platform_hygiene_test" }
+  Push-Location $Root
+  try {
+    & $Onda2cExe
+    $Onda2cRc = $LASTEXITCODE
+  } finally {
+    Pop-Location
+  }
+  if ($Onda2cRc -ne 0) { throw "Test failed: wave7_onda2c_platform_hygiene_test" }
+  $Passed++
+}
+
+# RC 0.5.0 root fix: XmaContextNew concurrency/atomics/parser & GuestScheduler XMA fiber fairness (#66/#167/COD).
+foreach ($XmaSchedName in @("xma_context_concurrency_test", "guest_scheduler_fairness_xma_test")) {
+  $XmaSchedSrc = Join-Path $TestDir "$XmaSchedName.cc"
+  if (Test-Path $XmaSchedSrc) {
+    $XmaSchedExe = Join-Path $BuildDir "$XmaSchedName.exe"
+    & $Compiler @CommonFlags "-pthread" $XmaSchedSrc -o $XmaSchedExe
+    if ($LASTEXITCODE -ne 0) { throw "Compile failed for $XmaSchedName" }
+    & $XmaSchedExe $Cpp
+    if ($LASTEXITCODE -ne 0) { throw "Test failed: $XmaSchedName" }
+    $Passed++
+  }
+}
+
+# XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
+foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
+  $XsavSrc = Join-Path $TestDir "$XsavName.cc"
+  if (Test-Path $XsavSrc) {
+    $XsavExe = Join-Path $BuildDir "$XsavName.exe"
+    & $Compiler @CommonFlags "-pthread" `
+      $XsavSrc `
+      (Join-Path $XeniaSrc "xenia\base\byte_stream.cc") `
+      (Join-Path $Xenia "third_party\lz4\lz4.c") `
+      -o $XsavExe
+    if ($LASTEXITCODE -ne 0) { throw "Compile failed for $XsavName" }
+    & $XsavExe $Cpp
+    if ($LASTEXITCODE -ne 0) { throw "Test failed: $XsavName" }
+    $Passed++
+  }
 }
 
 Write-Output "test-native-logic.ps1: PASS ($Passed suite(s) passed on Windows host via $Compiler)"

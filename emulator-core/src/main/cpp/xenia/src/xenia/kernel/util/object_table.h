@@ -46,6 +46,7 @@ class ObjectTable {
 
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
+  void ClearEmptyHostSlots();
 
   // Restores a XObject reference with a handle. Mainly for internal use - do
   // not use.

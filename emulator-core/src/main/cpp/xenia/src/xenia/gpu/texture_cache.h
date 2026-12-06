@@ -14,8 +14,10 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xenia/base/assert.h"
@@ -94,6 +96,9 @@ class TextureCache {
   }
 
   virtual void ClearCache();
+  // Clears resolved-range / scaled-resolve history and marks every resident
+  // texture outdated after wholesale guest-RAM replacement (e.g. XSAV Restore).
+  void InvalidateAllTextureHashesAndData();
 
   virtual void CompletedSubmissionUpdated(uint64_t completed_submission_index);
   virtual void BeginSubmission(uint64_t new_submission_index);
@@ -363,7 +368,10 @@ class TextureCache {
 
     // 0 - the base, 1 - the mips, 2 + index - a subresource.
     void WatchCallback(const global_unique_lock_type& global_lock,
-                       uint64_t argument);
+                       uint64_t argument, bool invalidated_by_gpu = false);
+
+    void MarkOutdated(const global_unique_lock_type& global_lock,
+                      bool mark_base, bool mark_mips);
 
     // texture_partial_reload: a texture with several layers or levels and no
     // packed mip tail watches the memory of each layer of each level on its

@@ -27,15 +27,12 @@ bool IsTurnipAdreno750OrNewer() {
   if (cvars::vulkan_lib_path.empty() || access("/dev/kgsl-3d0", F_OK) != 0) {
     return false;
   }
-  char gpu_model[64] = {};
-  if (FILE* f = std::fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r")) {
-    if (!std::fgets(gpu_model, sizeof(gpu_model), f)) {
-      gpu_model[0] = '\0';
-    }
-    std::fclose(f);
-  }
-  const char* digits = std::strpbrk(gpu_model, "0123456789");
-  return digits && std::atoi(digits) >= 750;
+  const char* source = "none";
+  const int model = DetectAndroidAdrenoModel(&source);
+  const bool result = IsAdreno750OrNewerModel(model);
+  XELOGI("game_quirks: Adreno model={} (source={}) -> adreno750_or_newer={}",
+         model, source, result);
+  return result;
 #else
   return false;
 #endif
@@ -202,13 +199,12 @@ static const Quirk kQuirks[] = {
     // road markings over a drive (S45, 2026-10-01).
     {0x4D5309C9, "spirv_vs_relaxed_math", int64_t(1),
      "no SM3 zero-multiply emulation in vertex shaders"},
-    // The scene is drawn in 3 bands of predicated tiling replaying the same
-    // command buffers: every draw executed only in the first band it's
-    // predicated into, into render targets as tall as the screen, each band
-    // resolved from its rows - 2916 -> ~1980 draws per frame, GPU time -1.0 to
-    // -1.1 ms at the 30 fps cap (S49, S51), the same image parked and over
-    // drives (2026-10-02). Unchecked: shaders using the pixel position in the
-    // ~300 draws only the lower bands have.
+    // Re-enabled after e2e69a3c4 fixed later-band intra-band replays
+    // (TilingBandDrawSet::first_band) and 64-bit SET_BIN_SELECT notification
+    // (#65): POCO F7 hardware Gate V4 ABBA measured draws -34.3%,
+    // GPU -2.70 ms / -13.4%, FPS +7.2%, entry_ssim=1.00000, with boot-time
+    // merge_tiling_bands=true keeping the barn and autumn trees 100% intact at
+    // 2.6 MI / 119 mph.
     {0x4D5309C9, "merge_tiling_bands", true,
      "the bands of predicated tiling drawn as one"},
     // The JIT with the host's NaN rules for scalar FPU and VMX arithmetic
@@ -522,6 +518,10 @@ static const Quirk kQuirks[] = {
     // bound without the 4 KiB offset or match start crashes.
     {0x545408B2, "ignore_offset_for_ranged_allocations", true,
      "crash as a match starts"},
+    // WWE 2K15: ranged physical allocations must start at the requested low
+    // bound without the 4 KiB offset or entering a match deadlocks (#174).
+    {0x545408B6, "ignore_offset_for_ranged_allocations", true,
+     "GuestScheduler deadlock / 0 FPS freeze entering a match (#174)"},
     // Battlefield 2: Modern Combat: reloads evicted EDRAM depth and uploads
     // from pages marked no-access.
     {0x454107DB, "depth_float24_convert_in_pixel_shader", true,
@@ -560,6 +560,26 @@ static const Quirk kQuirks[] = {
     // with an online XUID and Live user flags/privileges (#132).
     {0x45410915, "live_signin", true,
      "DLCs require an Xbox Live-signed-in profile"},
+    // Resonance of Fate: disabling software round-toward-zero and non-finite
+    // safe fmul eliminates white triangle artifacts across scenes (#149).
+    {0x53450839, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x53450839, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    // DiRT 3: Turnip's sysmem intra-submission cache-flush hazard blows out
+    // HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30.03 FPS
+    // under default readback_resolve="uma" (POCO F7 hardware isolation,
+    // 2026-12-05). Proprietary Qualcomm/Mali drivers ignore TU_DEBUG.
+    {0x434D083D, "turnip_debug", "sysmem,flushall",
+     "Turnip sysmem intra-submission cache-flush hazard blows out HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30 FPS under default uma"},
+    // Marvel: Ultimate Alliance 2: VSM shadow maps (k_16_16, exponent bias +10)
+    // resolve as signed integers and sample depth moments as integers,
+    // eliminating the black plaza shadow carpet (unsigned_fraction_warn 4->0,
+    // scaling_suppressed 8->0; POCO F7, 2026-12-05).
+    {0x4156082F, "resolve_fixed16_bias_copies_integers", true,
+     "VSM shadow maps (k_16_16, bias +10) resolve as signed integers"},
+    {0x4156082F, "texture_integer_num_format", true,
+     "VSM shadow maps sample depth moments as integers"},
 };
 
 // Same path/priority as a per-game config file.

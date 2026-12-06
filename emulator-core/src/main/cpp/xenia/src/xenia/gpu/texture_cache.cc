@@ -18,6 +18,7 @@
 #include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/texture_info.h"
 
@@ -309,19 +310,14 @@ void TextureCache::CompletedSubmissionUpdated(
   uint32_t limit_soft_lifetime =
       cvars::texture_cache_memory_limit_soft_lifetime * 1000;
   bool destroyed_any = false;
+  const uint32_t budget_mb = cvars::vulkan_texture_cache_budget_mb;
   while (texture_used_first_ != nullptr) {
-    uint64_t total_host_memory_usage_mb =
-        (textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20;
-    bool limit_hard_exceeded = total_host_memory_usage_mb > limit_hard_mb;
-    if (total_host_memory_usage_mb <= limit_soft_mb && !limit_hard_exceeded) {
-      break;
-    }
     Texture* texture = texture_used_first_;
-    if (texture->last_usage_submission_index() > completed_submission_index) {
-      break;
-    }
-    if (!limit_hard_exceeded &&
-        (texture->last_usage_time() + limit_soft_lifetime) > current_time) {
+    if (!wave7_spirv::ShouldEvictTextureForMemoryBudget(
+            textures_total_host_memory_usage_, budget_mb, limit_soft_mb,
+            limit_hard_mb, texture->last_usage_submission_index(),
+            completed_submission_index, texture->last_usage_time(),
+            current_time, limit_soft_lifetime)) {
       break;
     }
     if (!destroyed_any) {
@@ -964,9 +960,49 @@ void TextureCache::Texture::MarkAsUsed() {
   texture_cache_.texture_used_last_ = this;
 }
 
+void TextureCache::Texture::MarkOutdated(
+    [[maybe_unused]] const global_unique_lock_type& global_lock, bool mark_base,
+    bool mark_mips) {
+  assert_true(global_lock.owns_lock());
+  SharedMemory& shared_memory = texture_cache().shared_memory();
+  if (subresource_count_) {
+    for (uint32_t index = 0; index < subresource_count_; ++index) {
+      const bool is_base = index < subresource_layers_;
+      if ((is_base && mark_base) || (!is_base && mark_mips)) {
+        outdated_subresources_ |= uint64_t(1) << index;
+        if (subresource_watch_handles_[index]) {
+          shared_memory.UnwatchMemoryRange(subresource_watch_handles_[index]);
+          subresource_watch_handles_[index] = nullptr;
+        }
+      }
+    }
+    if (mark_base && GetGuestBaseSize() != 0) {
+      base_outdated_ = true;
+    }
+    if (mark_mips && GetGuestMipsSize() != 0) {
+      mips_outdated_ = true;
+    }
+    return;
+  }
+  if (mark_base && GetGuestBaseSize() != 0) {
+    base_outdated_ = true;
+    if (base_watch_handle_) {
+      shared_memory.UnwatchMemoryRange(base_watch_handle_);
+      base_watch_handle_ = nullptr;
+    }
+  }
+  if (mark_mips && GetGuestMipsSize() != 0) {
+    mips_outdated_ = true;
+    if (mips_watch_handle_) {
+      shared_memory.UnwatchMemoryRange(mips_watch_handle_);
+      mips_watch_handle_ = nullptr;
+    }
+  }
+}
+
 void TextureCache::Texture::WatchCallback(
     [[maybe_unused]] const global_unique_lock_type& global_lock,
-    uint64_t argument) {
+    uint64_t argument, [[maybe_unused]] bool invalidated_by_gpu) {
   if (argument >= 2) {
     const uint32_t index = uint32_t(argument - 2);
     outdated_subresources_ |= uint64_t(1) << index;
@@ -993,13 +1029,20 @@ void TextureCache::WatchCallback(const global_unique_lock_type& global_lock,
                                  void* context, void* data, uint64_t argument,
                                  bool invalidated_by_gpu) {
   Texture& texture = *static_cast<Texture*>(context);
-  texture.WatchCallback(global_lock, argument);
+  texture.WatchCallback(global_lock, argument, invalidated_by_gpu);
   texture.texture_cache().texture_became_outdated_.store(
       true, std::memory_order_release);
 }
 
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
+  resolved_ranges_.fill({});
+  resolved_ranges_next_ = 0;
+  if (scaled_resolve_pages_) {
+    std::memset(scaled_resolve_pages_.get(), 0,
+                sizeof(uint32_t) * (SharedMemory::kBufferSize >> (12 + 5)));
+    std::memset(scaled_resolve_pages_l2_, 0, sizeof(scaled_resolve_pages_l2_));
+  }
   for (TextureFindMemoEntry& entry : texture_find_memo_) {
     entry.texture = nullptr;
   }
@@ -1007,6 +1050,26 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
   chain_max_levels_.clear();
   textures_.clear();
   COUNT_profile_set("gpu/texture_cache/textures", 0);
+}
+
+void TextureCache::InvalidateAllTextureHashesAndData() {
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    resolved_ranges_.fill({});
+    resolved_ranges_next_ = 0;
+    if (scaled_resolve_pages_) {
+      std::memset(scaled_resolve_pages_.get(), 0,
+                  sizeof(uint32_t) * (SharedMemory::kBufferSize >> (12 + 5)));
+      std::memset(scaled_resolve_pages_l2_, 0,
+                  sizeof(scaled_resolve_pages_l2_));
+    }
+    for (auto& entry : textures_) {
+      Texture& texture = *entry.second;
+      texture.MarkOutdated(global_lock, true, true);
+    }
+    texture_became_outdated_.store(true, std::memory_order_release);
+  }
+  ResetTextureBindings(false);
 }
 
 uint32_t TextureCache::GetTextureFindMemoIndex(const TextureKey& key) {
@@ -1421,6 +1484,8 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     Texture& texture = *p_texture;
 
     TextureKey texture_key = texture.key();
+    const bool base_outdated = (index_base_outdated & (1ULL << i)) != 0;
+    const bool mips_outdated = (index_mips_outdated & (1ULL << i)) != 0;
     // Implementation may load multiple blocks at once via accesses of up to 128
     // bits (R32G32B32A32_UINT), so aligning the size to this value to make sure
     // if the texture is small (especially if it's linear), the last blocks
@@ -1435,9 +1500,7 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     // portion of its pages is invalidated, in this case we'll need the texture
     // from the shared memory to load the unscaled parts.
     // TODO(Triang3l): Load unscaled parts.
-    if (!RequestOutdatedTextureRanges(
-            texture, (index_base_outdated & (1ULL << i)) != 0,
-            (index_mips_outdated & (1ULL << i)) != 0)) {
+    if (!RequestOutdatedTextureRanges(texture, base_outdated, mips_outdated)) {
       continue;
     }
     if (texture_key.scaled_resolve) {
@@ -1456,9 +1519,8 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     }
 
     // Actually load the texture data.
-    if (!LoadTextureDataFromResidentMemoryImpl(
-            texture, (index_base_outdated & (1ULL << i)) != 0,
-            (index_mips_outdated & (1ULL << i)) != 0)) {
+    if (!LoadTextureDataFromResidentMemoryImpl(texture, base_outdated,
+                                               mips_outdated)) {
       continue;
     }
 
@@ -1478,6 +1540,7 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
       // regular texture or a vertex buffer, and thus the scaled resolve version
       // is not up to date anymore.
       if (!texture->MakeUpToDateAndWatch(crit)) {
+        textures[i] = nullptr;
         continue;
       }
 

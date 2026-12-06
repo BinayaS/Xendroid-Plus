@@ -66,7 +66,7 @@ done
 "$build/lote16_upstream_test" "$cpp/xenia/src/xenia/cpu/backend/a64"
 "${cxx[@]}" "${flags[@]}" -pthread "$test/shader_translation_wait_test.cc" -o "$build/shader_translation_wait_test"
 "$build/shader_translation_wait_test" "$cpp/xenia/src/xenia"
-"${cxx[@]}" "${flags[@]}" "$test/hotfix_032_test.cc" -o "$build/hotfix_032_test"
+"${cxx[@]}" "${flags[@]}" -pthread "$test/hotfix_032_test.cc" -o "$build/hotfix_032_test"
 "$build/hotfix_032_test" "$cpp"
 "${cxx[@]}" "${flags[@]}" "$test/wave1_native_port_opts_test.cc" -o "$build/wave1_native_port_opts_test"
 "$build/wave1_native_port_opts_test" "$cpp"
@@ -107,6 +107,64 @@ done
 "$build/wave7_onda1b_cpu_wx_test" "$cpp"
 "${cxx[@]}" "${flags[@]}" -I "$cpp/xenia/third_party/Vulkan-Headers/include" -DXE_DISABLE_ANDROID_DLOPEN=1 "$test/wave7_onda1c_platform_present_test.cc" -o "$build/wave7_onda1c_platform_present_test"
 "$build/wave7_onda1c_platform_present_test" "$root"
+# Wave 7 Onda 2 (2A CPU/XeniOS/clock/watchdog, 2B GPU/SPIR-V/TBDR/memexport, 2C platform hygiene/pre-rotation).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda2a_cpu_xenios_test.cc" -o "$build/wave7_onda2a_cpu_xenios_test"
+"$build/wave7_onda2a_cpu_xenios_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda2b_gpu_spirv_test.cc" -o "$build/wave7_onda2b_gpu_spirv_test"
+"$build/wave7_onda2b_gpu_spirv_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread -I "$cpp/xenia/third_party/Vulkan-Headers/include" -DXE_DISABLE_ANDROID_DLOPEN=1 "$test/wave7_onda2c_platform_hygiene_test.cc" -o "$build/wave7_onda2c_platform_hygiene_test"
+(cd "$root" && "$build/wave7_onda2c_platform_hygiene_test")
+# Wave 7 Onda 3 (3A desc buffer/rings, 3B mem watch/tex XXH3, 3C OPAQUE_FD/D24S8/ARMv8.2, 3D content/disc/UI, 3E #153 pause guard).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda3a_vk_desc_rings_test.cc" -o "$build/wave7_onda3a_vk_desc_rings_test"
+"$build/wave7_onda3a_vk_desc_rings_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda3b_mem_watch_tex_test.cc" -o "$build/wave7_onda3b_mem_watch_tex_test"
+"$build/wave7_onda3b_mem_watch_tex_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda3c_ram_d24_arch_test.cc" -o "$build/wave7_onda3c_ram_d24_arch_test"
+"$build/wave7_onda3c_ram_d24_arch_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda3d_content_disc_test.cc" -o "$build/wave7_onda3d_content_disc_test"
+"$build/wave7_onda3d_content_disc_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda3e_pause_guard_test.cc" -o "$build/wave7_onda3e_pause_guard_test"
+"$build/wave7_onda3e_pause_guard_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda3f_readback_fix_test.cc" -o "$build/wave7_onda3f_readback_fix_test"
+"$build/wave7_onda3f_readback_fix_test" "$root"
+# Wave 7 Onda 4 (4A FP16 CAS/SGSR + D24S8 + Mali/PanVK, 4B Pause/XMA fix + OPAQUE_FD Ph2, 4C XSAV JNI + Android clean-room).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda4a_gpu_mobile_test.cc" -o "$build/wave7_onda4a_gpu_mobile_test"
+"$build/wave7_onda4a_gpu_mobile_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/wave7_onda4b_ram_pause_fix_test.cc" -o "$build/wave7_onda4b_ram_pause_fix_test"
+"$build/wave7_onda4b_ram_pause_fix_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda4c_xsav_jni_contract_test.cc" -o "$build/wave7_onda4c_xsav_jni_contract_test"
+"$build/wave7_onda4c_xsav_jni_contract_test" "$root"
+# Wave 7 Onda 5 (5B ZeroFG FP16 parity + CAS 5-tap docs + ARLC V2 A64 codegen fingerprint).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/wave7_onda5b_engine_p2_test.cc" -o "$build/wave7_onda5b_engine_p2_test"
+"$build/wave7_onda5b_engine_p2_test" "$cpp"
+# RC 0.5.0 pre-PR fix #160 (Android/Linux dladdr fiber crash symbolization).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/fiber_crash_dladdr_test.cc" -o "$build/fiber_crash_dladdr_test"
+"$build/fiber_crash_dladdr_test" "$cpp"
+# RC 0.5.0 root fix: Fable II MSAA float24 sample-rate shading & D24S8 probe.
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/gpu_float24_sample_rate_test.cc" -o "$build/gpu_float24_sample_rate_test"
+"$build/gpu_float24_sample_rate_test" "$cpp"
+# RC 0.5.0 root fix: WWE 2K15 (#174) SPIR-V dynamic float constant OOB bounds check.
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/gpu_spirv_const_oob_test.cc" -o "$build/gpu_spirv_const_oob_test"
+"$build/gpu_spirv_const_oob_test" "$cpp"
+# RC 0.5.0 root fix: Forza Horizon 1 & 2 (#65) merge_tiling_bands intra-band replay & 64-bit bin select.
+"${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/gpu_tiling_band_merge_test.cc" -o "$build/gpu_tiling_band_merge_test"
+"$build/gpu_tiling_band_merge_test" "$cpp"
+# RC 0.5.0 root fix: XmaContextNew concurrency/atomics/parser & GuestScheduler XMA fiber fairness (#66/#167/COD).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/xma_context_concurrency_test.cc" -o "$build/xma_context_concurrency_test"
+"$build/xma_context_concurrency_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/guest_scheduler_fairness_xma_test.cc" -o "$build/guest_scheduler_fairness_xma_test"
+"$build/guest_scheduler_fairness_xma_test" "$cpp"
+# XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
+for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
+    if [[ -f "$test/$xsav_name.cc" ]]; then
+        "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread \
+            "$test/$xsav_name.cc" \
+            "$cpp/xenia/src/xenia/base/byte_stream.cc" \
+            "$cpp/xenia/third_party/lz4/lz4.c" \
+            -o "$build/$xsav_name"
+        "$build/$xsav_name" "$cpp"
+    fi
+done
 # Host threads and APC delivery (Thread::QueueUserCallback) on the fork's Android
 # path (XE_PLATFORM_xendroid), so only with the NDK; Xenia's headers need clang.
 if [[ -n "${XENDROID_NDK:-}" ]]; then

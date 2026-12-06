@@ -884,6 +884,59 @@ class DeferredCommandBuffer {
     }
   }
 
+  // VK_EXT_descriptor_buffer: bind descriptor buffer device addresses for
+  // subsequent CmdVkSetDescriptorBufferOffsetsEXT commands.
+  void CmdVkBindDescriptorBuffersEXT(
+      uint32_t buffer_count,
+      const VkDescriptorBufferBindingInfoEXT* binding_infos) {
+    assert_true(buffer_count <= 4);
+    for (uint32_t i = 0; i < buffer_count; ++i) {
+      assert_null(binding_infos[i].pNext);
+    }
+    constexpr size_t header_size =
+        xe::align(sizeof(ArgsVkBindDescriptorBuffersEXT),
+                  alignof(VkDescriptorBufferBindingInfoEXT));
+    uint8_t* args_ptr = reinterpret_cast<uint8_t*>(WriteCommand(
+        Command::kVkBindDescriptorBuffersEXT,
+        header_size + sizeof(VkDescriptorBufferBindingInfoEXT) * buffer_count));
+    auto& args = *reinterpret_cast<ArgsVkBindDescriptorBuffersEXT*>(args_ptr);
+    args.buffer_count = buffer_count;
+    if (buffer_count) {
+      std::memcpy(args_ptr + header_size, binding_infos,
+                  sizeof(VkDescriptorBufferBindingInfoEXT) * buffer_count);
+    }
+  }
+
+  // VK_EXT_descriptor_buffer: set per-set descriptor buffer indices & byte
+  // offsets without VkDescriptorSet handles.
+  void CmdVkSetDescriptorBufferOffsetsEXT(
+      VkPipelineBindPoint pipeline_bind_point, VkPipelineLayout layout,
+      uint32_t first_set, uint32_t set_count, const uint32_t* buffer_indices,
+      const VkDeviceSize* offsets) {
+    assert_true(set_count <= 8);
+    size_t arguments_size =
+        xe::align(sizeof(ArgsVkSetDescriptorBufferOffsetsEXT), alignof(uint32_t));
+    const size_t indices_offset = arguments_size;
+    arguments_size = xe::align(arguments_size + sizeof(uint32_t) * set_count,
+                               alignof(VkDeviceSize));
+    const size_t offsets_offset = arguments_size;
+    arguments_size += sizeof(VkDeviceSize) * set_count;
+    uint8_t* args_ptr = reinterpret_cast<uint8_t*>(WriteCommand(
+        Command::kVkSetDescriptorBufferOffsetsEXT, arguments_size));
+    auto& args =
+        *reinterpret_cast<ArgsVkSetDescriptorBufferOffsetsEXT*>(args_ptr);
+    args.pipeline_bind_point = pipeline_bind_point;
+    args.layout = layout;
+    args.first_set = first_set;
+    args.set_count = set_count;
+    if (set_count) {
+      std::memcpy(args_ptr + indices_offset, buffer_indices,
+                  sizeof(uint32_t) * set_count);
+      std::memcpy(args_ptr + offsets_offset, offsets,
+                  sizeof(VkDeviceSize) * set_count);
+    }
+  }
+
   void SetViewportClipEnabled(bool enabled) {
     viewport_clip_enabled_ = enabled;
   }
@@ -957,6 +1010,8 @@ class DeferredCommandBuffer {
     kVkSetLogicOpEnableEXT,
     kVkSetDepthBoundsTestEnable,
     kVkPushDescriptorSetKHR,
+    kVkBindDescriptorBuffersEXT,
+    kVkSetDescriptorBufferOffsetsEXT,
     kCount,
   };
 
@@ -1329,6 +1384,23 @@ class DeferredCommandBuffer {
     static_assert(alignof(VkDescriptorBufferInfo) <= alignof(uintmax_t));
   };
 
+  struct ArgsVkBindDescriptorBuffersEXT {
+    uint32_t buffer_count;
+    // Followed by aligned VkDescriptorBufferBindingInfoEXT[buffer_count].
+    static_assert(alignof(VkDescriptorBufferBindingInfoEXT) <=
+                  alignof(uintmax_t));
+  };
+
+  struct ArgsVkSetDescriptorBufferOffsetsEXT {
+    VkPipelineBindPoint pipeline_bind_point;
+    VkPipelineLayout layout;
+    uint32_t first_set;
+    uint32_t set_count;
+    // Followed by aligned uint32_t[set_count], VkDeviceSize[set_count].
+    static_assert(alignof(uint32_t) <= alignof(uintmax_t));
+    static_assert(alignof(VkDeviceSize) <= alignof(uintmax_t));
+  };
+
   void* WriteCommand(Command command, size_t arguments_size_bytes);
   void ExecuteStream(VkCommandBuffer command_buffer, const uintmax_t* stream,
                      size_t stream_remaining,
@@ -1352,7 +1424,7 @@ class DeferredCommandBuffer {
   // vulkan_replay_stats: what the replays sent to the driver, and how much of
   // it repeated the state already set in the same command buffer (the same
   // pipeline, descriptor sets, push constant bytes or dynamic state value).
-  static constexpr size_t kReplayStatCommandCount = 67;
+  static constexpr size_t kReplayStatCommandCount = 69;
   struct ReplayStats {
     uint64_t commands[kReplayStatCommandCount] = {};
     uint64_t redundant[kReplayStatCommandCount] = {};

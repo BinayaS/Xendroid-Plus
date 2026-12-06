@@ -892,9 +892,9 @@ uint64_t UndefinedCallExtern(void* raw_context, uint64_t function_ptr) {
   if (!cvars::ignore_undefined_externs) {
     xe::FatalError(fmt::format("undefined extern call to {:08X} {}",
                                function->address(), function->name().c_str()));
-  } else {
-    XELOGE("undefined extern call to {:08X} {}", function->address(),
-           function->name());
+  } else if (function->MarkUndefinedExternLogged()) {
+    XELOGE("undefined extern call to {:08X} {} (further calls suppressed)",
+           function->address(), function->name());
   }
   return 0;
 }

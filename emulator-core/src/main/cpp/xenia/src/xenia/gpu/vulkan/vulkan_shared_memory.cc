@@ -21,8 +21,15 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/memory.h"
+#include "xenia/base/platform.h"
+#if XE_PLATFORM_LINUX || XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+#include <cerrno>
+#include <unistd.h>
+#endif
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+#include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
+#include "xenia/guest_ram_opaque_fd.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
 DECLARE_bool(gpu_allow_invalid_upload_range);
@@ -100,13 +107,14 @@ bool VulkanSharedMemory::Initialize() {
   // Zero-copy: alias guest RAM as the buffer. On success the buffer is a single
   // fully-resident non-sparse allocation backed by guest RAM, so the normal
   // sparse/device-local paths below are skipped.
-  if (cvars::shared_memory_zero_copy && TryInitializeZeroCopy()) {
+  const bool opaque_fd_requested =
+      IsGuestRamOpaqueFdEnabled() && memory().has_external_physical_fd();
+  if ((opaque_fd_requested || cvars::shared_memory_zero_copy) &&
+      TryInitializeZeroCopy()) {
     last_usage_ = Usage::kTransferDestination;
     last_written_range_ = std::make_pair<uint32_t, uint32_t>(0, 0);
-    upload_buffer_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
-        vulkan_device, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        xe::align(ui::vulkan::VulkanUploadBufferPool::kDefaultPageSize,
-                  size_t(1) << page_size_log2()));
+    // Zero-copy aliases guest RAM directly (UploadUnitRanges returns early
+    // without touching staging buffers), so skip staging pool allocation.
     return true;
   }
 
@@ -490,6 +498,35 @@ bool VulkanSharedMemory::CreateImportedGuestRamBuffer(
     return false;
   }
 
+  bool explicit_zero_copy_override = false;
+#if defined(__ANDROID__)
+  {
+    char prop_value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.zero_copy_upload", prop_value) >
+        0) {
+      bool parsed = false;
+      if (ParseStrictBinaryBoolProp(prop_value, parsed) && parsed) {
+        explicit_zero_copy_override = true;
+      }
+    }
+  }
+#endif
+  const bool is_panvk = vulkan_device->properties().isPanvk;
+  if (!ShouldAllowExternalMemoryHostZeroCopy(is_panvk,
+                                             explicit_zero_copy_override)) {
+    XELOGW(
+        "Shared memory host import: VK_EXT_external_memory_host zero-copy "
+        "disabled on PanVK for safety to avoid frame-0 hangs (#168; set "
+        "debug.xendroid.zero_copy_upload=1 to override)");
+    return false;
+  }
+  if (is_panvk && explicit_zero_copy_override) {
+    XELOGW(
+        "Shared memory host import: allowing VK_EXT_external_memory_host "
+        "zero-copy on PanVK via explicit debug.xendroid.zero_copy_upload=1 "
+        "override");
+  }
+
   void* const guest_ram = memory().TranslatePhysical(0);
   if (!guest_ram) {
     XELOGE("Shared memory host import: guest RAM is null");
@@ -659,7 +696,350 @@ bool VulkanSharedMemory::CreateImportedGuestRamBuffer(
   return false;
 }
 
+bool VulkanSharedMemory::TryInitializeOpaqueFdZeroCopy() {
+#if XE_PLATFORM_LINUX || XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  if (!IsGuestRamOpaqueFdEnabled() || !memory().has_external_physical_fd()) {
+    return false;
+  }
+  const int source_fd = memory().external_physical_fd();
+  if (source_fd < 0) {
+    return false;
+  }
+
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  // Verify VK_KHR_external_memory_fd was negotiated on this VulkanDevice and
+  // confirm cached deviceUUID/driverUUID match the exporting probe ICD before
+  // importing (clean fallback to standard path on mismatch or unavailability).
+  if (!vulkan_device->extensions().ext_KHR_external_memory_fd) {
+    XELOGI(
+        "Shared memory OPAQUE_FD import: VK_KHR_external_memory_fd not "
+        "enabled on VulkanDevice");
+    return false;
+  }
+  static_assert(GuestRamOpaqueFd::kUuidSize == VK_UUID_SIZE,
+                "UUID size mismatch");
+  const uint8_t zero_uuid[VK_UUID_SIZE] = {};
+  if (std::memcmp(vulkan_device->properties().deviceUUID, zero_uuid,
+                  VK_UUID_SIZE) == 0 ||
+      std::memcmp(vulkan_device->properties().deviceUUID,
+                  memory().external_physical_device_uuid().data(),
+                  VK_UUID_SIZE) != 0 ||
+      std::memcmp(vulkan_device->properties().driverUUID,
+                  memory().external_physical_driver_uuid().data(),
+                  VK_UUID_SIZE) != 0) {
+    XELOGW(
+        "Shared memory OPAQUE_FD import: deviceUUID/driverUUID mismatch "
+        "between exporting probe and active VulkanDevice; aborting import");
+    return false;
+  }
+
+  const VkDeviceSize exported_size =
+      static_cast<VkDeviceSize>(memory().external_physical_alloc_size());
+  const VkDeviceSize buffer_size =
+      std::max<VkDeviceSize>(kBufferSize, exported_size);
+
+  const uint32_t transfer_family = vulkan_device->queue_family_transfer();
+  const uint32_t concurrent_queue_families[2] = {
+      vulkan_device->queue_family_graphics_compute(), transfer_family};
+  VkExternalMemoryBufferCreateInfo external_buffer_info = {};
+  external_buffer_info.sType =
+      VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+  external_buffer_info.handleTypes =
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+  const VkBufferUsageFlags base_buffer_usage =
+      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+  const bool device_has_bda = vulkan_device->properties().bufferDeviceAddress;
+  const ui::vulkan::VulkanDevice::MemoryTypes& memory_types =
+      vulkan_device->memory_types();
+
+  for (int bda_attempt = 0; bda_attempt < (device_has_bda ? 2 : 1);
+       ++bda_attempt) {
+    const bool try_bda = device_has_bda && (bda_attempt == 0);
+    const VkBufferUsageFlags attempt_usage =
+        base_buffer_usage |
+        (try_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
+
+    uint32_t ext_features = memory().external_physical_memory_features();
+    if (const ui::vulkan::VulkanInstance* const vk_inst =
+            vulkan_device->vulkan_instance()) {
+      if (vk_inst->functions().vkGetInstanceProcAddr &&
+          vk_inst->instance() != VK_NULL_HANDLE) {
+        auto get_ext_buf_props =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+                vk_inst->functions().vkGetInstanceProcAddr(
+                    vk_inst->instance(),
+                    "vkGetPhysicalDeviceExternalBufferProperties"));
+        if (get_ext_buf_props) {
+          VkPhysicalDeviceExternalBufferInfo ext_buf_info = {};
+          ext_buf_info.sType =
+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+          ext_buf_info.usage = attempt_usage;
+          ext_buf_info.handleType =
+              VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+          VkExternalBufferProperties ext_buf_props = {};
+          ext_buf_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+          get_ext_buf_props(vulkan_device->physical_device(), &ext_buf_info,
+                            &ext_buf_props);
+          ext_features = static_cast<uint32_t>(
+              ext_buf_props.externalMemoryProperties.externalMemoryFeatures);
+        }
+      }
+    }
+
+    const bool dedicated_only =
+        memory().external_physical_requires_dedicated() ||
+        ((ext_features & kOpaqueFdExtFeatureDedicatedOnlyBit) != 0u);
+    VkBufferCreateInfo buffer_create_info = {};
+    buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_create_info.pNext = &external_buffer_info;
+    buffer_create_info.size = buffer_size;
+    buffer_create_info.usage = attempt_usage;
+    if (ShouldUseOpaqueFdConcurrentSharing(transfer_family != UINT32_MAX,
+                                           dedicated_only)) {
+      buffer_create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+      buffer_create_info.queueFamilyIndexCount = 2;
+      buffer_create_info.pQueueFamilyIndices = concurrent_queue_families;
+    } else {
+      buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
+
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer) !=
+        VK_SUCCESS) {
+      if (try_bda) {
+        XELOGI(
+            "Shared memory OPAQUE_FD import: vkCreateBuffer with BDA failed; "
+            "retrying without SHADER_DEVICE_ADDRESS_BIT");
+        continue;
+      }
+      XELOGW("Shared memory OPAQUE_FD import: vkCreateBuffer failed");
+      return false;
+    }
+
+    VkMemoryRequirements mem_req = {};
+    bool prefers_dedicated = false;
+    bool requires_dedicated = false;
+    auto query_mem_req = [&](VkBuffer target_buf) {
+      mem_req = {};
+      prefers_dedicated = false;
+      requires_dedicated = false;
+      if (vulkan_device->extensions().ext_1_1_KHR_get_memory_requirements2 &&
+          dfn.vkGetBufferMemoryRequirements2) {
+        VkBufferMemoryRequirementsInfo2 req_info = {};
+        req_info.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+        req_info.buffer = target_buf;
+        VkMemoryDedicatedRequirements ded_req = {};
+        ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+        VkMemoryRequirements2 mem_req2 = {};
+        mem_req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        mem_req2.pNext = &ded_req;
+        dfn.vkGetBufferMemoryRequirements2(device, &req_info, &mem_req2);
+        mem_req = mem_req2.memoryRequirements;
+        prefers_dedicated = ded_req.prefersDedicatedAllocation == VK_TRUE;
+        requires_dedicated = ded_req.requiresDedicatedAllocation == VK_TRUE;
+      } else {
+        dfn.vkGetBufferMemoryRequirements(device, target_buf, &mem_req);
+      }
+    };
+    query_mem_req(buffer);
+
+    // If memory requirements unexpectedly request a dedicated allocation while
+    // we created a CONCURRENT buffer, recreate as EXCLUSIVE to match the
+    // exporter's sharingMode (VUID-vkBindBufferMemory-memory-01035).
+    if (buffer_create_info.sharingMode == VK_SHARING_MODE_CONCURRENT &&
+        (prefers_dedicated || requires_dedicated)) {
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      buffer = VK_NULL_HANDLE;
+      buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      buffer_create_info.queueFamilyIndexCount = 0;
+      buffer_create_info.pQueueFamilyIndices = nullptr;
+      if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer) !=
+          VK_SUCCESS) {
+        if (try_bda) {
+          continue;
+        }
+        XELOGW(
+            "Shared memory OPAQUE_FD import: EXCLUSIVE fallback "
+            "vkCreateBuffer failed");
+        return false;
+      }
+      query_mem_req(buffer);
+    }
+
+    if (exported_size != 0 && mem_req.size > exported_size) {
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      if (try_bda) {
+        continue;
+      }
+      XELOGW(
+          "Shared memory OPAQUE_FD import: required size {} exceeds exported "
+          "size {}",
+          uint64_t(mem_req.size), uint64_t(exported_size));
+      return false;
+    }
+
+    const OpaqueFdExternalFeatureDecision ext_decision =
+        EvaluateOpaqueFdExternalFeatures(
+            ext_features, uint64_t(mem_req.size), uint64_t(exported_size),
+            prefers_dedicated, requires_dedicated);
+    if (!ext_decision.supported) {
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      if (try_bda) {
+        continue;
+      }
+      XELOGW(
+          "Shared memory OPAQUE_FD import: external features unsupported "
+          "(features=0x{:X}, reason={})",
+          ext_features,
+          OpaqueFdRejectReasonToString(ext_decision.reject_reason));
+      return false;
+    }
+
+    const uint32_t memory_type = SelectOpaqueFdMemoryType(
+        mem_req.memoryTypeBits, memory_types.device_local,
+        memory_types.host_visible, memory_types.host_coherent,
+        memory_types.host_cached);
+    if (memory_type == UINT32_MAX) {
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      if (try_bda) {
+        continue;
+      }
+      XELOGW(
+          "Shared memory OPAQUE_FD import: no HOST_VISIBLE|HOST_COHERENT|"
+          "HOST_CACHED memory type supports the imported buffer");
+      return false;
+    }
+
+    int dup_fd = dup(source_fd);
+    if (dup_fd < 0) {
+      XELOGW("Shared memory OPAQUE_FD import: dup(fd) failed: {} ({})",
+             std::strerror(errno), errno);
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      return false;
+    }
+
+    const VkDeviceSize import_alloc_size =
+        static_cast<VkDeviceSize>(ext_decision.alloc_size);
+
+    VkMemoryAllocateInfo alloc_info = {};
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = import_alloc_size;
+    alloc_info.memoryTypeIndex = memory_type;
+
+    VkImportMemoryFdInfoKHR import_fd_info = {};
+    import_fd_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+    import_fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    import_fd_info.fd = dup_fd;
+    import_fd_info.pNext = alloc_info.pNext;
+    alloc_info.pNext = &import_fd_info;
+
+    const bool use_dedicated =
+        vulkan_device->extensions().ext_1_1_KHR_dedicated_allocation &&
+        (ext_decision.dedicated_allocation ||
+         memory().external_physical_requires_dedicated());
+    VkMemoryDedicatedAllocateInfo dedicated_info = {};
+    if (use_dedicated) {
+      dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+      dedicated_info.buffer = buffer;
+      dedicated_info.pNext = alloc_info.pNext;
+      alloc_info.pNext = &dedicated_info;
+    }
+
+    VkMemoryAllocateFlagsInfo alloc_flags_info = {};
+    if (try_bda) {
+      alloc_flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+      alloc_flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+      alloc_flags_info.pNext = alloc_info.pNext;
+      alloc_info.pNext = &alloc_flags_info;
+    }
+
+    VkDeviceMemory imported_memory = VK_NULL_HANDLE;
+    if (dfn.vkAllocateMemory(device, &alloc_info, nullptr, &imported_memory) !=
+        VK_SUCCESS) {
+      // Vulkan only takes ownership of dup_fd when vkAllocateMemory succeeds.
+      // Close dup_fd immediately on every failure path to prevent fd leaks.
+      close(dup_fd);
+      dup_fd = -1;
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      if (try_bda) {
+        XELOGI(
+            "Shared memory OPAQUE_FD import: vkAllocateMemory with BDA "
+            "rejected; retrying without BDA");
+        continue;
+      }
+      XELOGW("Shared memory OPAQUE_FD import: vkAllocateMemory failed");
+      return false;
+    }
+    // Ownership of dup_fd has transferred to Vulkan (imported_memory).
+    dup_fd = -1;
+
+    if (dfn.vkBindBufferMemory(device, buffer, imported_memory, 0) !=
+        VK_SUCCESS) {
+      dfn.vkFreeMemory(device, imported_memory, nullptr);
+      dfn.vkDestroyBuffer(device, buffer, nullptr);
+      if (try_bda) {
+        XELOGI(
+            "Shared memory OPAQUE_FD import: vkBindBufferMemory with BDA "
+            "rejected; retrying without BDA");
+        continue;
+      }
+      XELOGW("Shared memory OPAQUE_FD import: vkBindBufferMemory failed");
+      return false;
+    }
+
+    buffer_ = buffer;
+    buffer_memory_type_ = memory_type;
+    buffer_memory_.push_back(imported_memory);
+    buffer_device_address_ = 0;
+    if (try_bda) {
+      VkBufferDeviceAddressInfo bda_info = {};
+      bda_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+      bda_info.buffer = buffer_;
+      if (dfn.vkGetBufferDeviceAddress) {
+        buffer_device_address_ =
+            dfn.vkGetBufferDeviceAddress(device, &bda_info);
+      } else if (dfn.vkGetBufferDeviceAddressKHR) {
+        buffer_device_address_ =
+            dfn.vkGetBufferDeviceAddressKHR(device, &bda_info);
+      }
+    }
+    zero_copy_ = true;
+    SetUnwatchSkipVerify(true);
+    // Keep physical_membase_ writable while the GPU import pins guest RAM;
+    // vA0000000/vC0000000/vE0000000 retain write-watch protection.
+    memory().SetPhysicalAliasSkipHostProtect(true);
+    XELOGI(
+        "[OPAQUE_FD] Shared memory zero-copy guest RAM import active "
+        "(size=0x{:X}, alloc_size=0x{:X}, dedicated={}, mem_type={}, "
+        "bda=0x{:X}, upload_pool=skipped)",
+        uint64_t(buffer_size), uint64_t(import_alloc_size), use_dedicated,
+        memory_type, uint64_t(buffer_device_address_));
+    return true;
+  }
+  return false;
+#else
+  return false;
+#endif
+}
+
 bool VulkanSharedMemory::TryInitializeZeroCopy() {
+  if (IsGuestRamOpaqueFdEnabled() && memory().has_external_physical_fd()) {
+    if (TryInitializeOpaqueFdZeroCopy()) {
+      return true;
+    }
+    XELOGW(
+        "Shared memory: OPAQUE_FD zero-copy import unavailable; falling back "
+        "to standard path");
+    if (!cvars::shared_memory_zero_copy) {
+      return false;
+    }
+  }
   VkDeviceMemory buffer_memory;
   if (!CreateImportedGuestRamBuffer(buffer_, buffer_memory)) {
     buffer_ = VK_NULL_HANDLE;
@@ -739,15 +1119,21 @@ void VulkanSharedMemory::Shutdown(bool from_destructor) {
 void VulkanSharedMemory::ClearCache() {
   SharedMemory::ClearCache();
 
-  upload_buffer_pool_->ClearCache();
+  if (upload_buffer_pool_) {
+    upload_buffer_pool_->ClearCache();
+  }
 }
 
 void VulkanSharedMemory::CompletedSubmissionUpdated() {
-  upload_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
+  if (upload_buffer_pool_) {
+    upload_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
+  }
 }
 
 void VulkanSharedMemory::EndSubmission() {
-  upload_buffer_pool_->FlushWrites();
+  if (upload_buffer_pool_) {
+    upload_buffer_pool_->FlushWrites();
+  }
   if (++zero_copy_prop_poll_counter_ >= 30) {
     zero_copy_prop_poll_counter_ = 0;
     PollZeroCopyUploadProperty();
@@ -1375,6 +1761,10 @@ bool VulkanSharedMemory::UploadUnitRanges(
 
   auto upload_span = [&](uint32_t upload_range_start,
                          uint32_t upload_range_length) -> bool {
+    if (!upload_buffer_pool_) {
+      XELOGE("Shared memory: upload_buffer_pool_ unavailable for staging path");
+      return false;
+    }
     while (upload_range_length) {
       VkBuffer upload_buffer;
       VkDeviceSize upload_buffer_offset, upload_buffer_size;

@@ -138,3 +138,36 @@ def filter_aa_spread_ok(
 def trim_transient(values: Iterable[float], drop_first: int = 1) -> list[float]:
     items = list(values)
     return items[drop_first:] if len(items) > drop_first else items
+
+
+def paired_relative_deltas(
+    arm_a_blocks: Sequence[float],
+    arm_b_blocks: Sequence[float],
+) -> list[float]:
+    """Compute paired percentage deltas `(B - A) / A * 100` across matched blocks."""
+    count = min(len(arm_a_blocks), len(arm_b_blocks))
+    out: list[float] = []
+    for i in range(count):
+        a = float(arm_a_blocks[i])
+        b = float(arm_b_blocks[i])
+        if a != 0.0:
+            out.append((b - a) / a * 100.0)
+    return out
+
+
+def summarize_abba_metric(
+    arm_a_blocks: Sequence[float],
+    arm_b_blocks: Sequence[float],
+    *,
+    n_resamples: int = 2000,
+    confidence: float = 0.95,
+) -> dict[str, object]:
+    """Summarize paired ABBA block metrics with raw & relative bootstrap 95% CI."""
+    deltas = pair_abba_blocks(arm_a_blocks, arm_b_blocks)
+    rel_deltas = paired_relative_deltas(arm_a_blocks, arm_b_blocks)
+    return {
+        "arm_a_summary": summarize_samples(arm_a_blocks),
+        "arm_b_summary": summarize_samples(arm_b_blocks),
+        "delta_ci": bootstrap_ci(deltas, n_resamples=n_resamples, confidence=confidence),
+        "rel_pct_ci": bootstrap_ci(rel_deltas, n_resamples=n_resamples, confidence=confidence),
+    }

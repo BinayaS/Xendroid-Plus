@@ -113,6 +113,7 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
 
   FunctionDebugInfo* debug_info() const { return debug_info_; }
   size_t stack_size() const { return stack_size_; }
+  size_t tail_code_offset() const { return tail_code_offset_; }
   // Guest start address of the function being emitted.
   uint32_t current_guest_function() const { return current_guest_function_; }
 
@@ -324,6 +325,7 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   Arena source_map_arena_;
 
   size_t stack_size_ = 0;
+  size_t tail_code_offset_ = 0;
 
   static const uint32_t gpr_reg_map_[GPR_COUNT];
   static const uint32_t vec_reg_map_[VEC_COUNT];

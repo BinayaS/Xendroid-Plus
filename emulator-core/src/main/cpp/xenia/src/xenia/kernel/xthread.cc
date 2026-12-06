@@ -18,6 +18,7 @@
 #include <signal.h>
 #endif
 
+#include "third_party/lz4/lz4.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
@@ -29,7 +30,12 @@
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/xam/xam_private.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_rtl.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
+#include "xenia/kernel/xfile.h"
+#include "xenia/kernel/xiocompletion.h"
 
 DEFINE_bool(ignore_thread_priorities, true,
             "Ignores game-specified thread priorities.", "Kernel");
@@ -616,6 +622,7 @@ X_STATUS XThread::Create() {
 X_STATUS XThread::Exit(int exit_code) {
   // This may only be called on the thread itself.
   assert_true(XThread::GetCurrentThread() == this);
+  ScopedUncheckpointableYield unckpt(this);
   // The thread's pending requests complete before it exits, checked every
   // 100 ms. None is cancelled as STFS ignores cancellation and nothing here
   // models a request waiting on a busy drive. Shutdown drops queued requests.
@@ -785,11 +792,14 @@ void XThread::Execute() {
          thread_id_, handle(), thread_name_,
          thread_ ? thread_->system_id() : 0);
   guest_object<X_KTHREAD>()->thread_state = KTHREAD_STATE_RUNNING;
-  // Let the kernel know we are starting.
-  kernel_state()->OnThreadExecute(this);
+  {
+    ScopedUncheckpointableYield unckpt(this);
+    // Let the kernel know we are starting.
+    kernel_state()->OnThreadExecute(this);
 
-  // Dispatch any APCs that were queued before the thread was created first.
-  DeliverAPCs();
+    // Dispatch any APCs that were queued before the thread was created first.
+    DeliverAPCs();
+  }
 
   uint32_t address;
   std::vector<uint64_t> args;
@@ -1328,6 +1338,11 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
       *out_suspend_count = previous;
     }
     if (this == XThread::GetCurrentFiberThread()) {
+      ScopedCheckpointYield yield_scope(
+          this, CheckpointYieldKind::kSelfSuspend);
+      if (checkpoint_yield_.kind == CheckpointYieldKind::kSelfSuspend) {
+        checkpoint_yield_.aux_u32_1 = previous;
+      }
       kernel_state()->guest_scheduler()->YieldCurrentThread(false);
     }
     return X_STATUS_SUCCESS;
@@ -1396,7 +1411,15 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
     // host thread. A zero timeout is a plain yield, otherwise park until the
     // deadline, returning early on a user APC when alertable.
     auto* scheduler = kernel_state()->guest_scheduler();
+    ScopedCheckpointYield yield_scope(this, CheckpointYieldKind::kDelay);
+    if (checkpoint_yield_.kind == CheckpointYieldKind::kDelay) {
+      checkpoint_yield_.alertable = alertable != 0;
+    }
     if (timeout_ms == 0) {
+      if (checkpoint_yield_.kind == CheckpointYieldKind::kDelay) {
+        checkpoint_yield_.has_timeout = false;
+        checkpoint_yield_.deadline_ms = 0;
+      }
       const bool yielded = scheduler->YieldCurrentThread(false);
       if (yielded) {
         delay0_backoff_.Reset();
@@ -1409,14 +1432,18 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
         const uint32_t sleep_us =
             delay0_backoff_.NextSleepUs(now_ns, /*nothing_else_to_run=*/true);
         if (sleep_us > 0) {
-          xe::threading::NanoSleep(static_cast<int64_t>(sleep_us) * 1000);
-          const uint64_t after_ns = static_cast<uint64_t>(
-              std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::steady_clock::now().time_since_epoch())
-                  .count());
-          const uint64_t actual_ns =
-              after_ns >= now_ns ? (after_ns - now_ns) : 0;
-          delay0_backoff_.RecordSleepResult(after_ns, sleep_us, actual_ns);
+          const bool woken_early = scheduler->IdleWaitOnFiber(sleep_us);
+          if (woken_early) {
+            delay0_backoff_.Reset();
+          } else {
+            const uint64_t after_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            const uint64_t actual_ns =
+                after_ns >= now_ns ? (after_ns - now_ns) : 0;
+            delay0_backoff_.RecordSleepResult(after_ns, sleep_us, actual_ns);
+          }
         }
       } else {
         delay0_backoff_.Reset();
@@ -1424,6 +1451,10 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
       return X_STATUS_SUCCESS;
     }
     uint64_t deadline = Clock::QueryHostUptimeMillis() + timeout_ms;
+    if (checkpoint_yield_.kind == CheckpointYieldKind::kDelay) {
+      checkpoint_yield_.has_timeout = true;
+      checkpoint_yield_.deadline_ms = deadline;
+    }
     set_cooperative_wait_shape(CooperativeWaitKind::kDelay, nullptr, 0);
     while (Clock::QueryHostUptimeMillis() < deadline) {
       if (alertable && HasPendingUserApc()) {
@@ -1499,48 +1530,415 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
   return X_STATUS_SUCCESS;
 }
 
+uint32_t XThread::GetNextThreadId() { return next_xthread_id_; }
+void XThread::SetNextThreadId(uint32_t next_id) { next_xthread_id_ = next_id; }
+
+bool XThread::IsCheckpointable() const {
+  if (uncheckpointable_depth_.load(std::memory_order_acquire) > 0) {
+    return false;
+  }
+  if (user_mode_ && user_mode_->in_user_code) {
+    return false;
+  }
+  if (thread_state_ && pcr_address_) {
+    const auto* context = thread_state_->context();
+    if (context && context->r[13]) {
+      const auto* kpcr =
+          context->TranslateVirtualGPR<const X_KPCR*>(context->r[13]);
+      if (kpcr && kpcr->current_irql >= 2) {
+        return false;
+      }
+    }
+  }
+  if (thread_state_ && kernel_state_ && emulator() &&
+      emulator()->processor() && emulator()->processor()->backend()) {
+    if (emulator()->processor()->backend()->HostToGuestNestDepth(
+            thread_state_->context()) > 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void XThread::ExecuteCheckpointYieldResume() {
+  const auto& d = checkpoint_yield_;
+  if (d.kind == CheckpointYieldKind::kNone ||
+      d.kind == CheckpointYieldKind::kPreemptOrSpinYield) {
+    return;
+  }
+  auto* context = thread_state_->context();
+  auto* obj_table = kernel_state_->object_table();
+  switch (d.kind) {
+    case CheckpointYieldKind::kYieldExecution: {
+      context->r[3] = X_STATUS_SUCCESS;
+      break;
+    }
+    case CheckpointYieldKind::kDelay: {
+      X_STATUS status = X_STATUS_SUCCESS;
+      if (d.remaining_timeout_ms > 0 && d.has_timeout) {
+        const uint64_t deadline =
+            Clock::QueryHostUptimeMillis() + d.remaining_timeout_ms;
+        checkpoint_yield_.deadline_ms = deadline;
+        set_cooperative_wait_shape(CooperativeWaitKind::kDelay, nullptr, 0);
+        while (Clock::QueryHostUptimeMillis() < deadline) {
+          if (d.alertable && HasPendingUserApc()) {
+            status = X_STATUS_USER_APC;
+            break;
+          }
+          kernel_state_->guest_scheduler()->BlockCurrentThread(deadline, 0,
+                                                               d.alertable);
+        }
+        clear_cooperative_wait_shape();
+      } else if (d.alertable && HasPendingUserApc()) {
+        status = X_STATUS_USER_APC;
+      }
+      if (status == X_STATUS_USER_APC) {
+        xboxkrnl::xeProcessUserApcs(context);
+      }
+      if (d.is_rtl_sleep) {
+        status =
+            (status == X_STATUS_SUCCESS) ? X_STATUS_SUCCESS : X_STATUS_USER_APC;
+      }
+      if (d.return_kind != CheckpointWaitReturnKind::kVoid) {
+        context->r[3] = status;
+      }
+      break;
+    }
+    case CheckpointYieldKind::kSingleWait: {
+      auto obj = d.object_handle
+                     ? obj_table->LookupObject<XObject>(d.object_handle)
+                     : nullptr;
+      X_STATUS status = X_STATUS_INVALID_HANDLE;
+      if (obj) {
+        status = obj->WaitWithRemainingMs(
+            d.wait_reason, d.wait_mode, d.alertable ? 1u : 0u,
+            d.has_timeout ? d.remaining_timeout_ms : UINT64_MAX);
+        if (d.alertable && status == X_STATUS_USER_APC) {
+          xboxkrnl::xeProcessUserApcs(context);
+        }
+      }
+      switch (d.return_kind) {
+        case CheckpointWaitReturnKind::kNtStatus:
+          context->r[3] = status;
+          break;
+        case CheckpointWaitReturnKind::kWin32Wait:
+          while (d.alertable && status == X_STATUS_ALERTED && obj) {
+            status = obj->WaitWithRemainingMs(
+                d.wait_reason, d.wait_mode, 1u,
+                d.has_timeout ? d.remaining_timeout_ms : UINT64_MAX);
+          }
+          if (int32_t(status) < 0) {
+            SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+            context->r[3] = static_cast<uint32_t>(-1);
+          } else {
+            context->r[3] = status;
+          }
+          break;
+        case CheckpointWaitReturnKind::kZero:
+          context->r[3] = 0;
+          break;
+        case CheckpointWaitReturnKind::kVoid:
+          break;
+      }
+      break;
+    }
+    case CheckpointYieldKind::kMultiWait: {
+      const uint32_t count = std::min<uint32_t>(d.wait_count, 64u);
+      object_ref<XObject> objs[64];
+      XObject* raw_objs[64] = {};
+      bool ok = count > 0;
+      for (uint32_t i = 0; i < count; ++i) {
+        objs[i] = obj_table->LookupObject<XObject>(d.wait_handles[i]);
+        if (!objs[i]) {
+          ok = false;
+          break;
+        }
+        raw_objs[i] = objs[i].get();
+      }
+      X_STATUS status = X_STATUS_INVALID_PARAMETER;
+      if (ok) {
+        status = XObject::WaitMultipleWithRemainingMs(
+            count, raw_objs, d.wait_type, d.wait_reason, d.wait_mode,
+            d.alertable ? 1u : 0u,
+            d.has_timeout ? d.remaining_timeout_ms : UINT64_MAX);
+        if (d.alertable && status == X_STATUS_USER_APC) {
+          xboxkrnl::xeProcessUserApcs(context);
+        }
+      }
+      if (d.return_kind != CheckpointWaitReturnKind::kVoid) {
+        context->r[3] = status;
+      }
+      break;
+    }
+    case CheckpointYieldKind::kRtlEnterCriticalSection: {
+      xboxkrnl::xeRtlCompleteCriticalSectionWait(d.aux_ptr_1, d.object_handle,
+                                                context);
+      break;
+    }
+    case CheckpointYieldKind::kSelfSuspend: {
+      if (d.aux_ptr_1) {
+        xe::store_and_swap<uint32_t>(context->TranslateVirtual(d.aux_ptr_1),
+                                     d.aux_u32_1);
+      }
+      context->r[3] = X_STATUS_SUCCESS;
+      break;
+    }
+    case CheckpointYieldKind::kIoCompletionWait: {
+      auto port = obj_table->LookupObject<XIOCompletion>(d.aux_u32_1);
+      X_STATUS status = X_STATUS_SUCCESS;
+      if (!port) {
+        status = X_STATUS_INVALID_HANDLE;
+      } else {
+        XIOCompletion::IONotification notification = {};
+        if (port->WaitForNotificationRemainingMs(
+                d.has_timeout ? d.remaining_timeout_ms : UINT64_MAX,
+                &notification)) {
+          if (d.aux_ptr_1) {
+            xe::store_and_swap<uint32_t>(
+                context->TranslateVirtual(d.aux_ptr_1),
+                notification.key_context);
+          }
+          if (d.aux_ptr_2) {
+            xe::store_and_swap<uint32_t>(
+                context->TranslateVirtual(d.aux_ptr_2),
+                notification.apc_context);
+          }
+          if (d.aux_ptr_3) {
+            auto* iosb =
+                context->TranslateVirtual<X_IO_STATUS_BLOCK*>(d.aux_ptr_3);
+            iosb->status = notification.status;
+            iosb->information = notification.num_bytes;
+          }
+        } else {
+          status = X_STATUS_TIMEOUT;
+        }
+      }
+      context->r[3] = status;
+      break;
+    }
+    case CheckpointYieldKind::kXamGetOverlappedResult: {
+      auto ev = d.object_handle
+                    ? obj_table->LookupObject<XEvent>(d.object_handle)
+                    : nullptr;
+      X_STATUS status =
+          ev ? ev->WaitWithRemainingMs(3, 1, 0, UINT64_MAX) : X_STATUS_SUCCESS;
+      if (status == X_STATUS_TIMEOUT) {
+        context->r[3] = X_ERROR_IO_INCOMPLETE;
+      } else if (XFAILED(status)) {
+        context->r[3] = XThread::GetLastError();
+      } else {
+        auto* ov = context->TranslateVirtual<XAM_OVERLAPPED*>(d.aux_ptr_1);
+        if (d.aux_ptr_2) {
+          xe::store_and_swap<uint32_t>(context->TranslateVirtual(d.aux_ptr_2),
+                                       ov->length);
+        }
+        context->r[3] = status;
+      }
+      break;
+    }
+    case CheckpointYieldKind::kNetSelect: {
+      const int ret = xam::xeCompleteNetSelectResume(
+          d.wait_count, d.aux_ptr_1, d.aux_ptr_2, d.aux_ptr_3, d.has_timeout,
+          d.remaining_timeout_ms);
+      context->r[3] = static_cast<uint64_t>(static_cast<int64_t>(ret));
+      break;
+    }
+    case CheckpointYieldKind::kNone:
+      break;
+  }
+}
+
+void XThread::ExecuteCheckpointResumeImpl() {
+  ExecuteCheckpointYieldResume();
+  kernel_state()->guest_scheduler()->ExitIfTerminated();
+  checkpoint_yield_ = CheckpointYieldDescriptor{};
+  if (!restored_jit_stack_.empty()) {
+    std::vector<uint8_t> stack_copy = std::move(restored_jit_stack_);
+    restored_jit_stack_.clear();
+    restored_jit_reloc_blob_.clear();
+    const uint32_t g2h_kind = restored_g2h_kind_;
+    const uint64_t old_h2g_sp = restored_old_h2g_sp_;
+    emulator()->processor()->backend()->ResumePureJitStack(
+        thread_state_->context(), stack_copy.data(), stack_copy.size(),
+        g2h_kind, old_h2g_sp);
+  }
+}
+
+bool XThread::RelocateRestoredJitStack() {
+  if (restored_jit_stack_.empty()) {
+    return true;
+  }
+  auto* backend = (kernel_state_ && kernel_state_->processor())
+                      ? kernel_state_->processor()->backend()
+                      : nullptr;
+  if (!backend) {
+    return false;
+  }
+  if (!backend->RelocatePureJitStack(restored_jit_stack_, restored_g2h_kind_,
+                                     restored_jit_reloc_blob_)) {
+    XELOGE("XThread::RelocateRestoredJitStack {:08X} ('{}'): failed", handle(),
+           thread_name_);
+    return false;
+  }
+  // Keep restored_jit_reloc_blob_ intact until ExecuteCheckpointResumeImpl()
+  // actually consumes restored_jit_stack_ via ResumePureJitStack(), so chained
+  // Load -> Save -> Cold-Start Load on dormant fibers retains 'ARLC' metadata.
+  return true;
+}
+
+void XThread::ExecuteRestored() {
+  XELOGD("XThread::ExecuteRestored thid {} (handle={:08X}, '{}')", thread_id_,
+         handle(), thread_name_);
+  kernel_state()->guest_scheduler()->ExitIfTerminated();
+  running_ = true;
+  guest_object<X_KTHREAD>()->thread_state = KTHREAD_STATE_RUNNING;
+
+  const bool want_exit_code = !creation_params_.xapi_thread_startup;
+  int exit_code = 0;
+  uint32_t next_address = 0;
+
+#if !XE_PLATFORM_WIN32
+  reentry_armed_ = true;
+  if (setjmp(reentry_jmp_buf_) != 0) {
+    next_address = reentry_address_;
+  } else {
+    try {
+      ExecuteCheckpointResumeImpl();
+      next_address = 0;
+      if (want_exit_code) {
+        exit_code = static_cast<int>(thread_state_->context()->r[3]);
+      }
+    } catch (const FiberReentryException& e) {
+#if XE_PLATFORM_LINUX
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGRTMIN);
+      pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+#endif
+      next_address = e.address;
+    }
+  }
+  while (next_address != 0) {
+    uint32_t reenter_address = next_address;
+    if (setjmp(reentry_jmp_buf_) != 0) {
+      next_address = reentry_address_;
+      continue;
+    }
+    try {
+      kernel_state()->processor()->ExecuteRaw(thread_state_, reenter_address);
+      next_address = 0;
+      if (want_exit_code) {
+        exit_code = static_cast<int>(thread_state_->context()->r[3]);
+      }
+    } catch (const FiberReentryException& e) {
+#if XE_PLATFORM_LINUX
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGRTMIN);
+      pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+#endif
+      next_address = e.address;
+    }
+  }
+#else
+  if (setjmp(reentry_jmp_buf_) != 0) {
+    next_address = reentry_address_;
+  } else {
+    ExecuteCheckpointResumeImpl();
+    next_address = 0;
+    if (want_exit_code) {
+      exit_code = static_cast<int>(thread_state_->context()->r[3]);
+    }
+  }
+  while (next_address != 0) {
+    if (setjmp(reentry_jmp_buf_) != 0) {
+      next_address = reentry_address_;
+    } else {
+      kernel_state()->processor()->ExecuteRaw(thread_state_, next_address);
+      next_address = 0;
+      if (want_exit_code) {
+        exit_code = static_cast<int>(thread_state_->context()->r[3]);
+      }
+    }
+  }
+#endif
+
+  reentry_armed_ = false;
+  Exit(!want_exit_code ? 0 : exit_code);
+}
+
 struct ThreadSavedState {
   uint32_t thread_id;
-  bool is_main_thread;  // Is this the main thread?
+  bool is_main_thread;
   bool is_running;
+  bool is_fiber;
+  bool is_terminated;
 
-  uint32_t apc_head;
+  XThread::CreationParams creation_params;
+
   uint32_t tls_static_address;
   uint32_t tls_dynamic_address;
   uint32_t tls_total_size;
   uint32_t pcr_address;
-  uint32_t stack_base;        // High address
-  uint32_t stack_limit;       // Low address
-  uint32_t stack_alloc_base;  // Allocation address
-  uint32_t stack_alloc_size;  // Allocation size
+  uint32_t stack_base;
+  uint32_t stack_limit;
+  uint32_t stack_alloc_base;
+  uint32_t stack_alloc_size;
 
-  // Context (invalid if not running)
+  int32_t priority;
+  int32_t base_priority;
+  int32_t boost_amount;
+  uint32_t user_apc_depth;
+  bool reentry_armed;
+  uint32_t reentry_address;
+  uint32_t reentry_nested_guest_depth;
+
+  bool sched_has_run;
+  bool sched_queued;
+  bool sched_blocked;
+  bool sched_suspended;
+  bool sched_preempted;
+  bool sched_repoll_preempt;
+  uint32_t sched_unyielded_quanta;
+  int32_t sched_cpu;
+
   struct {
     uint64_t lr;
     uint64_t ctr;
+    uint64_t msr;
+    uint32_t vrsave;
     uint64_t r[32];
     double f[32];
     vec128_t v[128];
+    vec128_t vscr_vec;
     uint32_t cr[8];
     uint32_t fpscr;
     uint8_t xer_ca;
     uint8_t xer_ov;
     uint8_t xer_so;
     uint8_t vscr_sat;
+    uint32_t last_safepoint_pc;
     uint32_t pc;
   } context;
 };
 
 bool XThread::Save(ByteStream* stream) {
+  last_save_jit_stack_relocatable_ = true;
   if (!guest_thread_) {
-    // Host XThreads are expected to be recreated on their own.
+    // Host XThreads are expected to be recreated/re-bound on their own.
     return false;
   }
 
   XELOGD("XThread {:08X} serializing...", handle());
 
+  const bool is_fiber = (fiber_ != nullptr);
+  const auto* kthread = guest_object<X_KTHREAD>();
+  const bool is_terminated =
+      (kthread && kthread->thread_state == KTHREAD_STATE_TERMINATED) ||
+      (kthread && kthread->terminated != 0);
+
   uint32_t pc = 0;
-  if (running_) {
+  if (!is_fiber && running_ && !is_terminated) {
     pc = emulator()->processor()->StepToGuestSafePoint(thread_id_);
     if (!pc) {
       XELOGE("XThread {:08X} failed to save: could not step to a safe point!",
@@ -1557,10 +1955,13 @@ bool XThread::Save(ByteStream* stream) {
   stream->Write(kThreadSaveSignature);
   stream->Write(thread_name_);
 
-  ThreadSavedState state;
+  ThreadSavedState state = {};
   state.thread_id = thread_id_;
   state.is_main_thread = main_thread_;
   state.is_running = running_;
+  state.is_fiber = is_fiber;
+  state.is_terminated = is_terminated;
+  state.creation_params = creation_params_;
   state.tls_static_address = tls_static_address_;
   state.tls_dynamic_address = tls_dynamic_address_;
   state.tls_total_size = tls_total_size_;
@@ -1569,15 +1970,33 @@ bool XThread::Save(ByteStream* stream) {
   state.stack_limit = stack_limit_;
   state.stack_alloc_base = stack_alloc_base_;
   state.stack_alloc_size = stack_alloc_size_;
+  state.priority = priority_;
+  state.base_priority = base_priority_;
+  state.boost_amount = boost_amount_;
+  state.user_apc_depth = user_apc_depth_;
+  state.reentry_armed = reentry_armed_;
+  state.reentry_address = reentry_address_;
+  state.reentry_nested_guest_depth = reentry_nested_guest_depth_;
 
-  if (running_) {
-    // Context information
+  state.sched_has_run = scheduler_links_.has_run;
+  state.sched_queued = scheduler_links_.queued;
+  state.sched_blocked = scheduler_links_.blocked;
+  state.sched_suspended = scheduler_links_.suspended;
+  state.sched_preempted = scheduler_links_.preempted;
+  state.sched_repoll_preempt = scheduler_links_.repoll_preempt;
+  state.sched_unyielded_quanta = scheduler_links_.unyielded_quanta;
+  state.sched_cpu = scheduler_links_.cpu;
+
+  if (thread_state_) {
     auto context = thread_state_->context();
     state.context.lr = context->lr;
     state.context.ctr = context->ctr;
+    state.context.msr = context->msr;
+    state.context.vrsave = context->vrsave;
     std::memcpy(state.context.r, context->r, 32 * 8);
     std::memcpy(state.context.f, context->f, 32 * 8);
     std::memcpy(state.context.v, context->v, 128 * 16);
+    state.context.vscr_vec = context->vscr_vec;
     state.context.cr[0] = context->cr0.value;
     state.context.cr[1] = context->cr1.value;
     state.context.cr[2] = context->cr2.value;
@@ -1591,26 +2010,116 @@ bool XThread::Save(ByteStream* stream) {
     state.context.xer_ov = context->xer_ov;
     state.context.xer_so = context->xer_so;
     state.context.vscr_sat = context->vscr_sat;
+    state.context.last_safepoint_pc = context->last_safepoint_pc;
     state.context.pc = pc;
   }
 
   stream->Write(&state, sizeof(ThreadSavedState));
+
+  if (is_fiber && !is_terminated) {
+    auto* backend = emulator()->processor()->backend();
+    if (!backend->SaveThreadContext(stream, thread_state_->context())) {
+      return false;
+    }
+
+    std::vector<uint8_t> jit_stack;
+    std::vector<uint8_t> jit_reloc_blob;
+    uint32_t g2h_kind = 0;
+    uint64_t old_h2g_sp = 0;
+    if (!restored_jit_stack_.empty()) {
+      // Dormant or still-waiting restored fiber has not yet re-entered JIT
+      // frames (host_to_guest_nest_depth == 0); preserve its pending restored
+      // JIT stack and 'ARLC' relocation blob verbatim instead of overwriting
+      // with an empty CapturePureJitStack() result.
+      g2h_kind = restored_g2h_kind_;
+      old_h2g_sp = restored_old_h2g_sp_;
+      jit_stack = restored_jit_stack_;
+      jit_reloc_blob = restored_jit_reloc_blob_;
+    } else if (scheduler_links_.has_run) {
+      if (!backend->CapturePureJitStack(thread_state_->context(), jit_stack,
+                                        g2h_kind, old_h2g_sp,
+                                        &jit_reloc_blob)) {
+        XELOGE("XThread::Save {:08X}: CapturePureJitStack failed!", handle());
+        return false;
+      }
+    }
+    last_save_jit_stack_relocatable_ =
+        jit_stack.empty() || !jit_reloc_blob.empty();
+    stream->Write<uint32_t>(g2h_kind);
+    stream->Write<uint64_t>(old_h2g_sp);
+    stream->Write<uint32_t>(static_cast<uint32_t>(jit_stack.size()));
+    if (!jit_stack.empty()) {
+      const int raw_bytes = static_cast<int>(jit_stack.size());
+      const int max_comp = LZ4_compressBound(raw_bytes);
+      std::vector<char> comp(static_cast<size_t>(max_comp));
+      const int comp_size = LZ4_compress_default(
+          reinterpret_cast<const char*>(jit_stack.data()), comp.data(),
+          raw_bytes, max_comp);
+      if (comp_size > 0 && comp_size < raw_bytes) {
+        stream->Write<uint32_t>(static_cast<uint32_t>(comp_size));
+        stream->Write(comp.data(), static_cast<size_t>(comp_size));
+      } else {
+        stream->Write<uint32_t>(0);
+        stream->Write(jit_stack.data(), jit_stack.size());
+      }
+      stream->Write<uint32_t>(static_cast<uint32_t>(jit_reloc_blob.size()));
+      if (!jit_reloc_blob.empty()) {
+        stream->Write(jit_reloc_blob.data(), jit_reloc_blob.size());
+      }
+    }
+
+    CheckpointYieldDescriptor desc = checkpoint_yield_;
+    if (desc.has_timeout) {
+      if (!restored_jit_stack_.empty() && desc.deadline_ms == 0) {
+        // Restored fiber has not yet armed a host deadline for its wait/delay;
+        // preserve desc.remaining_timeout_ms verbatim across chained saves.
+      } else {
+        const uint64_t now_ms = Clock::QueryHostUptimeMillis();
+        desc.remaining_timeout_ms =
+            desc.deadline_ms > now_ms ? (desc.deadline_ms - now_ms) : 0;
+      }
+    } else {
+      desc.remaining_timeout_ms =
+          (desc.kind == CheckpointYieldKind::kDelay) ? 0 : UINT64_MAX;
+    }
+    desc.deadline_ms = 0;
+    stream->Write<uint32_t>(static_cast<uint32_t>(desc.kind));
+    stream->Write<uint32_t>(static_cast<uint32_t>(desc.return_kind));
+    stream->Write<uint32_t>(desc.object_handle);
+    stream->Write<uint32_t>(desc.wait_reason);
+    stream->Write<uint32_t>(desc.wait_mode);
+    stream->Write<bool>(desc.alertable);
+    stream->Write<bool>(desc.is_rtl_sleep);
+    stream->Write<bool>(desc.has_timeout);
+    stream->Write<uint64_t>(desc.remaining_timeout_ms);
+    stream->Write<uint32_t>(desc.wait_type);
+    const uint32_t wait_count = std::min<uint32_t>(desc.wait_count, 64u);
+    stream->Write<uint32_t>(wait_count);
+    if (wait_count > 0) {
+      stream->Write(desc.wait_handles, wait_count * sizeof(uint32_t));
+    }
+    stream->Write<uint32_t>(desc.aux_ptr_1);
+    stream->Write<uint32_t>(desc.aux_ptr_2);
+    stream->Write<uint32_t>(desc.aux_ptr_3);
+    stream->Write<uint32_t>(desc.aux_ptr_4);
+    stream->Write<uint32_t>(desc.aux_u32_1);
+  }
   return true;
 }
 
 object_ref<XThread> XThread::Restore(KernelState* kernel_state,
                                      ByteStream* stream) {
-  // Kind-of a hack, but we need to set the kernel state outside of the object
-  // constructor so it doesn't register a handle with the object table.
   auto thread = new XThread(nullptr);
   thread->kernel_state_ = kernel_state;
 
   if (!thread->RestoreObject(stream)) {
+    delete thread;
     return nullptr;
   }
 
   if (stream->Read<uint32_t>() != kThreadSaveSignature) {
     XELOGE("Could not restore XThread - invalid magic!");
+    delete thread;
     return nullptr;
   }
 
@@ -1621,8 +2130,10 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
   ThreadSavedState state;
   stream->Read(&state, sizeof(ThreadSavedState));
   thread->thread_id_ = state.thread_id;
+  thread->guest_thread_ = true;
   thread->main_thread_ = state.is_main_thread;
   thread->running_ = state.is_running;
+  thread->creation_params_ = state.creation_params;
   thread->tls_static_address_ = state.tls_static_address;
   thread->tls_dynamic_address_ = state.tls_dynamic_address;
   thread->tls_total_size_ = state.tls_total_size;
@@ -1631,6 +2142,23 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
   thread->stack_limit_ = state.stack_limit;
   thread->stack_alloc_base_ = state.stack_alloc_base;
   thread->stack_alloc_size_ = state.stack_alloc_size;
+  thread->priority_ = state.priority;
+  thread->base_priority_ = state.base_priority;
+  thread->boost_amount_ = state.boost_amount;
+  thread->user_apc_depth_ = state.user_apc_depth;
+  thread->reentry_armed_ = state.reentry_armed;
+  thread->reentry_address_ = state.reentry_address;
+  thread->reentry_nested_guest_depth_ = state.reentry_nested_guest_depth;
+
+  auto& links = thread->scheduler_links_;
+  links.has_run = state.sched_has_run;
+  links.queued = state.sched_queued;
+  links.blocked = state.sched_blocked;
+  links.suspended = state.sched_suspended;
+  links.preempted = state.sched_preempted;
+  links.repoll_preempt = state.sched_repoll_preempt;
+  links.unyielded_quanta = state.sched_unyielded_quanta;
+  links.cpu = state.sched_cpu;
 
   // Register now that we know our thread ID.
   kernel_state->RegisterThread(thread);
@@ -1639,48 +2167,195 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
       new cpu::ThreadState(kernel_state->processor(), thread->thread_id_,
                            thread->stack_base_, thread->pcr_address_);
 
-  if (state.is_running) {
-    auto context = thread->thread_state_->context();
-    context->kernel_state = kernel_state;
-    context->lr = state.context.lr;
-    context->ctr = state.context.ctr;
-    std::memcpy(context->r, state.context.r, 32 * 8);
-    std::memcpy(context->f, state.context.f, 32 * 8);
-    std::memcpy(context->v, state.context.v, 128 * 16);
-    context->cr0.value = state.context.cr[0];
-    context->cr1.value = state.context.cr[1];
-    context->cr2.value = state.context.cr[2];
-    context->cr3.value = state.context.cr[3];
-    context->cr4.value = state.context.cr[4];
-    context->cr5.value = state.context.cr[5];
-    context->cr6.value = state.context.cr[6];
-    context->cr7.value = state.context.cr[7];
-    context->fpscr.value = state.context.fpscr;
-    context->xer_ca = state.context.xer_ca;
-    context->xer_ov = state.context.xer_ov;
-    context->xer_so = state.context.xer_so;
-    context->vscr_sat = state.context.vscr_sat;
+  auto context = thread->thread_state_->context();
+  context->kernel_state = kernel_state;
+  context->lr = state.context.lr;
+  context->ctr = state.context.ctr;
+  context->msr = state.context.msr;
+  context->vrsave = state.context.vrsave;
+  std::memcpy(context->r, state.context.r, 32 * 8);
+  std::memcpy(context->f, state.context.f, 32 * 8);
+  std::memcpy(context->v, state.context.v, 128 * 16);
+  context->vscr_vec = state.context.vscr_vec;
+  context->cr0.value = state.context.cr[0];
+  context->cr1.value = state.context.cr[1];
+  context->cr2.value = state.context.cr[2];
+  context->cr3.value = state.context.cr[3];
+  context->cr4.value = state.context.cr[4];
+  context->cr5.value = state.context.cr[5];
+  context->cr6.value = state.context.cr[6];
+  context->cr7.value = state.context.cr[7];
+  context->fpscr.value = state.context.fpscr;
+  context->xer_ca = state.context.xer_ca;
+  context->xer_ov = state.context.xer_ov;
+  context->xer_so = state.context.xer_so;
+  context->vscr_sat = state.context.vscr_sat;
+  context->last_safepoint_pc = state.context.last_safepoint_pc;
 
-    // Always retain when starting - the thread owns itself until exited.
-    thread->RetainHandle();
+  if (state.is_fiber) {
+    thread->fiber_exit_event_ =
+        xe::threading::Event::CreateManualResetEvent(state.is_terminated);
+    if (!state.is_terminated) {
+      auto* backend = kernel_state->processor()->backend();
+      if (!backend->RestoreThreadContext(stream, context)) {
+        return nullptr;
+      }
+      thread->restored_g2h_kind_ = stream->Read<uint32_t>();
+      thread->restored_old_h2g_sp_ = stream->Read<uint64_t>();
+      const uint32_t raw_stack_size = stream->Read<uint32_t>();
+      constexpr uint32_t kMaxCapturedJitStackBytes = 8u * 1024u * 1024u;
+      if (stream->has_error() || raw_stack_size > kMaxCapturedJitStackBytes ||
+          (raw_stack_size & 15u) != 0u) {
+        XELOGE("XThread::Restore {:08X}: invalid JIT stack size {}",
+               thread->handle(), raw_stack_size);
+        stream->set_error();
+        return nullptr;
+      }
+      if (raw_stack_size > 0) {
+        if (thread->restored_g2h_kind_ != 1u &&
+            thread->restored_g2h_kind_ != 2u) {
+          XELOGE("XThread::Restore {:08X}: invalid g2h_kind {}",
+                 thread->handle(), thread->restored_g2h_kind_);
+          stream->set_error();
+          return nullptr;
+        }
+        const uint32_t comp_size = stream->Read<uint32_t>();
+        if (stream->has_error()) {
+          return nullptr;
+        }
+        if (comp_size == 0) {
+          if (raw_stack_size > stream->remaining()) {
+            XELOGE("XThread::Restore {:08X}: truncated raw JIT stack {}",
+                   thread->handle(), raw_stack_size);
+            stream->set_error();
+            return nullptr;
+          }
+          thread->restored_jit_stack_.resize(raw_stack_size);
+          stream->Read(thread->restored_jit_stack_.data(), raw_stack_size);
+          if (stream->has_error()) {
+            return nullptr;
+          }
+        } else {
+          if (comp_size > stream->remaining() || comp_size >= raw_stack_size) {
+            XELOGE("XThread::Restore {:08X}: invalid JIT stack comp_size {}",
+                   thread->handle(), comp_size);
+            stream->set_error();
+            return nullptr;
+          }
+          std::vector<char> comp(comp_size);
+          stream->Read(comp.data(), comp_size);
+          if (stream->has_error()) {
+            return nullptr;
+          }
+          thread->restored_jit_stack_.resize(raw_stack_size);
+          const int decoded = LZ4_decompress_safe(
+              comp.data(),
+              reinterpret_cast<char*>(thread->restored_jit_stack_.data()),
+              static_cast<int>(comp_size), static_cast<int>(raw_stack_size));
+          if (decoded != static_cast<int>(raw_stack_size)) {
+            XELOGE("XThread::Restore {:08X}: JIT stack LZ4 decode failed",
+                   thread->handle());
+            stream->set_error();
+            return nullptr;
+          }
+        }
+        const uint32_t reloc_blob_size = stream->Read<uint32_t>();
+        constexpr uint32_t kMaxJitRelocBlobBytes = 1024u * 1024u;
+        if (stream->has_error() || reloc_blob_size > kMaxJitRelocBlobBytes ||
+            reloc_blob_size > stream->remaining()) {
+          XELOGE("XThread::Restore {:08X}: invalid JIT reloc blob size {}",
+                 thread->handle(), reloc_blob_size);
+          stream->set_error();
+          return nullptr;
+        }
+        if (reloc_blob_size > 0) {
+          thread->restored_jit_reloc_blob_.resize(reloc_blob_size);
+          stream->Read(thread->restored_jit_reloc_blob_.data(),
+                       reloc_blob_size);
+          if (stream->has_error()) {
+            return nullptr;
+          }
+        } else {
+          thread->restored_jit_reloc_blob_.clear();
+        }
+      } else {
+        thread->restored_jit_stack_.clear();
+        thread->restored_jit_reloc_blob_.clear();
+      }
 
+      auto& desc = thread->checkpoint_yield_;
+      desc.kind = static_cast<CheckpointYieldKind>(stream->Read<uint32_t>());
+      desc.return_kind =
+          static_cast<CheckpointWaitReturnKind>(stream->Read<uint32_t>());
+      desc.object_handle = stream->Read<uint32_t>();
+      desc.wait_reason = stream->Read<uint32_t>();
+      desc.wait_mode = stream->Read<uint32_t>();
+      desc.alertable = stream->Read<bool>();
+      desc.is_rtl_sleep = stream->Read<bool>();
+      desc.has_timeout = stream->Read<bool>();
+      desc.remaining_timeout_ms = stream->Read<uint64_t>();
+      desc.wait_type = stream->Read<uint32_t>();
+      const uint32_t wait_count = stream->Read<uint32_t>();
+      if (stream->has_error() || wait_count > 64u) {
+        XELOGE("XThread::Restore {:08X}: invalid wait_count {}",
+               thread->handle(), wait_count);
+        stream->set_error();
+        return nullptr;
+      }
+      desc.wait_count = wait_count;
+      if (desc.wait_count > 0) {
+        stream->Read(desc.wait_handles, desc.wait_count * sizeof(uint32_t));
+      }
+      desc.aux_ptr_1 = stream->Read<uint32_t>();
+      desc.aux_ptr_2 = stream->Read<uint32_t>();
+      desc.aux_ptr_3 = stream->Read<uint32_t>();
+      desc.aux_ptr_4 = stream->Read<uint32_t>();
+      desc.aux_u32_1 = stream->Read<uint32_t>();
+      if (stream->has_error()) {
+        XELOGE("XThread::Restore {:08X}: truncated checkpoint yield metadata",
+               thread->handle());
+        return nullptr;
+      }
+
+      xe::threading::Fiber::CreationParameters fiber_params;
+      fiber_params.stack_size = 16_MiB;
+      const bool resume_captured = state.sched_has_run;
+      thread->fiber_ = xe::threading::Fiber::Create(
+          fiber_params, [thread, resume_captured]() {
+            if (resume_captured) {
+              thread->ExecuteRestored();
+            } else {
+              thread->kernel_state()->guest_scheduler()->ExitIfTerminated();
+              thread->running_ = true;
+              thread->Execute();
+            }
+          });
+      assert_not_null(thread->fiber_);
+      thread->Retain();
+      kernel_state->processor()->OnThreadCreated(thread->handle(),
+                                                 thread->thread_state(), thread);
+      kernel_state->guest_scheduler()->EnsureStarted();
+    } else {
+      thread->self_reference_dropped_.store(true, std::memory_order_release);
+      kernel_state->processor()->OnThreadCreated(thread->handle(),
+                                                 thread->thread_state(), thread);
+    }
+    return object_ref<XThread>(thread);
+  }
+
+  if (state.is_running && !state.is_terminated) {
     xe::threading::Thread::CreationParameters params;
-    params.create_suspended = true;  // Not done restoring yet.
+    params.create_suspended = true;
     params.stack_size = 16_MiB;
     thread->thread_ = xe::threading::Thread::Create(params, [thread, state]() {
-      // Set thread ID override. This is used by logging.
       xe::threading::set_current_thread_id(thread->handle());
-
-      // Set name immediately, if we have one.
       thread->thread_->set_name(thread->name());
-
-      // Profiler needs to know about the thread.
       xe::Profiler::ThreadEnter(thread->name().c_str());
 
       current_xthread_tls_ = thread;
       current_thread_ = thread;
+      cpu::ThreadState::Bind(thread->thread_state());
 
-      // Acquire any mutants
       for (auto mutant : thread->pending_mutant_acquires_) {
         uint64_t timeout = 0;
         auto status = mutant->Wait(0, 0, 0, &timeout);
@@ -1688,7 +2363,6 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
       }
       thread->pending_mutant_acquires_.clear();
 
-      // Execute user code.
       thread->running_ = true;
 
 #if XE_PLATFORM_LINUX || XE_PLATFORM_ANDROID || XE_PLATFORM_MAC
@@ -1704,7 +2378,6 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
     });
     assert_not_null(thread->thread_);
 
-    // Notify processor we were recreated.
     thread->emulator()->processor()->OnThreadCreated(
         thread->handle(), thread->thread_state(), thread);
   }
@@ -1719,6 +2392,7 @@ XHostThread::XHostThread(KernelState* kernel_state, uint32_t stack_size,
               guest_process),
       host_fn_(host_fn),
       on_fiber_(on_fiber) {
+  set_internal_kernel_object(true);
   // By default host threads are not debugger suspendable. If the thread runs
   // any guest code this must be overridden.
   can_debugger_suspend_ = false;
@@ -1728,12 +2402,89 @@ void XHostThread::Execute() {
   XELOGD(
       "XThread::Execute thid {} (handle={:08X}, '{}', native={:08X}, <host>)",
       thread_id_, handle(), thread_name_, thread_ ? thread_->system_id() : 0);
-  // Let the kernel know we are starting.
-  kernel_state()->OnThreadExecute(this);
+  {
+    ScopedUncheckpointableYield unckpt(this);
+    kernel_state()->OnThreadExecute(this);
+  }
   int ret = host_fn_();
 
   // Exit.
   Exit(ret);
+}
+
+bool XHostThread::SaveFiberHostThread(ByteStream* stream) {
+  if (!SaveObject(stream)) {
+    return false;
+  }
+  stream->Write(thread_name_);
+  stream->Write<uint32_t>(thread_id_);
+  stream->Write<uint32_t>(creation_params_.guest_process);
+  stream->Write<uint32_t>(creation_params_.creation_flags);
+  stream->Write<uint32_t>(tls_static_address_);
+  stream->Write<uint32_t>(tls_dynamic_address_);
+  stream->Write<uint32_t>(tls_total_size_);
+  stream->Write<uint32_t>(pcr_address_);
+  stream->Write<uint32_t>(stack_alloc_base_);
+  stream->Write<uint32_t>(stack_alloc_size_);
+  stream->Write<uint32_t>(stack_base_);
+  stream->Write<uint32_t>(stack_limit_);
+  stream->Write<int32_t>(priority_);
+  stream->Write<int32_t>(base_priority_);
+  stream->Write<int32_t>(boost_amount_);
+  stream->Write<bool>(can_debugger_suspend_);
+  return true;
+}
+
+object_ref<XHostThread> XHostThread::RestoreFiberHostThread(
+    KernelState* kernel_state, ByteStream* stream,
+    std::function<int()> host_fn) {
+  auto thread = new XHostThread();
+  thread->kernel_state_ = kernel_state;
+  thread->host_fn_ = std::move(host_fn);
+  thread->on_fiber_ = true;
+  thread->guest_thread_ = false;
+  thread->set_internal_kernel_object(true);
+  if (!thread->RestoreObject(stream)) {
+    delete thread;
+    return nullptr;
+  }
+  thread->thread_name_ = stream->Read<std::string>();
+  thread->thread_id_ = stream->Read<uint32_t>();
+  thread->creation_params_.guest_process = stream->Read<uint32_t>();
+  thread->creation_params_.creation_flags = stream->Read<uint32_t>();
+  thread->tls_static_address_ = stream->Read<uint32_t>();
+  thread->tls_dynamic_address_ = stream->Read<uint32_t>();
+  thread->tls_total_size_ = stream->Read<uint32_t>();
+  thread->pcr_address_ = stream->Read<uint32_t>();
+  thread->stack_alloc_base_ = stream->Read<uint32_t>();
+  thread->stack_alloc_size_ = stream->Read<uint32_t>();
+  thread->stack_base_ = stream->Read<uint32_t>();
+  thread->stack_limit_ = stream->Read<uint32_t>();
+  thread->priority_ = stream->Read<int32_t>();
+  thread->base_priority_ = stream->Read<int32_t>();
+  thread->boost_amount_ = stream->Read<int32_t>();
+  thread->can_debugger_suspend_ = stream->Read<bool>();
+
+  kernel_state->RegisterThread(thread);
+  thread->thread_state_ =
+      new cpu::ThreadState(kernel_state->processor(), thread->thread_id_,
+                           thread->stack_base_, thread->pcr_address_);
+  thread->thread_state_->context()->kernel_state = kernel_state;
+
+  thread->fiber_exit_event_ = xe::threading::Event::CreateManualResetEvent(false);
+  xe::threading::Fiber::CreationParameters fiber_params;
+  fiber_params.stack_size = 16_MiB;
+  thread->fiber_ = xe::threading::Fiber::Create(fiber_params, [thread]() {
+    thread->kernel_state()->guest_scheduler()->ExitIfTerminated();
+    thread->running_ = true;
+    thread->Execute();
+  });
+  assert_not_null(thread->fiber_);
+  thread->Retain();
+  kernel_state->processor()->OnThreadCreated(thread->handle(),
+                                             thread->thread_state(), thread);
+  kernel_state->guest_scheduler()->EnsureStarted();
+  return object_ref<XHostThread>(thread);
 }
 
 }  // namespace kernel

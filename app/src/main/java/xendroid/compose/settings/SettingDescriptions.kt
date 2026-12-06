@@ -157,7 +157,7 @@ object SettingDescriptions {
         "trace_gpu_stream" to "Trace all GPU command packets for debugging; very slow",
         "turnip_debug" to "Comma-separated TU_DEBUG flags for the Turnip driver; e.g. sysmem disables tiled rendering (Turnip only)",
         "use_50Hz_mode" to "Runs PAL games in 50Hz (PAL-50) mode instead of 60Hz",
-        "use_dedicated_xma_thread" to "Decodes XMA audio on its own thread; disabling may sound better but costs performance",
+        "use_dedicated_xma_thread" to "Decodes XMA audio on a dedicated thread; off (default) decodes inline on the kicking thread, eliminating cross-thread futex/wakeup overhead on most titles",
         "user_country" to "Console country/region ID reported to games",
         "user_language" to "Console language ID reported to games (1=English, 2=Japanese, 3=German, ...)",
         "validate_hir" to "Runs extra validation on the JIT's intermediate code during compilation; slow, for debugging",
@@ -211,5 +211,8 @@ object SettingDescriptions {
         "vulkan_auto_vrs_thermal" to "Dynamically scales 3D multisampled scene shading rate (1x1 -> 2x1 -> 2x2) when Android thermal pressure rises (never affects 1x post-processing or HUD). Applies from next launch",
         "adpf_cpu_performance_hint" to "Registers live guest CPU worker threads with an Android ADPF performance hint session to stabilize clocks under heavy CPU load",
         "jit_warmup_jprof" to "Saves discovered PowerPC function addresses per game (.jprof) and pre-translates them in the background on next launch to cut gameplay JIT stutter",
+        "content_loose_dirs" to "Semicolon-separated folders (searched up to 2 subfolder levels deep) for title updates and DLC packages kept as files beside your games. Mounted read-only in place; installed content in the content root always takes precedence",
+        "content_root_secondary" to "Optional secondary content root (for example on an SD card) for content type folders moved off the primary content root. Used only when the primary content root does not already have that title and content type folder",
+        "auto_disc_swap" to "Automatically tries sibling disc images (.iso, .xiso, .zar) in the current game's folder when a multi-disc game asks to swap discs, falling back to the manual disc picker if none match",
     )
 }

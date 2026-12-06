@@ -103,6 +103,9 @@ object SettingsSchema {
             b("Storage", "mount_scratch", "Mount scratch", false),
             b("Storage", "mount_cache", "Mount cache", false),
             b("Storage", "mount_memory_unit", "Mount memory unit (MU)", false),
+            t("Storage", "content_loose_dirs", "Loose content directories (TU/DLC)", "", "/storage/emulated/0/Xbox360/DLC"),
+            t("Storage", "content_root_secondary", "Secondary content root", "", "/storage/sdcard1/XenDroid/content"),
+            b("Storage", "auto_disc_swap", "Automatic disc swap", false),
         )),
 
         SettingsCategory("Kernel", listOf(
@@ -354,7 +357,7 @@ object SettingsSchema {
             b("APU", "enable_xmp", "Enable XMP", true),
             l("APU", "xma_decoder", "XMA decoder", "new",
                 "new" to "new", "old" to "old", "master" to "master", "fake" to "fake"),
-            b("APU", "use_dedicated_xma_thread", "Use dedicated XMA thread", true),
+            b("APU", "use_dedicated_xma_thread", "Use dedicated XMA thread", false),
             l("APU", "apu", "APU backend", "aaudio",
                 "nop" to "nop", "aaudio" to "aaudio", "opensles" to "opensles"),
         )),

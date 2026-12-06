@@ -25,13 +25,17 @@
 #include <array>
 #include <vector>
 
+#include "../../../../xe_live_bench_logic.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/guest_gpu_progress.h"
 #include "xenia/base/math.h"
 #include "xenia/base/ring_buffer.h"
+#include "xenia/gpu/page_watch_refcount.h"
 #include "xenia/gpu/pm4_ib_cache.h"
 #include "xenia/gpu/pm4_noop_filter.h"
+#include "xenia/gpu/recent_resolve_sig_set.h"
 #include "xenia/gpu/register_file.h"
+#include "xenia/gpu/tiling_band_draw_set.h"
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/gpu/xenos_zpd_report.h"
@@ -52,6 +56,8 @@ namespace gpu {
 enum class GPUSetting {
   ClearMemoryPageState,
   MemexportAwaitFences,
+  MemexportAwaitPixelExports,
+  MemexportAwaitVertexExports,
 };
 
 enum class ReadbackResolveMode {
@@ -76,6 +82,7 @@ enum class ZPDMode {
 
 void SaveGPUSetting(GPUSetting setting, uint64_t value);
 bool GetGPUSetting(GPUSetting setting);
+bool IsMemexportAwaited(bool used_vertex, bool used_pixel);
 ReadbackResolveMode GetReadbackResolveMode();
 
 // Shared pool capacity for D3D12 and Vulkan.
@@ -163,18 +170,10 @@ class CommandProcessor {
   // The current draw is first executed in tiling_band_ > 0.
   bool tiling_band_draw_from_later_band_ = false;
   // The draws of the current band sequence: open addressing with the
-  // sequence's epoch beside each key, so a new sequence clears it in O(1) (an
-  // unordered_set allocated a node per draw, ~2% of this thread's instructions
-  // at ~2900 draws per frame).
-  struct TilingBandDrawSet {
-    std::vector<uint64_t> keys;
-    std::vector<uint32_t> epochs;
-    uint32_t count = 0;
-    uint32_t epoch = 0;
-    // Returns whether the key wasn't in the current sequence yet.
-    bool Insert(uint64_t key);
-    void Clear();
-  };
+  // sequence's epoch and first_band beside each key (tiling_band_draw_set.h),
+  // so a new sequence clears in O(1) and intra-band replays in later bands
+  // still execute while earlier-band duplicates are skipped.
+  using TilingBandDrawSet = xe::gpu::TilingBandDrawSet;
   // By the guest address right past each draw packet, and with
   // merge_tiling_bands_call_sites the indirect buffer calls made inside the
   // replayed scene on the way to it.
@@ -279,6 +278,13 @@ class CommandProcessor {
 
   TraceWriter& trace_writer() { return trace_writer_; }
 
+  SharedPageWatchRefcount* shared_page_watch_refcount() {
+    return &shared_page_watch_refcount_;
+  }
+  const SharedPageWatchRefcount* shared_page_watch_refcount() const {
+    return &shared_page_watch_refcount_;
+  }
+
   // Get cached readback resolve mode (avoids string parsing every frame; uses
   // the shared atomic cache invalidated by InvalidateConfigModeCaches so
   // per-game config and game_quirks overrides applied after CommandProcessor
@@ -358,13 +364,28 @@ class CommandProcessor {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+  void RequestMarkPauseYield(uint64_t timeout_ns = 2'000'000'000ULL);
+  void ClearMarkPauseYield();
+  bool ShouldYieldForMarkPause() {
+    if (XE_LIKELY(!mark_pause_yield_gate_.IsArmedFast())) {
+      return false;
+    }
+    return ShouldYieldForMarkPauseSlow();
+  }
+  uint64_t frame_stats_reset_epoch() const { return frame_stats_reset_epoch_; }
+  void RebindHostThreadHandle();
   // Times Resume() ended a pause, for state to restore after one.
   uint32_t resume_count() const {
     return resume_count_.load(std::memory_order_relaxed);
   }
 
-  bool Save(ByteStream* stream);
-  bool Restore(ByteStream* stream);
+  virtual bool CanSaveOrRestoreState(
+      std::string* reject_reason = nullptr) const {
+    (void)reject_reason;
+    return true;
+  }
+  virtual bool Save(ByteStream* stream);
+  virtual bool Restore(ByteStream* stream);
 
  protected:
   struct IndexBufferInfo {
@@ -408,6 +429,7 @@ class CommandProcessor {
     uint64_t wait_reg_mem_unmet = 0;
     uint64_t wait_reg_mem_ns = 0;
     uint64_t interval_ns = 0;  // sum of swap-to-swap intervals
+    uint64_t interval_samples = 0;
     uint64_t interval_max_ns = 0;
     // Intervals over 37, 50 and 70 ms (1.1x, 1.5x and 2.1x the 33.3 ms of a
     // 30 fps frame): the stutter an average hides.
@@ -416,6 +438,7 @@ class CommandProcessor {
     uint64_t last_report_ns = 0;
   };
   FrameTimeStats frame_time_stats_;
+  uint64_t frame_stats_reset_epoch_ = 0;
   static uint64_t FrameStatsNow();
   // Returns 0 (and skips the clock read) when the breakdown is disabled.
   uint64_t FrameStatsBegin();
@@ -425,6 +448,10 @@ class CommandProcessor {
   void FrameStatsEndDraw(uint64_t begin_ns);
   void FrameStatsEndWaitRegMem(uint64_t begin_ns);
   void FrameStatsEndSwap(uint64_t begin_ns);
+  // Resets GpuFrame and ADPF frame-interval accumulators after a pause or XSAV
+  // restore so parked wall-clock time never contaminates the first post-resume
+  // reporting window.
+  void ResetFrameStatsAfterResume();
 
   // gpu_performance_hint (Android ADPF): the command thread's work per guest
   // frame - the frame interval minus its waits - reported at each swap.
@@ -535,6 +562,9 @@ class CommandProcessor {
   // vkQueueSubmit or command-buffer replay races with onPause, surface
   // recreation, or savestate Save/Load.
   virtual void OnPause() {}
+  // Called on the GPU Commands thread immediately after waking from
+  // pause_resume_event_ in Pause(), before any post-resume packets execute.
+  virtual void OnResume();
   // rarely needed, most register writes have no special logic here
   XE_NOINLINE
   void HandleSpecialRegisterWrite(uint32_t index, uint32_t value);
@@ -1024,6 +1054,8 @@ class CommandProcessor {
   std::atomic<bool> paused_{false};
   std::atomic<uint32_t> resume_count_{0};
   std::unique_ptr<xe::threading::Event> pause_resume_event_;
+  bool ShouldYieldForMarkPauseSlow();
+  xendroid::MarkPauseYieldGate mark_pause_yield_gate_;
 
   // By default (such as for tools), post-processing is disabled.
   // "Desired" is for the external thread managing the post-processing effect.
@@ -1124,6 +1156,7 @@ class CommandProcessor {
   VblankProbe vblank_probe_;
   std::atomic<uint64_t> vblank_probe_last_vblank_ns_{0};
 
+  SharedPageWatchRefcount shared_page_watch_refcount_;
   pm4_ib::Pm4IndirectBufferCache pm4_ib_cache_;
   void* pm4_ib_watch_callback_handle_ = nullptr;
   bool pm4_ib_cache_was_enabled_ = false;

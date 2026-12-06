@@ -318,6 +318,64 @@ DEFINE_bool(
     "GPU");
 
 DEFINE_bool(
+    spirv_rtz_software_emulation, true,
+    "On GPUs without hardware shaderRoundingModeRTZFloat32, emulate Xenos "
+    "round-toward-zero in software (Veltkamp/Dekker) for rounding-sensitive "
+    "vertex shader ALU operations when alu_round_toward_zero is enabled. "
+    "Hosts with hardware RTZ always keep exact hardware rounding regardless "
+    "of this flag. Can be overridden at shader translation time on Android "
+    "via debug.xendroid.rtz_sw_emu (0/1).",
+    "GPU");
+
+DEFINE_bool(
+    vulkan_spirv_structured_forward_cf, false,
+    "Opt-in: translate shaders with forward-only control flow and properly "
+    "nested loops using loop-free guarded forward sections instead of "
+    "program-counter OpSwitch or per-segment dummy loops.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_clamp_7e3_render_targets, false,
+    "Opt-in: clamp Host RT pixel shader color exports targeting 7e3 formats "
+    "(k_2_10_10_10_FLOAT*) via GLSLstd450NClamp to [0, 31.875] RGB / [0, 1] A "
+    "(NaN -> 0), preventing FP16 host targets from propagating Inf/NaN.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_rasterizer_discard_minimal_pass, false,
+    "Opt-in: for non-rasterizing graphics draws (e.g. vertex memexport with "
+    "rasterizer discard), avoid binding unnecessary render targets and use a "
+    "minimal 1x1 renderArea with rasterizerDiscardEnable.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_skip_aniso_without_mipmaps, false,
+    "Opt-in: disable anisotropic filtering on Vulkan samplers whose texture "
+    "has no mipmaps (mip_base_map or maxLod <= minLod), avoiding wasted taps "
+    "and LUT corruption.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_skip_unobservable_draws, true,
+    "Skip guest draws with no observable output (no memexport, no active "
+    "ZPD/VIZ query, zero color write mask, no depth write, and no stencil "
+    "write). Enabled by default after Wave 7 Onda 2 ABBA validation.",
+    "Vulkan");
+
+DEFINE_uint32(
+    vulkan_max_render_passes_per_submission, 1000,
+    "Safety cap on render passes recorded per Vulkan submission (0 disables). "
+    "Splits huge frames at safe draw/resolve boundaries to prevent driver "
+    "command-buffer ENOMEM/hangs on mobile GPUs.",
+    "Vulkan");
+
+DEFINE_uint32(
+    vulkan_texture_cache_budget_mb, 0,
+    "Opt-in hard byte budget in megabytes for Vulkan texture cache LRU "
+    "eviction (0 disables and keeps soft/hard default limits).",
+    "Vulkan");
+
+DEFINE_bool(
     texture_point_snap, false,
     "Snap normalized point sampled 2D texture coordinates to texel centers. "
     "Fixes texture seams in titles that use virtual textures, e.g. idTech 5, "
@@ -329,4 +387,12 @@ DEFINE_bool(
     "Force depth clamping instead of near/far depth clipping when supported "
     "by the host GPU, working around missing skyboxes or clipped viewmodels "
     "in titles that push geometry slightly outside [0, 1] depth.",
+    "GPU");
+
+DEFINE_bool(
+    spirv_bounds_check_float_constants, true,
+    "Bounds-check dynamically indexed float constant UBO loads (a0/aL) in "
+    "SPIR-V against constant_register_map().float_count, clamping OOB accesses "
+    "to index 0 and selecting vec4(0.0) to match Xenos/D3D12 CBV semantics "
+    "(fixes WWE 2K15 #174). Kill-switch for A/B shader diagnostics.",
     "GPU");

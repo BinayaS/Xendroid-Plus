@@ -24,6 +24,7 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
+#include "xenia/game_quirks.h"
 #include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
 #include "xenia/ui/redist_installer_wx.h"
 #include "xenia/ui/vulkan/vulkan_presenter.h"
@@ -58,17 +59,16 @@ namespace {
 
 bool HasKgslDevice() { return access("/dev/kgsl-3d0", F_OK) == 0; }
 
-// Adreno generation (6 for a6xx), 0 when the KGSL model node is unreadable.
+// Adreno generation (6 for a6xx, 7 for a7xx, 8 for a8xx), 0 when unavailable.
+// Uses sysfs gpu_model when readable and falls back to /dev/kgsl-3d0 ioctls
+// (Android 15+ SELinux) and recorded Vulkan device properties.
 int AdrenoGeneration() {
-  char gpu_model[64] = {};
-  if (FILE* f = fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r")) {
-    if (!fgets(gpu_model, sizeof(gpu_model), f)) {
-      gpu_model[0] = '\0';
-    }
-    fclose(f);
-  }
-  const char* model_digits = strpbrk(gpu_model, "0123456789");
-  return model_digits ? atoi(model_digits) / 100 : 0;
+  const char* source = "none";
+  const int model = xe::game_quirks::DetectAndroidAdrenoModel(&source);
+  const int gen = xe::game_quirks::AdrenoGenerationFromModel(model);
+  XELOGI("VulkanInstance: Adreno probe model={} gen={} (source={})", model, gen,
+         source);
+  return gen;
 }
 
 std::string SystemProperty(const char* name) {

@@ -125,11 +125,13 @@ fun XdButton(
             .focusRing(shape, color = if (kind == XdButtonKind.PRIMARY) c.fg else null)
             .defaultMinSize(minHeight = height)
             .height(height)
-            .clip(shape)
-            .background(bg)
-            .then(if (kind == XdButtonKind.GHOST) Modifier.border(1.dp, c.line2, shape) else Modifier)
-            .clickable(interactionSource = source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+            // Apply alpha before background/clip so disabled buttons dim their fill too, and paint
+            // the shaped background outside the clip+clickable coordinator (Android 16 HWUI).
             .alpha(if (enabled) 1f else 0.42f)
+            .background(bg, shape)
+            .then(if (kind == XdButtonKind.GHOST) Modifier.border(1.dp, c.line2, shape) else Modifier)
+            .clip(shape)
+            .clickable(interactionSource = source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = pad),
         horizontalArrangement = Arrangement.spacedBy(if (size == XdButtonSize.SM) 6.dp else 8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,

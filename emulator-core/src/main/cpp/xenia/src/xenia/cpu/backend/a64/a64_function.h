@@ -37,6 +37,13 @@ class A64Function : public GuestFunction {
     return stack_size_.load(std::memory_order_acquire);
   }
 
+  // Byte offset inside machine_code() where tail code begins (after epilog
+  // ret()), used by cross-process XSAV stack relocation to distinguish body
+  // call sites from tail EmitPreemptCheck stubs.
+  size_t tail_code_offset() const {
+    return tail_code_offset_.load(std::memory_order_acquire);
+  }
+
   bool forbid_stack_skew_skip() const {
     return forbid_stack_skew_skip_.load(std::memory_order_acquire);
   }
@@ -45,7 +52,7 @@ class A64Function : public GuestFunction {
   }
 
   void Setup(uint8_t* machine_code, size_t machine_code_length,
-             size_t stack_size);
+             size_t stack_size, size_t tail_code_offset = SIZE_MAX);
 
  protected:
   bool CallImpl(ThreadState* thread_state, uint32_t return_address) override;
@@ -55,6 +62,7 @@ class A64Function : public GuestFunction {
   std::atomic<size_t> machine_code_length_{0};
   std::atomic<bool> forbid_stack_skew_skip_{false};
   std::atomic<size_t> stack_size_{0};
+  std::atomic<size_t> tail_code_offset_{SIZE_MAX};
 };
 
 }  // namespace a64

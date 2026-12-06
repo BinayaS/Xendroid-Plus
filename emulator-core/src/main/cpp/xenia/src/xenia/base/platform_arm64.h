@@ -11,8 +11,26 @@
 #define XENIA_BASE_PLATFORM_ARM64_H_
 #include <cstdint>
 
+#ifndef XE_NOALIAS
+#define XE_NOALIAS
+#endif
+#ifndef XE_COLD
+#define XE_COLD
+#endif
+
 namespace xe {
+
+// Linux/Android AT_HWCAP bit 8 (HWCAP_ATOMICS) for ARMv8.1-A LSE atomics.
+inline constexpr uint64_t kArm64HwcapAtomicsBit = 1ULL << 8;
+
+inline constexpr bool HasArm64LseAtomics(uint64_t hwcap) {
+  return (hwcap & kArm64HwcapAtomicsBit) != 0;
+}
+
 namespace arm64 {
+using xe::HasArm64LseAtomics;
+using xe::kArm64HwcapAtomicsBit;
+
 enum A64FeatureFlags : uint64_t {
   kA64EmitLSE = 1 << 0,
   kA64FZFlushesInputs = 1 << 1,

@@ -16,6 +16,8 @@ namespace xendroid {
 void PadScriptInstallCallbacks();
 void PadScriptStart(const std::filesystem::path& storage_root,
                     std::string_view spec);
+void PadScriptResetForCheckpoint(std::string_view opt_spec = {});
+uint64_t PadScriptCurrentTick();
 void PadScriptApplyLive(std::string_view spec);
 void PadScriptShutdown();
 

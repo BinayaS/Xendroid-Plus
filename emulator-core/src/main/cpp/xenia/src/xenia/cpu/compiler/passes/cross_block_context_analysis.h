@@ -972,6 +972,227 @@ inline std::vector<LoopPlan> SelectPromotableLoops(
   return result;
 }
 
+// =============================================================================
+// Fault-Exact Loop Dirty-In Dataflow Solver (Extended Basic Blocks)
+// =============================================================================
+//
+// In Xenia HIR, extended basic blocks (EBBs) may contain mid-block conditional
+// branches (`BRANCH_TRUE`/`BRANCH_FALSE`) followed by memory instructions and a
+// final branch in the same block. Propagating the block-end dirty bitmask to
+// all internal successors after scanning the entire block is unsound: a path
+// `StoreContext(rX) -> BranchTrue(v) -> MemoryLoad (d=0) -> Branch(v)` takes the
+// mid-block edge `u -> v` while `rX` is still dirty, yet `d` at the end of `u`
+// is 0. Propagating `d` at the exact point of each branch instruction (and to
+// the fall-through successor only if the block does not end unconditionally and
+// `loop_end` reaches the tail) preserves exact per-edge dirtyness.
+inline std::vector<uint32_t> ComputeLoopFaultExactDirtyIn(
+    const std::vector<LoopBlock>& blocks, const LoopPlan& plan) {
+  constexpr size_t kNoInstr = std::numeric_limits<size_t>::max();
+  const size_t kL = plan.blocks.size();
+  std::vector<uint32_t> dirty_in(kL, 0u);
+  if (kL == 0 || plan.promoted.empty()) {
+    return dirty_in;
+  }
+
+  auto find_span_idx = [&](uint32_t block_id) -> size_t {
+    for (size_t i = 0; i < kL; ++i) {
+      if (plan.blocks[i] == block_id) {
+        return i;
+      }
+    }
+    return kL;
+  };
+
+  auto find_slot_idx = [&](uint32_t offset, uint32_t size) -> int {
+    for (size_t s = 0; s < plan.promoted.size(); ++s) {
+      if (plan.promoted[s].offset == offset &&
+          plan.promoted[s].size == size) {
+        return static_cast<int>(s);
+      }
+    }
+    return -1;
+  };
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t u = 0; u < kL; ++u) {
+      uint32_t d = dirty_in[u];
+      const uint32_t blk_id = plan.blocks[u];
+      if (blk_id >= blocks.size()) {
+        continue;
+      }
+      const auto& lb = blocks[blk_id];
+      const size_t end_i = plan.loop_end_instr_index[u];
+      bool ended_uncond = false;
+
+      if (end_i != kNoInstr && !lb.instrs.empty()) {
+        const size_t limit = std::min(end_i, lb.instrs.size() - 1);
+        for (size_t idx = 0; idx <= limit; ++idx) {
+          const auto& ins = lb.instrs[idx];
+          if (ins.kind == LoopInstrKind::kStoreContext) {
+            const int s = find_slot_idx(ins.offset, ins.size);
+            if (s >= 0) {
+              d |= (1u << s);
+            }
+          } else if (ins.kind == LoopInstrKind::kMemory) {
+            d = 0u;
+          } else if (ins.kind == LoopInstrKind::kBranch ||
+                     ins.kind == LoopInstrKind::kBranchCond) {
+            const size_t v = find_span_idx(ins.target_block);
+            if (v < kL && (dirty_in[v] | d) != dirty_in[v]) {
+              dirty_in[v] |= d;
+              changed = true;
+            }
+          }
+
+          if (ins.is_unconditional_jump ||
+              ins.kind == LoopInstrKind::kBranch ||
+              ins.kind == LoopInstrKind::kReturn ||
+              ins.kind == LoopInstrKind::kTrap) {
+            ended_uncond = true;
+            break;
+          }
+        }
+      }
+
+      const bool covers_tail =
+          lb.instrs.empty()
+              ? (end_i == kNoInstr)
+              : (end_i != kNoInstr && end_i + 1 >= lb.instrs.size());
+      if (!ended_uncond && covers_tail &&
+          lb.fallthrough_block < blocks.size()) {
+        const size_t v = find_span_idx(lb.fallthrough_block);
+        if (v < kL && (dirty_in[v] | d) != dirty_in[v]) {
+          dirty_in[v] |= d;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return dirty_in;
+}
+
+struct LoopDirtyFlushPoint {
+  size_t span_idx = 0;
+  size_t instr_idx = 0;
+  uint32_t mask = 0;
+};
+
+struct LoopDirtyExitPoint {
+  size_t span_idx = 0;
+  size_t instr_idx = 0;
+  uint32_t mask = 0;
+  bool is_cond_branch_trampoline = false;
+  bool is_uncond_branch_flush = false;
+  bool is_fallthrough_exit = false;
+};
+
+struct LoopDirtyPlan {
+  std::vector<uint32_t> dirty_in;
+  std::vector<LoopDirtyFlushPoint> memory_flushes;
+  std::vector<LoopDirtyExitPoint> exit_flushes;
+};
+
+// Pure mirror of LoopContextPromotionPass's dirty_in + flush/exit calculation
+// for deterministic host-side testing of EBB mid-block branch soundness.
+inline LoopDirtyPlan AnalyzeLoopFaultExactDirtyPlan(
+    const std::vector<LoopBlock>& blocks, const LoopPlan& plan,
+    bool fault_exact) {
+  constexpr size_t kNoInstr = std::numeric_limits<size_t>::max();
+  LoopDirtyPlan out;
+  const size_t kL = plan.blocks.size();
+  uint32_t written_mask = 0u;
+  for (size_t s = 0; s < plan.promoted.size(); ++s) {
+    if (plan.promoted[s].writes > 0u) {
+      written_mask |= (1u << s);
+    }
+  }
+  out.dirty_in = fault_exact ? ComputeLoopFaultExactDirtyIn(blocks, plan)
+                             : std::vector<uint32_t>(kL, 0u);
+
+  auto is_in_loop = [&](uint32_t block_id) -> bool {
+    return std::find(plan.blocks.begin(), plan.blocks.end(), block_id) !=
+           plan.blocks.end();
+  };
+
+  auto find_slot_idx = [&](uint32_t offset, uint32_t size) -> int {
+    for (size_t s = 0; s < plan.promoted.size(); ++s) {
+      if (plan.promoted[s].offset == offset &&
+          plan.promoted[s].size == size) {
+        return static_cast<int>(s);
+      }
+    }
+    return -1;
+  };
+
+  for (size_t u = 0; u < kL; ++u) {
+    const uint32_t blk_id = plan.blocks[u];
+    const size_t end_i = plan.loop_end_instr_index[u];
+    if (blk_id >= blocks.size() || end_i == kNoInstr) {
+      continue;
+    }
+    const auto& lb = blocks[blk_id];
+    if (lb.instrs.empty()) {
+      continue;
+    }
+    const size_t limit = std::min(end_i, lb.instrs.size() - 1);
+    uint32_t d = fault_exact ? out.dirty_in[u] : written_mask;
+    bool ended_uncond = false;
+    for (size_t idx = 0; idx <= limit; ++idx) {
+      const auto& ins = lb.instrs[idx];
+      if (fault_exact) {
+        if (ins.kind == LoopInstrKind::kStoreContext) {
+          const int s = find_slot_idx(ins.offset, ins.size);
+          if (s >= 0) {
+            d |= (1u << s);
+          }
+        } else if (ins.kind == LoopInstrKind::kMemory) {
+          if (d != 0u) {
+            out.memory_flushes.push_back({u, idx, d});
+            d = 0u;
+          }
+        }
+      }
+      if ((ins.kind == LoopInstrKind::kBranch ||
+           ins.kind == LoopInstrKind::kBranchCond) &&
+          !is_in_loop(ins.target_block) && d != 0u) {
+        LoopDirtyExitPoint ep;
+        ep.span_idx = u;
+        ep.instr_idx = idx;
+        ep.mask = d;
+        ep.is_uncond_branch_flush = (ins.kind == LoopInstrKind::kBranch);
+        ep.is_cond_branch_trampoline = (ins.kind == LoopInstrKind::kBranchCond);
+        out.exit_flushes.push_back(ep);
+      }
+      if (ins.is_unconditional_jump || ins.kind == LoopInstrKind::kBranch ||
+          ins.kind == LoopInstrKind::kReturn ||
+          ins.kind == LoopInstrKind::kTrap) {
+        ended_uncond = true;
+        break;
+      }
+    }
+    if (!ended_uncond && d != 0u) {
+      const bool has_post_loop_instr = (limit + 1 < lb.instrs.size());
+      const bool direct_fallthrough_exit =
+          !has_post_loop_instr &&
+          (lb.fallthrough_block >= blocks.size() ||
+           !is_in_loop(lb.fallthrough_block));
+      if (has_post_loop_instr || direct_fallthrough_exit) {
+        LoopDirtyExitPoint ep;
+        ep.span_idx = u;
+        ep.instr_idx = limit;
+        ep.mask = d;
+        ep.is_fallthrough_exit = true;
+        out.exit_flushes.push_back(ep);
+      }
+    }
+  }
+
+  return out;
+}
+
 }  // namespace cross_block
 }  // namespace passes
 }  // namespace compiler

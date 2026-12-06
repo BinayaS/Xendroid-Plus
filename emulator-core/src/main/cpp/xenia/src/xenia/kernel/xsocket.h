@@ -164,7 +164,13 @@ class XSocket : public XObject {
   bool QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf,
                    size_t len);
 
+  bool Save(ByteStream* stream) override;
+  bool PostRestore() override;
+  static object_ref<XSocket> Restore(KernelState* kernel_state,
+                                     ByteStream* stream);
+
  private:
+  XSocket();
   // Private constructor for accepted sockets
   XSocket(KernelState* kernel_state, asio::ip::tcp::socket socket);
 
@@ -229,6 +235,8 @@ class XSocket : public XObject {
   std::mutex select_mutex_;
   object_ref<XEvent> selected_event_;
   uint32_t selected_event_flags_ = 0;
+  uint32_t pending_selected_event_handle_ = 0;
+  uint32_t pending_selected_event_flags_ = 0;
 };
 
 // Waits for the socket I/O thread to run the handlers queued so far, such as

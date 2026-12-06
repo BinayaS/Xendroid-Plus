@@ -10,10 +10,24 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Global compile options applied to every target in this build.
-# Baseline ARMv8.0-A so Cortex-A73/A53 devices (e.g. Snapdragon 680, #122) do not
-# fault with SIGILL on static/library load. -moutline-atomics dispatches to LSE
-# atomics at runtime on ARMv8.1+ CPUs while falling back to LL/SC on ARMv8.0.
-add_compile_options(-march=armv8-a -moutline-atomics)
+# Default ARMv8.0-A ("armv8-a" + -moutline-atomics) so Cortex-A73/A53 devices
+# (e.g. Snapdragon 680, #122) do not fault with SIGILL on static/library load.
+# Opt-in "armv8.2-a" emits inline LSE atomics (-mno-outline-atomics) for
+# dedicated ARMv8.2+ ABBA/dual-APK builds.
+set(XENDROID_ARM64_MARCH "armv8-a" CACHE STRING
+    "ARM64 ISA target for host C++ code: armv8-a (default, ARMv8.0-safe) or armv8.2-a (opt-in inline LSE)")
+set_property(CACHE XENDROID_ARM64_MARCH PROPERTY STRINGS armv8-a armv8.2-a)
+if(XENDROID_ARM64_MARCH STREQUAL "" OR XENDROID_ARM64_MARCH STREQUAL "armv8-a")
+  add_compile_options(-march=armv8-a -moutline-atomics)
+  message(STATUS "XenDroid ARM64 ISA target: armv8-a (-moutline-atomics, ARMv8.0-safe default)")
+elseif(XENDROID_ARM64_MARCH STREQUAL "armv8.2-a")
+  add_compile_options("-march=${XENDROID_ARM64_MARCH}" -mno-outline-atomics)
+  add_compile_definitions(XENDROID_REQUIRES_ARMV82_LSE=1)
+  message(STATUS "XenDroid ARM64 ISA target: ${XENDROID_ARM64_MARCH} (-mno-outline-atomics, XENDROID_REQUIRES_ARMV82_LSE=1)")
+else()
+  message(FATAL_ERROR
+      "Invalid XENDROID_ARM64_MARCH='${XENDROID_ARM64_MARCH}' (expected 'armv8-a' or 'armv8.2-a')")
+endif()
 add_compile_options(-stdlib=libc++)
 add_compile_options(-fno-omit-frame-pointer)
 add_compile_options(-funwind-tables)
@@ -41,6 +55,9 @@ if(XENIA_ENABLE_GPU_TRACE)
 endif()
 
 add_library(hardware_ProcessorInfo SHARED hardware_ProcessorInfo.cpp)
+# Always pin hardware_ProcessorInfo to ARMv8.0-A regardless of
+# XENDROID_ARM64_MARCH so startup CPU/GPU probes never SIGILL on ARMv8.0 CPUs.
+target_compile_options(hardware_ProcessorInfo PRIVATE -march=armv8-a -moutline-atomics -UXENDROID_REQUIRES_ARMV82_LSE)
 target_link_libraries(hardware_ProcessorInfo PRIVATE vulkan)
 
 # Optional Release Profile-Guided Optimization (PGO). Default OFF so standard
@@ -243,6 +260,7 @@ target_link_libraries(emu
         libavutil
         libavformat
         mspack
+        lz4
         snappy
         xxhash
         android

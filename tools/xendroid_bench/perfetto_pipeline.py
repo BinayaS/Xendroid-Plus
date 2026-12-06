@@ -28,6 +28,8 @@ data_sources: {{
     name: "linux.ftrace"
     ftrace_config {{
       ftrace_events: "sched/sched_switch"
+      ftrace_events: "sched/sched_waking"
+      ftrace_events: "sched/sched_wakeup"
       ftrace_events: "power/cpu_frequency"
       ftrace_events: "power/gpu_frequency"
       atrace_categories: "gfx"
@@ -51,6 +53,261 @@ data_sources: {{
 }}
 duration_ms: {duration_ms}
 """
+
+
+def build_selinux_safe_perfetto_cmd(remote_cfg: str, remote_trace: str) -> str:
+    """SELinux-safe Android perfetto capture command streaming config via stdin."""
+    return f"cat '{remote_cfg}' | perfetto --txt -c - -o '{remote_trace}'"
+
+
+def build_smp_residency_sql(package: str = DEFAULT_PACKAGE, prime_cpu: int = 7) -> str:
+    """PerfettoSQL query for per-CPU residency and preemptions of GPU/GuestCPU threads + CPU7."""
+    safe_pkg = re.sub(r"[^A-Za-z0-9_.:-]", "", package)
+    return f"""
+    SELECT
+      COALESCE(t.name, 'tid_' || CAST(t.tid AS TEXT)) AS thread_name,
+      s.cpu AS cpu,
+      SUM(s.dur) / 1e6 AS running_ms,
+      COUNT(*) AS slice_count,
+      SUM(CASE WHEN s.end_state IN ('R', 'R+') THEN 1 ELSE 0 END) AS preemptions
+    FROM sched_slice s
+    JOIN thread t USING(utid)
+    LEFT JOIN process p USING(upid)
+    WHERE s.dur > 0
+      AND (
+        s.cpu = {int(prime_cpu)}
+        OR (
+          (p.name LIKE '%{safe_pkg}%' OR p.name IS NULL)
+          AND (
+            t.name LIKE 'GPU Commands%'
+            OR t.name LIKE 'GPU Submit%'
+            OR t.name LIKE 'GuestCPU%'
+            OR t.name LIKE 'Guest CPU%'
+          )
+        )
+      )
+    GROUP BY thread_name, s.cpu
+    ORDER BY running_ms DESC;
+    """
+
+
+def build_smp_contention_sql(package: str = DEFAULT_PACKAGE) -> str:
+    """PerfettoSQL query for Running vs Runnable/Preempted contention on GPU/GuestCPU threads."""
+    safe_pkg = re.sub(r"[^A-Za-z0-9_.:-]", "", package)
+    return f"""
+    SELECT
+      COALESCE(t.name, 'tid_' || CAST(t.tid AS TEXT)) AS thread_name,
+      SUM(CASE WHEN ts.state = 'Running' THEN ts.dur ELSE 0 END) / 1e6 AS running_ms,
+      SUM(CASE WHEN ts.state IN ('R', 'R+') THEN ts.dur ELSE 0 END) / 1e6 AS runnable_ms,
+      SUM(CASE WHEN ts.state = 'R+' THEN 1 ELSE 0 END) AS runnable_preempted_count,
+      SUM(CASE WHEN ts.state IN ('R', 'R+') THEN 1 ELSE 0 END) AS runnable_count,
+      MAX(CASE WHEN ts.state IN ('R', 'R+') THEN ts.dur ELSE 0 END) / 1e6 AS max_runnable_ms
+    FROM thread_state ts
+    JOIN thread t USING(utid)
+    LEFT JOIN process p USING(upid)
+    WHERE ts.dur > 0
+      AND (p.name LIKE '%{safe_pkg}%' OR p.name IS NULL)
+      AND (
+        t.name LIKE 'GPU Commands%'
+        OR t.name LIKE 'GPU Submit%'
+        OR t.name LIKE 'GuestCPU%'
+        OR t.name LIKE 'Guest CPU%'
+      )
+    GROUP BY thread_name
+    ORDER BY running_ms DESC;
+    """
+
+
+def _is_guest_cpu_thread(name: str) -> bool:
+    return name.startswith("GuestCPU") or name.startswith("Guest CPU")
+
+
+def _is_gpu_commands_thread(name: str) -> bool:
+    return name.startswith("GPU Commands")
+
+
+def _is_gpu_submit_thread(name: str) -> bool:
+    return name.startswith("GPU Submit")
+
+
+def _is_tracked_smp_thread(name: str) -> bool:
+    return (
+        _is_gpu_commands_thread(name)
+        or _is_gpu_submit_thread(name)
+        or _is_guest_cpu_thread(name)
+    )
+
+
+def summarize_smp_contention(
+    residency_rows: list[Any],
+    state_rows: list[Any],
+    *,
+    prime_cpu: int = 7,
+) -> dict[str, Any]:
+    """Aggregate PerfettoSQL SMP residency & runnable contention rows into JSON summary."""
+    cpu7_by_thread: dict[str, dict[str, Any]] = {}
+    threads: dict[str, dict[str, Any]] = {}
+
+    def _ensure_thread(name: str) -> dict[str, Any]:
+        return threads.setdefault(
+            name,
+            {
+                "total_running_ms": 0.0,
+                "cpu7_running_ms": 0.0,
+                "cpu7_residency_pct": 0.0,
+                "per_cpu_ms": {},
+                "preemptions": 0,
+                "cpu7_preemptions": 0,
+                "runnable_ms": 0.0,
+                "runnable_count": 0,
+                "runnable_preempted_count": 0,
+                "max_runnable_ms": 0.0,
+                "contention_ratio_pct": 0.0,
+            },
+        )
+
+    for row in residency_rows:
+        tname = str(getattr(row, "thread_name", "") or "")
+        cpu = int(getattr(row, "cpu", -1))
+        run_ms = float(getattr(row, "running_ms", 0.0) or 0.0)
+        preempts = int(getattr(row, "preemptions", 0) or 0)
+        if not tname or run_ms <= 0.0:
+            continue
+        if cpu == prime_cpu:
+            c7 = cpu7_by_thread.setdefault(
+                tname, {"thread": tname, "running_ms": 0.0, "preemptions": 0}
+            )
+            c7["running_ms"] += run_ms
+            c7["preemptions"] += preempts
+        if _is_tracked_smp_thread(tname):
+            rec = _ensure_thread(tname)
+            rec["total_running_ms"] += run_ms
+            rec["per_cpu_ms"][str(cpu)] = round(rec["per_cpu_ms"].get(str(cpu), 0.0) + run_ms, 3)
+            rec["preemptions"] += preempts
+            if cpu == prime_cpu:
+                rec["cpu7_running_ms"] += run_ms
+                rec["cpu7_preemptions"] += preempts
+
+    for row in state_rows:
+        tname = str(getattr(row, "thread_name", "") or "")
+        if not _is_tracked_smp_thread(tname):
+            continue
+        rec = _ensure_thread(tname)
+        run_ms = float(getattr(row, "running_ms", 0.0) or 0.0)
+        runnable_ms = float(getattr(row, "runnable_ms", 0.0) or 0.0)
+        if rec["total_running_ms"] <= 0.0 and run_ms > 0.0:
+            rec["total_running_ms"] = run_ms
+        rec["runnable_ms"] += runnable_ms
+        rec["runnable_count"] += int(getattr(row, "runnable_count", 0) or 0)
+        rec["runnable_preempted_count"] += int(getattr(row, "runnable_preempted_count", 0) or 0)
+        rec["max_runnable_ms"] = max(
+            rec["max_runnable_ms"], float(getattr(row, "max_runnable_ms", 0.0) or 0.0)
+        )
+
+    guest_agg = {
+        "total_running_ms": 0.0,
+        "cpu7_running_ms": 0.0,
+        "cpu7_residency_pct": 0.0,
+        "preemptions": 0,
+        "cpu7_preemptions": 0,
+        "runnable_ms": 0.0,
+        "runnable_count": 0,
+        "runnable_preempted_count": 0,
+        "max_runnable_ms": 0.0,
+        "contention_ratio_pct": 0.0,
+        "thread_count": 0,
+    }
+    for tname, rec in threads.items():
+        tot = rec["total_running_ms"]
+        c7 = rec["cpu7_running_ms"]
+        rbl = rec["runnable_ms"]
+        rec["total_running_ms"] = round(tot, 3)
+        rec["cpu7_running_ms"] = round(c7, 3)
+        rec["cpu7_residency_pct"] = round(100.0 * c7 / tot, 2) if tot > 0.0 else 0.0
+        rec["runnable_ms"] = round(rbl, 3)
+        rec["max_runnable_ms"] = round(rec["max_runnable_ms"], 3)
+        denom = tot + rbl
+        rec["contention_ratio_pct"] = round(100.0 * rbl / denom, 2) if denom > 0.0 else 0.0
+        if _is_guest_cpu_thread(tname):
+            guest_agg["thread_count"] += 1
+            guest_agg["total_running_ms"] += tot
+            guest_agg["cpu7_running_ms"] += c7
+            guest_agg["preemptions"] += rec["preemptions"]
+            guest_agg["cpu7_preemptions"] += rec["cpu7_preemptions"]
+            guest_agg["runnable_ms"] += rbl
+            guest_agg["runnable_count"] += rec["runnable_count"]
+            guest_agg["runnable_preempted_count"] += rec["runnable_preempted_count"]
+            guest_agg["max_runnable_ms"] = max(guest_agg["max_runnable_ms"], rec["max_runnable_ms"])
+
+    if guest_agg["thread_count"] > 0:
+        gtot = guest_agg["total_running_ms"]
+        gc7 = guest_agg["cpu7_running_ms"]
+        grbl = guest_agg["runnable_ms"]
+        guest_agg["total_running_ms"] = round(gtot, 3)
+        guest_agg["cpu7_running_ms"] = round(gc7, 3)
+        guest_agg["cpu7_residency_pct"] = round(100.0 * gc7 / gtot, 2) if gtot > 0.0 else 0.0
+        guest_agg["runnable_ms"] = round(grbl, 3)
+        guest_agg["max_runnable_ms"] = round(guest_agg["max_runnable_ms"], 3)
+        gdenom = gtot + grbl
+        guest_agg["contention_ratio_pct"] = round(100.0 * grbl / gdenom, 2) if gdenom > 0.0 else 0.0
+
+    cpu7_total = sum(v["running_ms"] for v in cpu7_by_thread.values())
+    cpu7_top = sorted(
+        (
+            {
+                "thread": v["thread"],
+                "running_ms": round(v["running_ms"], 3),
+                "share_pct": round(100.0 * v["running_ms"] / cpu7_total, 2) if cpu7_total > 0.0 else 0.0,
+                "preemptions": v["preemptions"],
+            }
+            for v in cpu7_by_thread.values()
+        ),
+        key=lambda x: x["running_ms"],
+        reverse=True,
+    )[:12]
+
+    gpu_cmd = next((rec for name, rec in threads.items() if _is_gpu_commands_thread(name)), None)
+    gpu_sub = next((rec for name, rec in threads.items() if _is_gpu_submit_thread(name)), None)
+    gpu_on_cpu7 = any(
+        (rec["cpu7_running_ms"] > 0.0) for rec in (gpu_cmd, gpu_sub) if rec is not None
+    )
+    guest_on_cpu7 = guest_agg["cpu7_running_ms"] > 0.0
+    gpu_high_contention = any(
+        (rec["contention_ratio_pct"] >= 5.0 or rec["cpu7_preemptions"] > 0)
+        for rec in (gpu_cmd, gpu_sub)
+        if rec is not None
+    )
+    contention_detected = bool((gpu_on_cpu7 and guest_on_cpu7) or gpu_high_contention)
+
+    return {
+        "available": bool(residency_rows or state_rows),
+        "prime_cpu": prime_cpu,
+        "cpu7_total_running_ms": round(cpu7_total, 3),
+        "cpu7_top_threads": cpu7_top,
+        "threads": threads,
+        "guest_cpu_aggregate": guest_agg,
+        "cpu7_contention_detected": contention_detected,
+    }
+
+
+def extract_smp_contention(
+    tp: Any,
+    *,
+    package: str = DEFAULT_PACKAGE,
+    prime_cpu: int = 7,
+) -> dict[str, Any]:
+    """Safely run PerfettoSQL SMP residency & contention queries against TraceProcessor."""
+    residency_rows: list[Any] = []
+    state_rows: list[Any] = []
+    try:
+        residency_rows = list(tp.query(build_smp_residency_sql(package=package, prime_cpu=prime_cpu)))
+    except Exception:
+        residency_rows = []
+    try:
+        state_rows = list(tp.query(build_smp_contention_sql(package=package)))
+    except Exception:
+        state_rows = []
+    return summarize_smp_contention(residency_rows, state_rows, prime_cpu=prime_cpu)
 
 
 VK_FRAME_SYNC_RE = re.compile(
@@ -291,11 +548,13 @@ def analyze_pftrace(
                     ):
                         rows = [picked_fb]
                         matched_by = "dominant_layer_fallback"
+        smp_stats = extract_smp_contention(tp, package=package)
         if not rows or not rows[0].total_frames:
             return {
                 "available": True,
                 "total_frames": 0,
                 "note": "No actual_frame_timeline_slice rows matched target package in trace.",
+                "smp_contention": smp_stats,
             }
         r = rows[0]
         total_frames = int(r.total_frames)
@@ -313,6 +572,7 @@ def analyze_pftrace(
             "janky_frames": janky,
             "jank_percent": round(100.0 * janky / total_frames, 2),
             "matched_by": matched_by,
+            "smp_contention": smp_stats,
         }
         proc_name = getattr(r, "proc_name", None)
         layer_name = getattr(r, "layer_name", None)
@@ -348,7 +608,7 @@ def run_perf_capture(
     try:
         dev.shell(f"rm -f '{remote_trace}'", check=False)
         dev.shell(
-            f"cat '{remote_cfg}' | perfetto --txt -c - -o '{remote_trace}'",
+            build_selinux_safe_perfetto_cmd(remote_cfg, remote_trace),
             timeout=duration_s + 45,
             check=True,
         )
@@ -388,6 +648,11 @@ def run_perf_capture(
 
     verdict = "PASS"
     bottleneck = xe_stats["bottleneck"] if xe_stats else "PERFETTO_ONLY"
+    smp = pf_stats.get("smp_contention") if isinstance(pf_stats, dict) else None
+    smp_threads = smp.get("threads", {}) if isinstance(smp, dict) else {}
+    smp_guest = smp.get("guest_cpu_aggregate", {}) if isinstance(smp, dict) else {}
+    gpu_cmd_rec = next((rec for name, rec in smp_threads.items() if _is_gpu_commands_thread(name)), None)
+    gpu_sub_rec = next((rec for name, rec in smp_threads.items() if _is_gpu_submit_thread(name)), None)
     return {
         "verdict": verdict,
         "summary": (
@@ -406,9 +671,14 @@ def run_perf_capture(
             "energy_mj_total": energy_mj,
             "mean_power_mw": mean_power_mw,
             "mj_per_frame": mj_per_frame,
+            "cpu7_gpu_commands_pct": gpu_cmd_rec.get("cpu7_residency_pct") if gpu_cmd_rec else None,
+            "cpu7_gpu_submit_pct": gpu_sub_rec.get("cpu7_residency_pct") if gpu_sub_rec else None,
+            "cpu7_guest_cpu_pct": smp_guest.get("cpu7_residency_pct") if smp_guest.get("thread_count") else None,
+            "smp_contention_detected": smp.get("cpu7_contention_detected") if isinstance(smp, dict) else None,
         },
         "details": {
             "perfetto": pf_stats,
+            "smp_contention": smp,
             "xe_log": xe_stats,
             "thermal_start": therm_start,
             "thermal_end": therm_end,

@@ -10,13 +10,16 @@
 #include <algorithm>
 #include <atomic>
 #include <ranges>
+#include <unordered_set>
 
 #include "xenia/kernel/kernel_state.h"
 
 #include <mutex>
 
 #include "xenia/base/byte_stream.h"
+#include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/threading_timer_queue.h"
 #include "xenia/emulator.h"
 #include "xenia/hid/input_system.h"
 #include "xenia/kernel/guest_scheduler.h"
@@ -169,6 +172,7 @@ void KernelState::RunBlockingIo(const std::function<void()>& fn,
         signal->Set(kIoDiskIncrement, false);
       },
       call_class);
+  XThread::ScopedUncheckpointableYield unckpt(XThread::GetCurrentFiberThread());
   uint32_t wait_alertable = alertable ? 1 : 0;
   while (!done.load(std::memory_order_acquire)) {
     X_STATUS status = event->Wait(kWaitReasonExecutive, kUserMode,
@@ -199,6 +203,7 @@ object_ref<XEvent> KernelState::AcquireIoEvent() {
     }
   }
   auto event = object_ref<XEvent>(new XEvent(this, true));
+  event->set_internal_kernel_object(true);
   event->Initialize(false, false);
   // One signal per request would crowd the guest signals out of the ring.
   event->set_signal_ring_quiet(true);
@@ -220,6 +225,7 @@ void KernelState::ShutdownDispatchThread() {
     xe::ui::CancelHostTextInput();
     {
       std::lock_guard lock(dispatch_mutex_);
+      dispatch_paused_ = false;
       dispatch_thread_running_ = false;
     }
     dispatch_cond_.notify_all();
@@ -678,15 +684,22 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
             {
               std::unique_lock lock(dispatch_mutex_);
               dispatch_cond_.wait(lock, [this]() {
-                return !dispatch_queue_.empty() || !dispatch_thread_running_;
+                return (!dispatch_paused_ && !dispatch_queue_.empty()) ||
+                       !dispatch_thread_running_;
               });
               if (!dispatch_thread_running_) {
                 break;
               }
               fn = std::move(dispatch_queue_.front());
               dispatch_queue_.pop_front();
+              dispatch_busy_ = true;
             }
             fn();
+            {
+              std::lock_guard lock(dispatch_mutex_);
+              dispatch_busy_ = false;
+            }
+            dispatch_idle_cv_.notify_all();
           }
           return 0;
         },
@@ -1184,7 +1197,7 @@ void KernelState::RegisterThread(XThread* thread) {
 void KernelState::UnregisterThread(XThread* thread) {
   auto global_lock = global_critical_region_.Acquire();
   auto it = threads_by_id_.find(thread->thread_id());
-  if (it != threads_by_id_.end()) {
+  if (it != threads_by_id_.end() && it->second == thread) {
     threads_by_id_.erase(it);
   }
 }
@@ -1451,72 +1464,159 @@ void KernelState::CompleteOverlappedDeferredEx(
 
 bool KernelState::Save(ByteStream* stream) {
   XELOGD("Serializing the kernel...");
+  last_save_jit_stacks_relocatable_ = true;
   stream->Write(kKernelSaveSignature);
 
   // Save the object table
   object_table_.Save(stream);
 
-  // Write the TLS allocation bitmap
-  // We save XThreads absolutely first, as they will execute code upon save
-  // (which could modify the kernel state)
-  auto threads = object_table_.GetObjectsByType<XThread>();
-  uint32_t* num_threads_ptr =
-      reinterpret_cast<uint32_t*>(stream->data() + stream->offset());
-  stream->Write(static_cast<uint32_t>(threads.size()));
+  stream->Write<uint32_t>(XThread::GetNextThreadId());
+  stream->Write<uint32_t>(executable_module_ ? executable_module_->handle()
+                                             : 0u);
+  stream->Write<bool>(has_notified_startup_);
+  stream->Write<bool>(has_notified_live_startup_);
+  stream->Write<bool>(has_notified_xmp_startup_);
+  stream->Write<uint32_t>(notification_position_);
+  stream->Write<uint32_t>(static_cast<uint32_t>(deployment_type_));
+  stream->Write(title_mount_path_);
+  stream->Write<uint32_t>(dash_context_);
+  stream->Write<uint32_t>(ke_timestamp_bundle_ptr_);
+  stream->Write<uint32_t>(kernel_guest_globals_);
+  stream->Write(xbdm_counters_address.data(), sizeof(xbdm_counters_address));
 
-  size_t num_threads = threads.size();
-  XELOGD("Serializing {} threads...", threads.size());
-  for (auto thread : threads) {
-    if (!thread->is_guest_thread()) {
-      // Don't save host threads. They can be reconstructed on startup.
-      num_threads--;
-      continue;
-    }
+  stream->Write<uint32_t>(xam_state_->content_register_callback);
+  stream->Write(&xam_state_->dash_app_info_,
+                sizeof(xam_state_->dash_app_info_));
+  stream->Write(xam_state_->title_input_packet_numbers_.data(),
+                sizeof(xam_state_->title_input_packet_numbers_));
 
-    if (!thread->Save(stream)) {
-      XELOGD("Failed to save thread \"{}\"", thread->name());
-      num_threads--;
+  stream->Write<uint32_t>(static_cast<uint32_t>(kernel_modules_.size()));
+  for (const auto& km : kernel_modules_) {
+    stream->Write(km->name());
+    const auto& handles = km->handles();
+    stream->Write<uint32_t>(static_cast<uint32_t>(handles.size()));
+    if (!handles.empty()) {
+      stream->Write(handles.data(), handles.size() * sizeof(X_HANDLE));
     }
   }
 
-  *num_threads_ptr = static_cast<uint32_t>(num_threads);
+  // We save XThreads absolutely first, as other objects (timers, mutants)
+  // reference XThread handles on restore. Use stream offsets instead of raw
+  // data() pointers so growable ByteStream buffers can reallocate safely.
+  auto threads = object_table_.GetObjectsByType<XThread>();
+  const size_t num_threads_offset = stream->offset();
+  stream->Write<uint32_t>(0);
+
+  uint32_t num_threads = 0;
+  std::unordered_set<XThread*> seen_threads;
+  XELOGD("Serializing {} threads...", threads.size());
+  for (auto thread : threads) {
+    if (!thread || !seen_threads.insert(thread.get()).second) {
+      continue;
+    }
+    if (!thread->is_guest_thread()) {
+      // Don't save host threads. They can be reconstructed/rebound on restore.
+      continue;
+    }
+    if (!thread->Save(stream)) {
+      XELOGE("XSAV: failed to save guest thread {:08X} ({})", thread->handle(),
+             thread->name());
+      return false;
+    }
+    if (!thread->last_save_jit_stack_relocatable()) {
+      last_save_jit_stacks_relocatable_ = false;
+    }
+    ++num_threads;
+  }
+  {
+    const size_t cur_offset = stream->offset();
+    stream->set_offset(num_threads_offset);
+    stream->Write<uint32_t>(num_threads);
+    stream->set_offset(cur_offset);
+  }
 
   // Save all other objects
   auto objects = object_table_.GetAllObjects();
-  uint32_t* num_objects_ptr =
-      reinterpret_cast<uint32_t*>(stream->data() + stream->offset());
-  stream->Write(static_cast<uint32_t>(objects.size()));
+  const size_t num_objects_offset = stream->offset();
+  stream->Write<uint32_t>(0);
 
-  size_t num_objects = objects.size();
-  XELOGD("Serializing {} objects...", num_objects);
+  uint32_t num_objects = 0;
+  std::unordered_set<XObject*> seen_objects;
+  XELOGD("Serializing {} objects...", objects.size());
   for (auto object : objects) {
-    auto prev_offset = stream->offset();
-
-    // A user module is a host object only to stay out of the title's handle
-    // numbering, so it still saves.
-    bool user_module = object->type() == XObject::Type::Module &&
-                       static_cast<XModule*>(object.get())->module_type() ==
-                           XModule::ModuleType::kUserModule;
-    if ((object->is_host_object() && !user_module) ||
-        object->type() == XObject::Type::Thread) {
-      // Don't save host objects or save XThreads again
-      num_objects--;
+    if (!object || !seen_objects.insert(object.get()).second) {
+      continue;
+    }
+    // Skip internal host infrastructure (pooled I/O events, DPC events, host
+    // worker threads), kernel modules (saved separately above), threads (saved
+    // first above), and non-serializable types. Native GetNativeObject sync
+    // objects (XEvent/XSemaphore/XMutant/XTimer) have host_object_=true to stay
+    // out of guest handle numbering, but internal_kernel_object_=false, so they
+    // MUST be saved to match the kXObjSignature handles stashed in guest RAM.
+    const bool is_kernel_module =
+        object->type() == XObject::Type::Module &&
+        static_cast<XModule*>(object.get())->module_type() ==
+            XModule::ModuleType::kKernelModule;
+    const bool skip_type = object->type() == XObject::Type::Thread ||
+                           object->type() == XObject::Type::Device ||
+                           object->type() == XObject::Type::Session ||
+                           object->type() == XObject::Type::Undefined;
+    if (object->is_internal_kernel_object() || is_kernel_module || skip_type) {
       continue;
     }
 
     stream->Write<uint32_t>(static_cast<uint32_t>(object->type()));
     if (!object->Save(stream)) {
-      XELOGD("Did not save object of type {}",
-             static_cast<uint32_t>(object->type()));
-      assert_always();
+      XELOGE("XSAV: failed to save guest object {:08X} (type {})",
+             object->handle(), static_cast<uint32_t>(object->type()));
+      return false;
+    }
+    ++num_objects;
+  }
+  {
+    const size_t cur_offset = stream->offset();
+    stream->set_offset(num_objects_offset);
+    stream->Write<uint32_t>(num_objects);
+    stream->set_offset(cur_offset);
+  }
 
-      // Revert backwards and overwrite if a save failed.
-      stream->set_offset(prev_offset);
-      num_objects--;
+  stream->Write<uint32_t>(static_cast<uint32_t>(notify_listeners_.size()));
+  for (const auto& listener : notify_listeners_) {
+    stream->Write<uint32_t>(listener ? listener->handle() : 0u);
+  }
+
+  stream->Write<uint32_t>(static_cast<uint32_t>(terminate_notifications_.size()));
+  for (const auto& n : terminate_notifications_) {
+    stream->Write<uint32_t>(n.guest_routine);
+    stream->Write<uint32_t>(n.priority);
+  }
+
+  stream->Write<uint32_t>(static_cast<uint32_t>(pending_process_attaches_.size()));
+  for (const auto& pending : pending_process_attaches_) {
+    stream->Write<uint32_t>(pending.module ? pending.module->handle() : 0u);
+    stream->Write<uint32_t>(pending.loader_thread_id);
+  }
+
+  for (auto& dpcs : processor_dpcs_) {
+    const bool started = dpcs.started.load(std::memory_order_acquire);
+    stream->Write<bool>(started);
+    if (started) {
+      if (!dpcs.event || !dpcs.event->Save(stream)) {
+        return false;
+      }
+      if (!dpcs.thread || !dpcs.thread->SaveFiberHostThread(stream)) {
+        return false;
+      }
+      std::lock_guard<std::mutex> lock(dpcs.lock);
+      stream->Write<uint32_t>(static_cast<uint32_t>(dpcs.queue.size()));
+      for (const auto& entry : dpcs.queue) {
+        stream->Write<uint32_t>(entry.dpc_ptr);
+        stream->Write<uint32_t>(entry.arg1);
+        stream->Write<uint32_t>(entry.arg2);
+      }
     }
   }
 
-  *num_objects_ptr = static_cast<uint32_t>(num_objects);
   return true;
 }
 
@@ -1570,38 +1670,302 @@ bool KernelState::Restore(ByteStream* stream) {
   // Restore the object table
   object_table_.Restore(stream);
 
-  // TLS bitmap is now stored per-process in X_KPROCESS structures (in guest
-  // memory) Skip reading old global TLS bitmap if present in old save files
-  auto num_bitmap_entries = stream->Read<uint32_t>();
-  for (uint32_t i = 0; i < num_bitmap_entries; i++) {
-    stream->Read<uint64_t>();  // Discard old data
+  const uint32_t saved_next_thread_id = stream->Read<uint32_t>();
+  XThread::SetNextThreadId(
+      std::max(XThread::GetNextThreadId(), saved_next_thread_id));
+  const uint32_t exec_handle = stream->Read<uint32_t>();
+  has_notified_startup_ = stream->Read<bool>();
+  has_notified_live_startup_ = stream->Read<bool>();
+  has_notified_xmp_startup_ = stream->Read<bool>();
+  notification_position_ = stream->Read<uint32_t>();
+  deployment_type_ = static_cast<XDeploymentType>(stream->Read<uint32_t>());
+  title_mount_path_ = stream->Read<std::string>();
+  dash_context_ = stream->Read<uint32_t>();
+  ke_timestamp_bundle_ptr_ = stream->Read<uint32_t>();
+  kernel_guest_globals_ = stream->Read<uint32_t>();
+  stream->Read(xbdm_counters_address.data(), sizeof(xbdm_counters_address));
+
+  xam_state_->content_register_callback = stream->Read<uint32_t>();
+  stream->Read(&xam_state_->dash_app_info_,
+               sizeof(xam_state_->dash_app_info_));
+  stream->Read(xam_state_->title_input_packet_numbers_.data(),
+               sizeof(xam_state_->title_input_packet_numbers_));
+
+  const uint32_t km_count = stream->Read<uint32_t>();
+  for (uint32_t i = 0; i < km_count; ++i) {
+    const std::string km_name = stream->Read<std::string>();
+    const uint32_t hcount = stream->Read<uint32_t>();
+    std::vector<X_HANDLE> km_handles(hcount);
+    if (hcount > 0) {
+      stream->Read(km_handles.data(), hcount * sizeof(X_HANDLE));
+    }
+    for (auto& km : kernel_modules_) {
+      if (km && km->name() == km_name) {
+        km->handles() = km_handles;
+        for (X_HANDLE h : km_handles) {
+          object_table_.RestoreHandle(h, km.get());
+        }
+        break;
+      }
+    }
+  }
+
+  if (stream->has_error()) {
+    XELOGE("KernelState::Restore: stream error before threads (off={}/{})",
+           stream->offset(), stream->data_length());
+    return false;
   }
 
   uint32_t num_threads = stream->Read<uint32_t>();
-  XELOGD("Loading {} threads...", num_threads);
+  XELOGI("XSAV KernelState::Restore: loading {} threads (off={}/{})",
+         num_threads, stream->offset(), stream->data_length());
   for (uint32_t i = 0; i < num_threads; i++) {
     auto thread = XObject::Restore(this, XObject::Type::Thread, stream);
-    if (!thread) {
-      // Can't continue the restore or we risk misalignment.
-      assert_always();
+    if (!thread || stream->has_error()) {
+      XELOGE("KernelState::Restore: failed at thread {}/{} (off={}/{})", i,
+             num_threads, stream->offset(), stream->data_length());
       return false;
     }
   }
 
   uint32_t num_objects = stream->Read<uint32_t>();
-  XELOGD("Loading {} objects...", num_objects);
+  XELOGI("XSAV KernelState::Restore: loading {} objects (off={}/{})",
+         num_objects, stream->offset(), stream->data_length());
   for (uint32_t i = 0; i < num_objects; i++) {
     uint32_t type = stream->Read<uint32_t>();
-
+    if (stream->has_error()) {
+      XELOGE("KernelState::Restore: stream error reading type for object {}/{}",
+             i, num_objects);
+      return false;
+    }
     auto obj = XObject::Restore(this, XObject::Type(type), stream);
-    if (!obj) {
-      // Can't continue the restore or we risk misalignment.
-      assert_always();
+    if (!obj || stream->has_error()) {
+      XELOGE("KernelState::Restore: failed at object {}/{} type={} (off={}/{})",
+             i, num_objects, type, stream->offset(), stream->data_length());
       return false;
     }
   }
 
+  const uint32_t listener_count = stream->Read<uint32_t>();
+  std::vector<uint32_t> listener_handles(listener_count);
+  for (uint32_t i = 0; i < listener_count; ++i) {
+    listener_handles[i] = stream->Read<uint32_t>();
+  }
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    notify_listeners_.clear();
+    for (uint32_t h : listener_handles) {
+      if (auto listener = object_table_.LookupObject<XNotifyListener>(h)) {
+        notify_listeners_.push_back(std::move(listener));
+      }
+    }
+  }
+
+  const uint32_t term_count = stream->Read<uint32_t>();
+  terminate_notifications_.clear();
+  terminate_notifications_.reserve(term_count);
+  for (uint32_t i = 0; i < term_count; ++i) {
+    TerminateNotification n;
+    n.guest_routine = stream->Read<uint32_t>();
+    n.priority = stream->Read<uint32_t>();
+    terminate_notifications_.push_back(n);
+  }
+
+  const uint32_t attach_count = stream->Read<uint32_t>();
+  pending_process_attaches_.clear();
+  for (uint32_t i = 0; i < attach_count; ++i) {
+    const uint32_t mod_handle = stream->Read<uint32_t>();
+    const uint32_t loader_tid = stream->Read<uint32_t>();
+    if (auto mod = object_table_.LookupObject<UserModule>(mod_handle)) {
+      pending_process_attaches_.push_back({std::move(mod), loader_tid});
+    }
+  }
+
+  for (uint8_t cpu = 0; cpu < 6; ++cpu) {
+    auto& dpcs = processor_dpcs_[cpu];
+    const bool started = stream->Read<bool>();
+    if (started) {
+      dpcs.event = XEvent::Restore(this, stream);
+      if (!dpcs.event) {
+        return false;
+      }
+      dpcs.event->set_internal_kernel_object(true);
+      dpcs.thread = XHostThread::RestoreFiberHostThread(
+          this, stream, [this, cpu]() {
+            RunProcessorDpcs(cpu);
+            return 0;
+          });
+      if (!dpcs.thread) {
+        return false;
+      }
+      const uint32_t qcount = stream->Read<uint32_t>();
+      {
+        std::lock_guard<std::mutex> lock(dpcs.lock);
+        dpcs.queue.clear();
+        for (uint32_t q = 0; q < qcount; ++q) {
+          QueuedDpc entry;
+          entry.dpc_ptr = stream->Read<uint32_t>();
+          entry.arg1 = stream->Read<uint32_t>();
+          entry.arg2 = stream->Read<uint32_t>();
+          dpcs.queue.push_back(entry);
+        }
+      }
+      dpcs.started.store(true, std::memory_order_release);
+    }
+  }
+
+  executable_module_ =
+      exec_handle ? object_table_.LookupObject<UserModule>(exec_handle)
+                  : nullptr;
+  // Release any retained user modules not present in this checkpoint BEFORE
+  // memory_->Restore(), since ~UserModule() calls XexModule::Unload().
+  retained_user_modules_.clear();
+  object_table_.ClearEmptyHostSlots();
+
   return true;
+}
+
+void KernelState::PauseForCheckpoint() {
+  xe::threading::PauseTimerQueue();
+  guest_scheduler_->Pause();
+  if (dispatch_thread_running_) {
+    std::unique_lock lock(dispatch_mutex_);
+    dispatch_idle_cv_.wait(lock, [this]() {
+      return (!dispatch_busy_ && dispatch_queue_.empty()) ||
+             !dispatch_thread_running_;
+    });
+    dispatch_paused_ = true;
+  }
+}
+
+void KernelState::ResumeFromCheckpoint() {
+  {
+    std::lock_guard lock(dispatch_mutex_);
+    dispatch_paused_ = false;
+  }
+  dispatch_cond_.notify_all();
+  guest_scheduler_->Resume();
+  xe::threading::ResumeTimerQueue();
+}
+
+void KernelState::PrepareForRestore() {
+  if (dispatch_thread_running_) {
+    std::unique_lock lock(dispatch_mutex_);
+    dispatch_idle_cv_.wait(lock, [this]() {
+      return !dispatch_busy_ || !dispatch_thread_running_;
+    });
+    dispatch_queue_.clear();
+    dispatch_dpcs_.clear();
+  }
+
+  XTimer::CancelAll();
+
+  for (auto& socket : object_table_.GetObjectsByType<XSocket>()) {
+    socket->Close();
+  }
+  DrainSocketIo();
+
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    retained_user_modules_ = std::move(user_modules_);
+    user_modules_.clear();
+    pending_process_attaches_.clear();
+    terminate_notifications_.clear();
+    notify_listeners_.clear();
+    executable_module_.reset();
+  }
+
+  for (auto& dpcs : processor_dpcs_) {
+    {
+      std::lock_guard<std::mutex> lock(dpcs.lock);
+      dpcs.queue.clear();
+    }
+    dpcs.started.store(false, std::memory_order_release);
+  }
+
+  guest_scheduler_->PrepareForRestore();
+  {
+    auto threads = object_table_.GetObjectsByType<XThread>();
+    for (auto& thread : threads) {
+      if (thread && thread->fiber()) {
+        thread->ReclaimExited();
+      }
+    }
+  }
+  for (auto& dpcs : processor_dpcs_) {
+    dpcs.thread.reset();
+    dpcs.event.reset();
+  }
+
+  object_table_.Reset();
+}
+
+bool KernelState::RelocateRestoredJitStacks() {
+  auto threads = object_table_.GetObjectsByType<XThread>();
+  std::unordered_set<XThread*> seen_threads;
+  for (auto& thread : threads) {
+    if (!thread || !seen_threads.insert(thread.get()).second) {
+      continue;
+    }
+    if (thread->fiber() && thread->HasRestoredJitStack()) {
+      if (!thread->RelocateRestoredJitStack()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void KernelState::PostMemoryRestore() {
+  for (auto& obj : object_table_.GetAllObjects()) {
+    if (obj) {
+      obj->PostRestore();
+    }
+  }
+
+  RebindHostThreadHandle(dispatch_thread_.get());
+  {
+    std::lock_guard<std::mutex> lock(io_event_lock_);
+    for (auto& ev : idle_io_events_) {
+      if (ev && ev->handles().empty()) {
+        object_table_.AddHandle(ev.get(), nullptr);
+      }
+    }
+  }
+
+  auto threads = object_table_.GetObjectsByType<XThread>();
+  std::unordered_set<XThread*> seen_threads;
+  for (auto& thread : threads) {
+    if (!thread || !seen_threads.insert(thread.get()).second) {
+      continue;
+    }
+    if (thread->fiber()) {
+      guest_scheduler_->EnqueueRestoredThread(thread.get());
+    } else if (thread->is_guest_thread() && thread->is_running() &&
+               thread->thread() && thread->suspend_count() == 0) {
+      thread->Resume();
+    }
+  }
+}
+
+object_ref<UserModule> KernelState::TakeRetainedUserModuleForRestore(
+    const std::string_view path) {
+  for (auto it = retained_user_modules_.begin();
+       it != retained_user_modules_.end(); ++it) {
+    if ((*it)->Matches(path) || (*it)->path() == path) {
+      object_ref<UserModule> mod = std::move(*it);
+      retained_user_modules_.erase(it);
+      return mod;
+    }
+  }
+  return nullptr;
+}
+
+void KernelState::RebindHostThreadHandle(XHostThread* thread) {
+  if (!thread || !thread->handles().empty()) {
+    return;
+  }
+  object_table_.AddHandle(thread, nullptr);
 }
 
 std::bitset<4> KernelState::GetConnectedUsers() const {
@@ -1678,6 +2042,7 @@ void KernelState::StartProcessorDpcThread(uint8_t cpu) {
     return;
   }
   dpcs.event = object_ref<XEvent>(new XEvent(this, true));
+  dpcs.event->set_internal_kernel_object(true);
   dpcs.event->Initialize(false, false);
   dpcs.thread = object_ref<XHostThread>(new XHostThread(
       this, 128 * 1024, (1u << cpu) << 24,
@@ -1747,9 +2112,11 @@ bool KernelState::RemoveProcessorDpc(uint32_t dpc_ptr) {
 
 void KernelState::RunProcessorDpcs(uint8_t cpu) {
   auto& dpcs = processor_dpcs_[cpu];
-  auto context = XThread::GetCurrentThread()->thread_state()->context();
+  XThread* self = XThread::GetCurrentThread();
+  auto context = self->thread_state()->context();
   while (true) {
     dpcs.event->Wait(0, 0, 0, nullptr);
+    XThread::ScopedUncheckpointableYield unckpt(self);
     DPCImpersonationScope dpc_scope{};
     BeginDPCImpersonation(context, dpc_scope);
     while (true) {

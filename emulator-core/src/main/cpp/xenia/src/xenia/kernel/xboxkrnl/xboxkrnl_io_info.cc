@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include <atomic>
+
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -98,7 +100,10 @@ dword_result_t NtQueryInformationFile_entry(
       // SW that uses this seems to use the output as a way of uniquely
       // identifying a file for sorting/lookup so we can just give it an
       // arbitrary 4 byte integer most of the time
-      XELOGW("Stub XFileSectorInformation!");
+      static std::atomic<bool> logged_sector_info_stub{false};
+      if (!logged_sector_info_stub.exchange(true, std::memory_order_relaxed)) {
+        XELOGW("Stub XFileSectorInformation! (further calls suppressed)");
+      }
       auto info = info_ptr.as<uint32_t*>();
       size_t fname_hash = xe::memory::hash_combine(82589933LL, file->path());
       *info = static_cast<uint32_t>(fname_hash ^ (fname_hash >> 32));

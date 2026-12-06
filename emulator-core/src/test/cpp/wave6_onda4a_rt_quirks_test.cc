@@ -10,6 +10,7 @@
 #include "xenia/gpu/vulkan/rt_height_policy.h"
 #include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -22,11 +23,13 @@ namespace {
 using namespace xe::gpu::vulkan;
 
 std::string ReadFileText(const std::string& path) {
-  std::ifstream ifs(path);
+  std::ifstream ifs(path, std::ios::binary);
   assert(ifs.is_open() && "Failed to open source file for contract test");
   std::ostringstream oss;
   oss << ifs.rdbuf();
-  return oss.str();
+  std::string out = oss.str();
+  out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+  return out;
 }
 
 void TestRtHeightPolicyInitialAndFloor() {
@@ -252,7 +255,9 @@ void TestDriverClassificationAndMaliQuirksMatrix() {
     assert(q.allow_extended_dynamic_state);
     assert(!q.normalize_mixed_load_ops);
     assert(q.allow_push_descriptor);
-    assert(!q.enforce_host_coherent_readback);
+    // #168: PanVK runs on ARM64 Mali hardware/kernel cache maintenance path
+    // and enforces HOST_COHERENT readback/UMA types without proprietary quirks.
+    assert(q.enforce_host_coherent_readback);
   }
 
   // Case 6: malisx2 wrapper reporting driverID == 0 + driverName="PanVK" (must NOT be Arm proprietary!).
@@ -272,6 +277,25 @@ void TestDriverClassificationAndMaliQuirksMatrix() {
     assert(q.allow_extended_dynamic_state);
     assert(!q.normalize_mixed_load_ops);
     assert(q.allow_push_descriptor);
+    assert(q.enforce_host_coherent_readback);
+  }
+
+  // Case 6b (#168): PanVK external_memory_host zero-copy guard + non-Mali isolation.
+  {
+    assert(ShouldAllowExternalMemoryHostZeroCopy(/*is_panvk=*/false));
+    assert(ShouldAllowExternalMemoryHostZeroCopy(/*is_panvk=*/false, false));
+    assert(ShouldAllowExternalMemoryHostZeroCopy(/*is_panvk=*/false, true));
+    assert(!ShouldAllowExternalMemoryHostZeroCopy(/*is_panvk=*/true));
+    assert(!ShouldAllowExternalMemoryHostZeroCopy(/*is_panvk=*/true, false));
+    assert(ShouldAllowExternalMemoryHostZeroCopy(/*is_panvk=*/true, true));
+
+    // Turnip / Adreno / RADV / Desktop must never enable Mali readback enforcement.
+    const MaliDriverQuirks non_mali = ComputeMaliQuirks(false, false, 0u, 0u, false);
+    assert(!non_mali.enforce_host_coherent_readback);
+    assert(!non_mali.cap_spirv_13);
+    assert(non_mali.allow_dynamic_rendering);
+    assert(non_mali.allow_extended_dynamic_state);
+    assert(non_mali.allow_push_descriptor);
   }
 
   // Case 7: armsx2-turnip vs generic Turnip vs Qualcomm proprietary.
@@ -419,6 +443,17 @@ void TestSourceContracts(const std::string& cpp_root) {
       ReadFileText(xenia_src + "/ui/vulkan/vulkan_device.cc");
   assert(vk_dev_cc.find("ClassifyVulkanDriver") != std::string::npos);
   assert(vk_dev_cc.find("ComputeMaliQuirks") != std::string::npos);
+  assert(vk_dev_cc.find("mali_quirks.enforce_host_coherent_readback") !=
+         std::string::npos);
+
+  const std::string vk_shmem_cc =
+      ReadFileText(xenia_src + "/gpu/vulkan/vulkan_shared_memory.cc");
+  assert(vk_shmem_cc.find("vulkan_driver_quirks.h") != std::string::npos);
+  assert(vk_shmem_cc.find("ShouldAllowExternalMemoryHostZeroCopy(") !=
+         std::string::npos);
+  assert(vk_shmem_cc.find("properties().isPanvk") != std::string::npos);
+  assert(vk_shmem_cc.find("debug.xendroid.zero_copy_upload") !=
+         std::string::npos);
 
   const std::string vk_cp_cc =
       ReadFileText(xenia_src + "/gpu/vulkan/vulkan_command_processor.cc");

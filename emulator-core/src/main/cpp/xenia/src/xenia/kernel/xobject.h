@@ -222,6 +222,14 @@ class XObject {
   bool is_host_object() const { return host_object_; }
   void set_host_object(bool host_object) { host_object_ = host_object; }
 
+  // Internal host infrastructure object (e.g. AudioSystem/GPU/Dispatch
+  // worker threads, pooled I/O events) that lives in-process across XSAV
+  // restores and is re-bound rather than serialized as title state.
+  bool is_internal_kernel_object() const { return internal_kernel_object_; }
+  void set_internal_kernel_object(bool internal_obj) {
+    internal_kernel_object_ = internal_obj;
+  }
+
   template <typename T>
   T* guest_object() {
     return memory()->TranslateVirtual<T*>(guest_object_ptr_);
@@ -237,6 +245,7 @@ class XObject {
   X_STATUS Delete();
 
   virtual bool Save(ByteStream* stream) { return false; }
+  virtual bool PostRestore() { return true; }
   static object_ref<XObject> Restore(KernelState* kernel_state, Type type,
                                      ByteStream* stream);
 
@@ -253,6 +262,10 @@ class XObject {
   X_STATUS Wait(uint32_t wait_reason, uint32_t processor_mode,
                 uint32_t alertable, uint64_t* opt_timeout,
                 bool interruptible = true);
+  X_STATUS WaitWithRemainingMs(uint32_t wait_reason, uint32_t processor_mode,
+                               uint32_t alertable,
+                               uint64_t remaining_host_ms,
+                               bool interruptible = true);
   static X_STATUS SignalAndWait(XObject* signal_object, XObject* wait_object,
                                 uint32_t wait_reason, uint32_t processor_mode,
                                 uint32_t alertable, uint64_t* opt_timeout);
@@ -260,6 +273,10 @@ class XObject {
                                uint32_t wait_type, uint32_t wait_reason,
                                uint32_t processor_mode, uint32_t alertable,
                                uint64_t* opt_timeout);
+  static X_STATUS WaitMultipleWithRemainingMs(
+      uint32_t count, XObject** objects, uint32_t wait_type,
+      uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
+      uint64_t remaining_host_ms);
 
   static object_ref<XObject> GetNativeObject(
       KernelState* kernel_state, void* native_ptr,
@@ -380,6 +397,7 @@ class XObject {
 
   // Host objects are persisted through resets/etc.
   bool host_object_ = false;
+  bool internal_kernel_object_ = false;
   bool signal_ring_quiet_ = false;
 
  private:

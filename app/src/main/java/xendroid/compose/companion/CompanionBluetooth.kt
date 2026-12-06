@@ -104,6 +104,7 @@ object CompanionBluetooth {
     private class BluetoothConn(private val socket: BluetoothSocket) : CompanionHost.StreamConn {
         override val inputStream: InputStream get() = socket.inputStream
         override val outputStream: OutputStream get() = socket.outputStream
+        override val supportsNativeReadTimeout: Boolean = false
         override fun close() {
             runCatching { socket.close() }
         }

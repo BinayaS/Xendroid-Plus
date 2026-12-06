@@ -10,12 +10,74 @@
 #ifndef XENIA_UI_VULKAN_VULKAN_PRESENTER_H_
 #define XENIA_UI_VULKAN_VULKAN_PRESENTER_H_
 
+#include <cstddef>
+#include <cstdint>
+
+namespace xe {
+namespace ui {
+namespace vulkan {
+
+enum class PostprocessShaderVariant : uint8_t {
+  kDefault = 0,
+  kFp16Relaxed = 1,
+};
+
+// Mirrors Presenter::GuestOutputPaintEffect (static_assert-checked inside
+// VulkanPresenter) so host-side pure C++20 logic tests can verify shader
+// variant selection without pulling in Vulkan or WSI headers.
+enum class PostprocessEffectSlot : uint32_t {
+  kBilinear = 0,
+  kBilinearDither = 1,
+  kCasSharpen = 2,
+  kCasSharpenDither = 3,
+  kCasResample = 4,
+  kCasResampleDither = 5,
+  kFsrEasu = 6,
+  kFsrRcas = 7,
+  kFsrRcasDither = 8,
+  kSgsr = 9,
+  kSgsrDither = 10,
+  kLanczos = 11,
+  kLanczosDither = 12,
+  kCrt = 13,
+  kCrtDither = 14,
+  kSgsrEdgeDirection = 15,
+  kSgsrEdgeDirectionDither = 16,
+  kCount = 17,
+};
+
+// Pure shader-variant gate for opt-in vulkan_postprocess_fp16.
+// Selects RelaxedPrecision (mediump color + highp coords) SPIR-V variants only
+// for CAS (sharpen/resample) and base SGSR (+ dither); bilinear, FSR,
+// sgsr_edge, lanczos, and CRT remain on kDefault.
+inline constexpr PostprocessShaderVariant SelectPostprocessShaderVariant(
+    PostprocessEffectSlot effect, bool fp16_enabled) {
+  if (!fp16_enabled) {
+    return PostprocessShaderVariant::kDefault;
+  }
+  switch (effect) {
+    case PostprocessEffectSlot::kCasSharpen:
+    case PostprocessEffectSlot::kCasSharpenDither:
+    case PostprocessEffectSlot::kCasResample:
+    case PostprocessEffectSlot::kCasResampleDither:
+    case PostprocessEffectSlot::kSgsr:
+    case PostprocessEffectSlot::kSgsrDither:
+      return PostprocessShaderVariant::kFp16Relaxed;
+    default:
+      return PostprocessShaderVariant::kDefault;
+  }
+}
+
+}  // namespace vulkan
+}  // namespace ui
+}  // namespace xe
+
+#ifndef XENIA_UI_VULKAN_PRESENTER_PURE_LOGIC_ONLY
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <climits>
-#include <cstddef>
-#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -23,7 +85,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include <thread>
 #include <condition_variable>
 #include "xenia/ui/presentation_runtime.h"
 
@@ -333,6 +394,66 @@ class VulkanPresenter final : public Presenter {
     kGuestOutputPaintPipelineLayoutCount,
   };
 
+  static constexpr PostprocessShaderVariant SelectPostprocessShaderVariant(
+      GuestOutputPaintEffect effect, bool fp16_enabled) {
+    static_assert(uint32_t(GuestOutputPaintEffect::kBilinear) ==
+                      uint32_t(PostprocessEffectSlot::kBilinear),
+                  "PostprocessEffectSlot::kBilinear mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kBilinearDither) ==
+                      uint32_t(PostprocessEffectSlot::kBilinearDither),
+                  "PostprocessEffectSlot::kBilinearDither mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kCasSharpen) ==
+                      uint32_t(PostprocessEffectSlot::kCasSharpen),
+                  "PostprocessEffectSlot::kCasSharpen mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kCasSharpenDither) ==
+                      uint32_t(PostprocessEffectSlot::kCasSharpenDither),
+                  "PostprocessEffectSlot::kCasSharpenDither mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kCasResample) ==
+                      uint32_t(PostprocessEffectSlot::kCasResample),
+                  "PostprocessEffectSlot::kCasResample mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kCasResampleDither) ==
+                      uint32_t(PostprocessEffectSlot::kCasResampleDither),
+                  "PostprocessEffectSlot::kCasResampleDither mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kFsrEasu) ==
+                      uint32_t(PostprocessEffectSlot::kFsrEasu),
+                  "PostprocessEffectSlot::kFsrEasu mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kFsrRcas) ==
+                      uint32_t(PostprocessEffectSlot::kFsrRcas),
+                  "PostprocessEffectSlot::kFsrRcas mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kFsrRcasDither) ==
+                      uint32_t(PostprocessEffectSlot::kFsrRcasDither),
+                  "PostprocessEffectSlot::kFsrRcasDither mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kSgsr) ==
+                      uint32_t(PostprocessEffectSlot::kSgsr),
+                  "PostprocessEffectSlot::kSgsr mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kSgsrDither) ==
+                      uint32_t(PostprocessEffectSlot::kSgsrDither),
+                  "PostprocessEffectSlot::kSgsrDither mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kLanczos) ==
+                      uint32_t(PostprocessEffectSlot::kLanczos),
+                  "PostprocessEffectSlot::kLanczos mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kLanczosDither) ==
+                      uint32_t(PostprocessEffectSlot::kLanczosDither),
+                  "PostprocessEffectSlot::kLanczosDither mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kCrt) ==
+                      uint32_t(PostprocessEffectSlot::kCrt),
+                  "PostprocessEffectSlot::kCrt mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kCrtDither) ==
+                      uint32_t(PostprocessEffectSlot::kCrtDither),
+                  "PostprocessEffectSlot::kCrtDither mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kSgsrEdgeDirection) ==
+                      uint32_t(PostprocessEffectSlot::kSgsrEdgeDirection),
+                  "PostprocessEffectSlot::kSgsrEdgeDirection mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kSgsrEdgeDirectionDither) ==
+                      uint32_t(PostprocessEffectSlot::kSgsrEdgeDirectionDither),
+                  "PostprocessEffectSlot::kSgsrEdgeDirectionDither mismatch");
+    static_assert(uint32_t(GuestOutputPaintEffect::kCount) ==
+                      uint32_t(PostprocessEffectSlot::kCount),
+                  "PostprocessEffectSlot::kCount mismatch");
+    return xe::ui::vulkan::SelectPostprocessShaderVariant(
+        static_cast<PostprocessEffectSlot>(effect), fp16_enabled);
+  }
+
   static constexpr GuestOutputPaintPipelineLayoutIndex
   GetGuestOutputPaintPipelineLayoutIndex(GuestOutputPaintEffect effect) {
     switch (effect) {
@@ -465,10 +586,12 @@ class VulkanPresenter final : public Presenter {
 
     static VkSwapchainKHR CreateSwapchainForVulkanSurface(
         const VulkanDevice* vulkan_device, VkSurfaceKHR surface, uint32_t width,
-        uint32_t height, VkSwapchainKHR old_swapchain,
+        uint32_t height, VkSwapchainKHR old_swapchain, bool allow_pre_transform,
         uint32_t& present_queue_family_out, VkFormat& image_format_out,
-        VkExtent2D& image_extent_out, bool& is_fifo_out,
-        uint32_t& requested_image_count_out,
+        VkExtent2D& image_extent_out,
+        VkSurfaceTransformFlagBitsKHR& pre_transform_out,
+        VkSurfaceTransformFlagBitsKHR& surface_current_transform_out,
+        bool& is_fifo_out, uint32_t& requested_image_count_out,
         VkPresentModeKHR& present_mode_out,
         SwapchainTimingState& timing_state_out, bool& ui_surface_unusable_out);
 #ifdef VK_EXT_present_timing
@@ -488,6 +611,8 @@ class VulkanPresenter final : public Presenter {
 
     std::array<GuestOutputPaintPipeline, size_t(GuestOutputPaintEffect::kCount)>
         guest_output_paint_pipelines;
+    VkPipeline present_prerotate_pipeline = VK_NULL_HANDLE;
+    VkFormat present_prerotate_pipeline_format = VK_FORMAT_UNDEFINED;
 
     VkDescriptorPool guest_output_descriptor_pool = VK_NULL_HANDLE;
     VkDescriptorSet
@@ -516,6 +641,12 @@ class VulkanPresenter final : public Presenter {
     uint32_t present_queue_family = UINT32_MAX;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkExtent2D swapchain_extent = {};
+    VkSurfaceTransformFlagBitsKHR swapchain_pre_transform =
+        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    VkSurfaceTransformFlagBitsKHR swapchain_surface_current_transform =
+        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    bool pretransform_suspended = false;
+    bool pretransform_resume_pending = false;
     bool swapchain_is_fifo = false;
     bool swapchain_frame_generation_policy = false;
     uint32_t swapchain_requested_image_count = 0;
@@ -535,6 +666,8 @@ class VulkanPresenter final : public Presenter {
   [[nodiscard]] VkPipeline CreateGuestOutputPaintPipeline(
       GuestOutputPaintEffect effect, VkRenderPass render_pass,
       VkResult* result_out = nullptr, bool zerofg = false);
+  [[nodiscard]] VkPipeline CreatePresentPreRotatePipeline(
+      VkRenderPass render_pass);
 
   bool InitializeZeroFGDeviceContext();
   bool EnsureZeroFGSessionForMode();
@@ -614,6 +747,9 @@ class VulkanPresenter final : public Presenter {
   VkShaderModule guest_output_paint_vs_ = VK_NULL_HANDLE;
   std::array<VkShaderModule, size_t(GuestOutputPaintEffect::kCount)>
       guest_output_paint_fs_ = {};
+  VkPipelineLayout present_prerotate_pipeline_layout_ = VK_NULL_HANDLE;
+  VkShaderModule present_prerotate_vs_ = VK_NULL_HANDLE;
+  VkShaderModule present_prerotate_fs_ = VK_NULL_HANDLE;
   VkRenderPass guest_output_intermediate_render_pass_ = VK_NULL_HANDLE;
 
   uint64_t guest_output_image_next_version_ = 0;
@@ -659,4 +795,6 @@ class VulkanPresenter final : public Presenter {
 }  // namespace ui
 }  // namespace xe
 
-#endif  // XENIA_UI_D3D12_D3D12_PRESENTER_H_
+#endif  // !XENIA_UI_VULKAN_PRESENTER_PURE_LOGIC_ONLY
+
+#endif  // XENIA_UI_VULKAN_VULKAN_PRESENTER_H_

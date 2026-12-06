@@ -48,6 +48,7 @@ namespace ae{
     extern void pause();
     extern void resume();
     extern void quit();
+    extern void shutdown();
     extern void flush_gpu_caches();
     // The diagnostic build's "Capture frame" (XENIA_ENABLE_GPU_TRACE): the
     // next whole frame goes to <storage root>/traces/<title>_<frame>.xtr,
@@ -59,5 +60,33 @@ namespace ae{
     // "graphics" (Vulkan didn't start), "setup XXXXXXXX" or
     // "subsystems XXXXXXXX" (the failing X_STATUS).
     extern std::string boot_failure();
+
+    // XSAV v3 save-state JNI bridge (blocking ops serialized off the UI thread).
+    // Status codes mirror xe::Emulator::XsavOpStatus (0..8).
+    constexpr int32_t XSAV_OK = 0;
+    constexpr int32_t XSAV_NOT_READY = 1;
+    constexpr int32_t XSAV_INVALID_PATH = 2;
+    constexpr int32_t XSAV_UNSUPPORTED_RESOLUTION_SCALE = 3;
+    constexpr int32_t XSAV_TITLE_MISMATCH = 4;
+    constexpr int32_t XSAV_CORRUPT_OR_TRUNCATED = 5;
+    constexpr int32_t XSAV_UNRELOCATABLE_COLD_START = 6;
+    constexpr int32_t XSAV_AUDIO_PAUSE_TIMEOUT = 7;
+    constexpr int32_t XSAV_IO_OR_INTERNAL_ERROR = 8;
+
+    struct XsavInfoResult {
+        uint32_t format_version = 0;
+        bool has_title_id = false;
+        uint32_t title_id = 0;
+        uint64_t saved_timestamp_unix = 0;
+        uint64_t total_size = 0;
+        bool relocatable = false;
+        std::string build_tag;
+    };
+    extern int32_t xsav_can_save_state();
+    extern int32_t xsav_save_file(const std::string& path);
+    extern int32_t xsav_restore_file(const std::string& path);
+    extern int32_t xsav_undo_restore();
+    extern bool xsav_has_undo();
+    extern bool xsav_read_metadata(const std::string& path, XsavInfoResult* out);
 }
 #endif //APS3E_EMULATOR_H

@@ -13,6 +13,7 @@ from .bisect_draws import bisect_draw_range, run_bisect_draws_adb
 from .compat_matrix import run_compat_matrix
 from .doctor import run_doctor
 from .gfxr import parse_gfxr_measurements, run_gfxr_replay
+from .live_abba import parse_live_abba_log, run_live_abba_adb
 from .perfetto_pipeline import analyze_pftrace, parse_xe_perf_log, run_perf_capture
 from .power import compute_power_efficiency, run_power_capture_adb
 from .ppc_coverage import analyze_ppc_coverage
@@ -216,6 +217,44 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--name", default="recorded_session.pad")
     rp.add_argument("--duration", type=int, default=30, help="Recording duration in seconds (0 waits for Enter).")
     rp.add_argument("--out", type=pathlib.Path, default=pathlib.Path("performance-tests/record_pad"))
+
+    # 3e. live-abba
+    la = sub.add_parser("live-abba", help="Phase 0/1/2: live in-process & XSAV checkpoint A-B-B-A benchmark runner.")
+    la.add_argument("--serial", default=None)
+    la.add_argument("--adb", default=None)
+    la.add_argument("--package", default=DEFAULT_PACKAGE)
+    la.add_argument("--game-uri", default=None)
+    la.add_argument("--arms", default="base:debug.xendroid.async_submit_worker=0;opt:debug.xendroid.async_submit_worker=1")
+    la.add_argument("--rounds", type=int, default=2)
+    la.add_argument("--block-s", type=float, default=11.0)
+    la.add_argument("--transient-drop-s", type=float, default=1.5)
+    la.add_argument("--cool-temp", type=float, default=35.0, help="Strict gpu0_c thermal gate before clean window (C).")
+    la.add_argument("--max-entry-draws-diff-pct", type=float, default=5.0)
+    la.add_argument("--min-crop-ssim", type=float, default=0.90)
+    la.add_argument("--use-xsav", action="store_true", help="Reset to XSAV v2 memory checkpoint before every ABBA block.")
+    la.add_argument("--entry-frame", type=int, help="Arm the save at this swap frame (e.g. 4595 for GTA IV).")
+    la.add_argument(
+        "--restore-file",
+        default=None,
+        help="Relative .xsav path under <storage_root>/xsav/ to restore directly (skips boot/menu; falls back to boot + save_file if missing/incompatible).",
+    )
+    la.add_argument(
+        "--no-deterministic-capture",
+        dest="deterministic_capture",
+        action="store_false",
+        default=True,
+        help="Disable on-device pause_on_mark freeze during post-restore +1 screenshot capture.",
+    )
+    la.add_argument(
+        "--capture-end-tick",
+        type=int,
+        default=None,
+        help="Deterministically freeze on-device at relative tick +N (e.g. 300) via pause@+N to capture end-of-block screenshot.",
+    )
+    la.add_argument("--pad-script", type=pathlib.Path, default=None)
+    la.add_argument("--settle-s", type=float, default=5.0)
+    la.add_argument("--analyze-log", type=pathlib.Path, default=None, help="Offline dry-run: parse an existing xe.log with XDROID-BENCH-LIVE markers.")
+    la.add_argument("--out", type=pathlib.Path, default=pathlib.Path("performance-tests/live_abba"))
 
     return p
 
@@ -704,6 +743,68 @@ def main(argv: list[str] | None = None) -> int:
             summary=res["summary"],
             metrics=res["metrics"],
             artifacts=res["artifacts"],
+            details=res["details"],
+        )
+        return _emit(report, args.out)
+
+    if args.cmd == "live-abba":
+        if args.analyze_log:
+            meta_file = args.analyze_log.with_name("block_metadata.json")
+            meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.is_file() else {}
+            parsed = parse_live_abba_log(
+                args.analyze_log.read_text(encoding="utf-8", errors="replace"),
+                transient_drop_s=args.transient_drop_s,
+                max_entry_draws_diff_pct=args.max_entry_draws_diff_pct,
+                min_crop_ssim=args.min_crop_ssim,
+                max_start_gpu0_c=args.cool_temp,
+                block_metadata={int(k): v for k, v in meta.items()},
+            )
+            fps_ci = (parsed["abba_metrics"].get("guest_fps_med") or {}).get("delta_ci")
+            report = make_report(
+                command="live-abba",
+                target=str(args.analyze_log),
+                verdict="PASS" if parsed["accepted_pairs"] > 0 else "FAIL",
+                summary=(
+                    f"Live ABBA ({parsed['arm_a']} vs {parsed['arm_b']}): "
+                    f"{parsed['accepted_pairs']} accepted pair(s), "
+                    f"{parsed['rejected_pairs']} rejected"
+                ),
+                metrics={
+                    "accepted_pairs": parsed["accepted_pairs"],
+                    "rejected_pairs": parsed["rejected_pairs"],
+                    "guest_fps_delta_med": fps_ci["estimate"] if fps_ci else None,
+                    "xsav_restores": parsed["xsav"]["restores"],
+                },
+                details=parsed,
+            )
+            return _emit(report, args.out)
+        res = run_live_abba_adb(
+            serial=args.serial,
+            adb_bin=args.adb,
+            package=args.package,
+            arms_spec=args.arms,
+            out_dir=args.out,
+            game_uri=args.game_uri,
+            rounds=args.rounds,
+            block_s=args.block_s,
+            transient_drop_s=args.transient_drop_s,
+            max_start_gpu0_c=args.cool_temp,
+            max_entry_draws_diff_pct=args.max_entry_draws_diff_pct,
+            min_crop_ssim=args.min_crop_ssim,
+            use_xsav=args.use_xsav,
+            entry_frame=args.entry_frame,
+            restore_file=args.restore_file,
+            deterministic_capture=args.deterministic_capture,
+            capture_end_tick=args.capture_end_tick,
+            pad_script_path=args.pad_script,
+            settle_s=args.settle_s,
+        )
+        report = make_report(
+            command="live-abba",
+            target=args.game_uri or args.package,
+            verdict=res["verdict"],
+            summary=res["summary"],
+            metrics=res["metrics"],
             details=res["details"],
         )
         return _emit(report, args.out)

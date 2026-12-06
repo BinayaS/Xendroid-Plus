@@ -651,6 +651,13 @@ void RtlEnterCriticalSection_entry(pointer_t<X_RTL_CRITICAL_SECTION> cs) {
 
   if (xe::atomic_inc(&cs->lock_count) != 0) {
     // Create a full waiter.
+    XThread* self = XThread::GetCurrentFiberThread();
+    XThread::ScopedCheckpointYield yield_scope(
+        self, XThread::CheckpointYieldKind::kRtlEnterCriticalSection,
+        XThread::CheckpointWaitReturnKind::kVoid);
+    if (self) {
+      self->checkpoint_yield().aux_ptr_1 = cs.guest_address();
+    }
     xeKeWaitForSingleObject(reinterpret_cast<void*>(cs.host_address()), 8, 0, 0,
                             nullptr);
   }
@@ -661,6 +668,27 @@ void RtlEnterCriticalSection_entry(pointer_t<X_RTL_CRITICAL_SECTION> cs) {
 }
 DECLARE_XBOXKRNL_EXPORT2(RtlEnterCriticalSection, kNone, kImplemented,
                          kHighFrequency);
+
+void xeRtlCompleteCriticalSectionWait(uint32_t cs_guest_ptr,
+                                      uint32_t object_handle,
+                                      cpu::ppc::PPCContext* ctx) {
+  auto* cs = ctx->TranslateVirtual<X_RTL_CRITICAL_SECTION*>(cs_guest_ptr);
+  object_ref<XObject> obj;
+  if (object_handle) {
+    obj = ctx->kernel_state->object_table()->LookupObject<XObject>(
+        object_handle);
+  }
+  if (!obj) {
+    obj = XObject::GetNativeObject<XObject>(ctx->kernel_state, cs);
+  }
+  if (obj) {
+    obj->Wait(8, 0, 0, nullptr);
+  }
+  uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();
+  assert_true(cs->owning_thread == 0);
+  cs->owning_thread = cur_thread;
+  cs->recursion_count = 1;
+}
 
 dword_result_t RtlTryEnterCriticalSection_entry(
     pointer_t<X_RTL_CRITICAL_SECTION> cs) {

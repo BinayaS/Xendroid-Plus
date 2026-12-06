@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -211,6 +212,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // taking into account the potential relation with occlusion queries (but
     // should be safe at least temporarily).
     kSysFlag_FSIDepthStencilEarlyWrite_Shift,
+    kSysFlag_ClampColor0To7e3_Shift,
+    kSysFlag_ClampColor1To7e3_Shift,
+    kSysFlag_ClampColor2To7e3_Shift,
+    kSysFlag_ClampColor3To7e3_Shift,
 
     kSysFlag_Count,
 
@@ -251,6 +256,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSysFlag_FSIStencilTest = 1u << kSysFlag_FSIStencilTest_Shift,
     kSysFlag_FSIDepthStencilEarlyWrite =
         1u << kSysFlag_FSIDepthStencilEarlyWrite_Shift,
+    kSysFlag_ClampColor0To7e3 = 1u << kSysFlag_ClampColor0To7e3_Shift,
+    kSysFlag_ClampColor1To7e3 = 1u << kSysFlag_ClampColor1To7e3_Shift,
+    kSysFlag_ClampColor2To7e3 = 1u << kSysFlag_ClampColor2To7e3_Shift,
+    kSysFlag_ClampColor3To7e3 = 1u << kSysFlag_ClampColor3To7e3_Shift,
   };
   static_assert(kSysFlag_Count <= 32, "Too many flags in the system constants");
 
@@ -542,6 +551,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // VK_KHR_fragment_shading_rate pipelineFragmentShadingRate for 2x2 coarse
     // shading on 4x-as-2x2 samples-as-pixels draws.
     bool samples_as_pixels_coarse = false;
+    // Vulkan 1.0 core sampleRateShading feature (BuiltIn::SampleId and
+    // VkPipelineMultisampleStateCreateInfo::sampleShadingEnable).
+    bool sample_rate_shading = false;
   };
 
   SpirvShaderTranslator(const Features& features,
@@ -1020,6 +1032,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
                             uint32_t rtz_components);
   spv::Id AluMultiplyMasked(spv::Id a, spv::Id b, uint32_t used_components,
                             uint32_t rtz_components);
+  // One step toward zero from a sum or product rounded to nearest, where step
+  // is set, preserving float-only arithmetic (a624d3d43) and saturating
+  // overflowed +-INF to +-FLT_MAX.
+  spv::Id StepTowardZero(spv::Id rounded, spv::Id step);
   // Steps a sum or product of a and b rounded to nearest toward zero if its
   // exact error shows it rounded away, and saturates overflow.
   spv::Id RoundTowardZero(spv::Id rounded, spv::Id error, spv::Id a, spv::Id b);
@@ -1398,6 +1414,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id input_front_facing_;
   // PS, only when needed - int[1].
   spv::Id input_sample_mask_;
+  // PS, only when IsSampleRate() && features_.sample_rate_shading - int.
+  spv::Id input_sample_id_;
 
   // PS, barycentric coordinate inputs (when fragment_shader_barycentric is
   // enabled) - float3.
@@ -1597,6 +1615,29 @@ class SpirvShaderTranslator : public ShaderTranslator {
     spv::Block* guard_merge;
   };
   std::vector<ForwardGuestLoop> main_forward_guest_loops_;
+  // Structured forward-only control flow with guarded sections (no OpSwitch
+  // and no per-segment dummy loops, gated by
+  // vulkan_spirv_structured_forward_cf, ported from Kiwi360 BSD).
+  bool IsForwardOnlyControlFlow() const;
+  void OpenForwardSection();
+  void CloseForwardSection();
+  bool forward_cf_ = false;
+  spv::Id var_forward_active_ = spv::NoResult;
+  std::map<uint32_t, spv::Id> var_forward_reach_;
+  spv::Block* forward_section_merge_ = nullptr;
+  struct ForwardLoop {
+    spv::Block* header;
+    spv::Block* continue_block;
+    spv::Block* merge;
+    spv::Id var_continue;
+    uint32_t skip_address;
+  };
+  std::vector<ForwardLoop> forward_loops_;
+  spv::Id var_forward_ended_ = spv::NoResult;
+  void StructuredLoopStart(const ParsedLoopStartInstruction& instr);
+  void StructuredLoopEnd(const ParsedLoopEndInstruction& instr);
+  void StoreBoolsIf(spv::Id condition,
+                    const std::vector<std::pair<spv::Id, bool>>& stores);
   std::vector<spv::Id> main_switch_next_pc_phi_operands_;
 
   // spirv_structured_forward_jumps.

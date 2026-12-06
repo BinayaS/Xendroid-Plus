@@ -162,6 +162,15 @@ class AdbDevice:
         self.serial = serial
 
     @property
+    def adb_bin(self) -> str:
+        """Backward-compatible alias for `self.adb`."""
+        return self.adb
+
+    @adb_bin.setter
+    def adb_bin(self, value: str) -> None:
+        self.adb = value
+
+    @property
     def prefix(self) -> list[str]:
         return [self.adb, "-s", self.serial] if self.serial else [self.adb]
 
@@ -302,30 +311,33 @@ class AdbDevice:
 
     def read_thermal_state(self) -> dict[str, object]:
         txt = self.shell("dumpsys thermalservice", check=False)
-        gpu_temp_c = None
-        max_temp_c = None
-        cooling_gpu = None
-        skin_status = None
-        temps: list[float] = []
-        for m in re.finditer(r"mValue=([0-9.]+),\s*mType=\d+,\s*mName=([^,\}]+)", txt):
-            val = float(m.group(1))
-            name = m.group(2).strip()
-            if -20.0 <= val <= 130.0:
-                temps.append(val)
-            if name.upper().startswith("GPU") and gpu_temp_c is None:
-                gpu_temp_c = val
-        if temps:
-            max_temp_c = max(temps)
-        if m := re.search(r"mValue=(\d+),\s*mType=\d+,\s*mName=gpu\b", txt, re.IGNORECASE):
-            cooling_gpu = int(m.group(1))
-        if m := re.search(r"ThermalStatus:\s*(\d+)", txt):
-            skin_status = int(m.group(1))
-        return {
-            "gpu_temp_c": gpu_temp_c,
-            "max_temp_c": max_temp_c,
-            "gpu_cooling_level": cooling_gpu,
-            "thermal_status": skin_status,
-        }
+        parsed = parse_thermal_state(txt)
+        if parsed.get("gpu0_c") is None:
+            zones_cmd = (
+                "for z in /sys/class/thermal/thermal_zone*; do "
+                "t=$(cat \"$z/type\" 2>/dev/null); v=$(cat \"$z/temp\" 2>/dev/null); "
+                "[ -n \"$t\" ] && [ -n \"$v\" ] && echo \"$t=$v\"; "
+                "done"
+            )
+            zones_txt = self.shell(zones_cmd, check=False)
+            if zones_txt.strip():
+                parsed = parse_thermal_state(txt, zones_txt)
+        return parsed
+
+    def suppress_notifications(self) -> dict[str, str | None]:
+        """Suppress Android notifications/popups (DND + no heads-up) without disabling Wi-Fi ADB."""
+        saved: dict[str, str | None] = {}
+        for key in ("zen_mode", "heads_up_notifications_enabled"):
+            raw = self.shell(f"settings get global {key}", check=False).strip()
+            saved[key] = None if raw in ("", "null") else raw
+        for cmd in build_notification_suppression_commands():
+            self.shell(cmd, check=False)
+        return saved
+
+    def restore_notifications(self, saved: dict[str, str | None]) -> None:
+        """Restore Android notification settings saved by `suppress_notifications`."""
+        for cmd in build_notification_restore_commands(saved):
+            self.shell(cmd, check=False)
 
     def read_kgsl_state(self) -> dict[str, str]:
         nodes = (
@@ -363,18 +375,125 @@ class AdbDevice:
             layer = layer.split("{", 1)[1].split(" parentId=", 1)[0]
         return layer
 
-    def wait_cooldown(self, max_temp_c: float, *, timeout_s: int = 300, poll_s: int = 15) -> dict[str, object]:
+    def wait_cooldown(
+        self,
+        max_temp_c: float = 35.0,
+        *,
+        timeout_s: int = 300,
+        poll_s: int = 10,
+        require_gpu0: bool = False,
+    ) -> dict[str, object]:
         import time
 
         deadline = time.monotonic() + timeout_s
         last = self.read_thermal_state()
-        while time.monotonic() < deadline:
-            t = last.get("gpu_temp_c") or last.get("max_temp_c")
+        while True:
+            t = last.get("gpu0_c")
+            if t is None and not require_gpu0:
+                t = last.get("gpu_temp_c")
+            if t is None and not require_gpu0:
+                t = last.get("max_temp_c")
             if isinstance(t, (int, float)) and t <= max_temp_c:
+                last["cooled"] = True
+                return last
+            if time.monotonic() >= deadline:
+                last["cooled"] = False
                 return last
             time.sleep(poll_s)
             last = self.read_thermal_state()
-        return last
+
+
+def build_notification_suppression_commands() -> list[str]:
+    """Shell commands to silence popups/notifications while preserving Wi-Fi & ADB."""
+    return [
+        "cmd notification set_dnd total",
+        "settings put global zen_mode 2",
+        "settings put global heads_up_notifications_enabled 0",
+        "cmd statusbar collapse",
+        "input keyevent KEYCODE_WAKEUP",
+        "wm dismiss-keyguard",
+    ]
+
+
+def build_notification_restore_commands(saved: dict[str, str | None]) -> list[str]:
+    cmds: list[str] = []
+    zen = saved.get("zen_mode")
+    if zen in (None, "0"):
+        cmds.append("cmd notification set_dnd off")
+        cmds.append("settings put global zen_mode 0")
+    else:
+        cmds.append(f"settings put global zen_mode {zen}")
+    heads_up = saved.get("heads_up_notifications_enabled")
+    if heads_up is None:
+        cmds.append("settings delete global heads_up_notifications_enabled")
+    else:
+        cmds.append(f"settings put global heads_up_notifications_enabled {heads_up}")
+    return cmds
+
+
+def parse_thermal_state(txt: str, zones_txt: str = "") -> dict[str, object]:
+    gpu0_c = None
+    gpu_temp_c = None
+    cpu7_c = None
+    skin_c = None
+    max_temp_c = None
+    cooling_gpu = None
+    skin_status = None
+    temps: list[float] = []
+
+    def _consider(name: str, val: float) -> None:
+        nonlocal gpu0_c, gpu_temp_c, cpu7_c, skin_c
+        if not (-20.0 <= val <= 130.0):
+            return
+        temps.append(val)
+        nl = name.lower()
+        if re.search(r"(?:^|[^a-z])gpu0(?:-usr|$|[^0-9])", nl) or nl.startswith("gpuss-0"):
+            if gpu0_c is None:
+                gpu0_c = val
+        if "gpu" in nl and gpu_temp_c is None:
+            gpu_temp_c = val
+        if re.search(r"(?:^|[^a-z0-9])cpu(?:7|-1-7)(?:-usr|$|[^0-9])", nl) and cpu7_c is None:
+            cpu7_c = val
+        if ("skin" in nl or "xo-therm" in nl or "quiet-therm" in nl) and skin_c is None:
+            skin_c = val
+
+    # thermalservice prints old event values before the live HAL query. A
+    # CoolingDevice.mValue is a throttling level, not degrees Celsius.
+    _, has_hal, readings = txt.partition("Current temperatures from HAL:")
+    if not has_hal:
+        readings = "" if "Cached temperatures:" in txt else txt
+    for m in re.finditer(r"Temperature\{mValue=(-?[\d.]+),\s*mType=\d+,\s*mName=([^,\}]+)", readings):
+        _consider(m.group(2).strip(), float(m.group(1)))
+
+    for ln in zones_txt.splitlines():
+        if "=" not in ln:
+            continue
+        z_type, z_raw = ln.split("=", 1)
+        z_type = z_type.strip()
+        z_raw = z_raw.strip()
+        if not re.fullmatch(r"-?\d+(?:\.\d+)?", z_raw):
+            continue
+        raw_val = float(z_raw)
+        val = raw_val / 1000.0 if abs(raw_val) > 200.0 else raw_val
+        _consider(z_type, val)
+
+    if gpu_temp_c is None and gpu0_c is not None:
+        gpu_temp_c = gpu0_c
+    if temps:
+        max_temp_c = max(temps)
+    if m := re.search(r"mValue=(\d+),\s*mType=\d+,\s*mName=gpu\b", txt, re.IGNORECASE):
+        cooling_gpu = int(m.group(1))
+    if m := re.search(r"ThermalStatus:\s*(\d+)", txt):
+        skin_status = int(m.group(1))
+    return {
+        "gpu0_c": round(gpu0_c, 2) if gpu0_c is not None else None,
+        "gpu_temp_c": round(gpu_temp_c, 2) if gpu_temp_c is not None else None,
+        "cpu7_c": round(cpu7_c, 2) if cpu7_c is not None else None,
+        "skin_c": round(skin_c, 3) if skin_c is not None else None,
+        "max_temp_c": round(max_temp_c, 2) if max_temp_c is not None else None,
+        "gpu_cooling_level": cooling_gpu,
+        "thermal_status": skin_status,
+    }
 
 
 def list_online_devices(adb_bin: str | None = None) -> list[dict[str, str]]:

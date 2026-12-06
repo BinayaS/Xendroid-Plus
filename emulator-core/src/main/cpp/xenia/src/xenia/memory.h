@@ -10,7 +10,10 @@
 #ifndef XENIA_MEMORY_H_
 #define XENIA_MEMORY_H_
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -20,10 +23,249 @@
 #include <utility>
 #include <vector>
 
+namespace xe {
+
+// Lock-free 16 KiB atomic bitmap tracking which 4 KiB guest physical pages
+// currently have an active read-watch (notify_on_read) across the physical
+// heaps. Set by Memory::EnablePhysicalMemoryAccessCallbacks(..., true) and
+// cleared by PhysicalHeap::TriggerCallbacks whenever a CPU write (or read
+// fault) clears notify_on_read, so resolve read-watch tracking can re-arm
+// instead of staying permanently blind after a CPU write (#163).
+class PhysicalReadWatchBitmap {
+ public:
+  static constexpr uint32_t kPhysicalMemoryMask = 0x1FFFFFFFu;
+  static constexpr uint32_t kPhysicalMemorySize = 0x20000000u;
+  static constexpr uint32_t kPageShift = 12u;
+  static constexpr uint32_t kPageCount = kPhysicalMemorySize >> kPageShift;
+  static constexpr uint32_t kWordCount = kPageCount / 64u;
+
+  PhysicalReadWatchBitmap() { ClearAll(); }
+
+  void ClearAll() {
+    for (uint32_t i = 0; i < kWordCount; ++i) {
+      armed_[i].store(0u, std::memory_order_release);
+    }
+  }
+
+  void MarkArmed(uint32_t physical_address, uint32_t length) {
+    uint32_t first_page = 0;
+    uint32_t last_page = 0;
+    if (!ComputePageRange(physical_address, length, first_page, last_page)) {
+      return;
+    }
+    const uint32_t first_word = first_page >> 6;
+    const uint32_t last_word = last_page >> 6;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_page, last_page);
+      armed_[w].fetch_or(mask, std::memory_order_seq_cst);
+    }
+  }
+
+  void ClearArmed(uint32_t physical_address, uint32_t length) {
+    uint32_t first_page = 0;
+    uint32_t last_page = 0;
+    if (!ComputePageRange(physical_address, length, first_page, last_page)) {
+      return;
+    }
+    const uint32_t first_word = first_page >> 6;
+    const uint32_t last_word = last_page >> 6;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_page, last_page);
+      armed_[w].fetch_and(~mask, std::memory_order_seq_cst);
+    }
+  }
+
+  bool AreAllPagesArmed(uint32_t physical_address, uint32_t length) const {
+    uint32_t first_page = 0;
+    uint32_t last_page = 0;
+    if (!ComputePageRange(physical_address, length, first_page, last_page)) {
+      return true;
+    }
+    const uint32_t first_word = first_page >> 6;
+    const uint32_t last_word = last_page >> 6;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_page, last_page);
+      if ((armed_[w].load(std::memory_order_acquire) & mask) != mask) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+ private:
+  static bool ComputePageRange(uint32_t physical_address, uint32_t length,
+                               uint32_t& first_page, uint32_t& last_page) {
+    if (!length) {
+      return false;
+    }
+    const uint32_t phys = physical_address & kPhysicalMemoryMask;
+    first_page = phys >> kPageShift;
+    if (first_page >= kPageCount) {
+      return false;
+    }
+    const uint64_t end_excl = std::min<uint64_t>(
+        uint64_t(phys) + uint64_t(length), kPhysicalMemorySize);
+    if (end_excl <= phys) {
+      return false;
+    }
+    last_page = static_cast<uint32_t>((end_excl - 1u) >> kPageShift);
+    return true;
+  }
+
+  static uint64_t WordMask(uint32_t word_index, uint32_t first_page,
+                           uint32_t last_page) {
+    const uint32_t word_base = word_index << 6;
+    const uint32_t lo = first_page > word_base ? first_page - word_base : 0u;
+    const uint32_t hi =
+        last_page < word_base + 63u ? last_page - word_base : 63u;
+    const uint32_t span = hi - lo + 1u;
+    return span >= 64u ? ~UINT64_C(0) : (((UINT64_C(1) << span) - 1u) << lo);
+  }
+
+  std::array<std::atomic<uint64_t>, kWordCount> armed_;
+};
+
+// Shrinks an expanded write-unwatch system-page range [first, last] so it never
+// crosses read-watched pages (notify_on_read != 0) outside the actual faulting
+// range [orig_first, orig_last]. Prevents coalesced writes to adjacent pages
+// from silently disarming read-watched resolve targets (#163).
+template <typename ReadWatchWordFn>
+inline void ClampSystemPageRangeAvoidingReadWatch(
+    uint32_t orig_first, uint32_t orig_last, uint32_t& first, uint32_t& last,
+    ReadWatchWordFn&& get_notify_on_read_word) {
+  if (first < orig_first) {
+    uint32_t p = orig_first - 1u;
+    for (;;) {
+      const uint32_t block = p >> 6;
+      const uint32_t block_base = block << 6;
+      const uint32_t lo = first > block_base ? first - block_base : 0u;
+      const uint32_t hi = p - block_base;
+      const uint32_t span = hi - lo + 1u;
+      const uint64_t mask =
+          span >= 64u ? ~UINT64_C(0) : (((UINT64_C(1) << span) - 1u) << lo);
+      const uint64_t rw = get_notify_on_read_word(block) & mask;
+      if (rw != 0u) {
+        const uint32_t highest_bit = 63u - uint32_t(std::countl_zero(rw));
+        first = block_base + highest_bit + 1u;
+        break;
+      }
+      if (block_base <= first) {
+        break;
+      }
+      p = block_base - 1u;
+    }
+  }
+  if (last > orig_last) {
+    uint32_t p = orig_last + 1u;
+    while (p <= last) {
+      const uint32_t block = p >> 6;
+      const uint32_t block_base = block << 6;
+      const uint32_t lo = p - block_base;
+      const uint32_t hi = last < block_base + 63u ? last - block_base : 63u;
+      const uint32_t span = hi - lo + 1u;
+      const uint64_t mask =
+          span >= 64u ? ~UINT64_C(0) : (((UINT64_C(1) << span) - 1u) << lo);
+      const uint64_t rw = get_notify_on_read_word(block) & mask;
+      if (rw != 0u) {
+        const uint32_t lowest_bit = uint32_t(std::countr_zero(rw));
+        last = block_base + lowest_bit - 1u;
+        break;
+      }
+      if (block_base + 63u >= last) {
+        break;
+      }
+      p = block_base + 64u;
+    }
+  }
+}
+
+// Computes the system-page-aligned host offset span [out_host_start,
+// out_host_end) relative to (membase + heap_base) for guest pages
+// [start_page, start_page + page_count). Uses 64-bit arithmetic and never
+// subtracts host_address_offset from the aligned host offset (fixing a
+// 32-bit underflow / off-by-offset bug on vE0000000 where
+// host_address_offset == 0x1000).
+inline bool ComputeHostProtectSpan(uint32_t start_page, uint32_t page_count,
+                                   uint32_t total_pages,
+                                   uint32_t page_size_shift,
+                                   uint32_t host_address_offset,
+                                   uint32_t sys_page_size,
+                                   uint64_t& out_host_start,
+                                   uint64_t& out_host_end) {
+  if (!page_count || !sys_page_size || start_page >= total_pages) {
+    return false;
+  }
+  const uint32_t end_page =
+      std::min<uint32_t>(total_pages, start_page + page_count);
+  if (end_page <= start_page) {
+    return false;
+  }
+  const uint64_t sys_mask = uint64_t(sys_page_size) - 1u;
+  const uint64_t first_guest_offset = uint64_t(start_page) << page_size_shift;
+  const uint64_t last_guest_offset =
+      (uint64_t(end_page) << page_size_shift) - 1u;
+  out_host_start =
+      (first_guest_offset + uint64_t(host_address_offset)) & ~sys_mask;
+  out_host_end =
+      ((last_guest_offset + uint64_t(host_address_offset)) & ~sys_mask) +
+      uint64_t(sys_page_size);
+  return out_host_end > out_host_start;
+}
+
+// Computes the required size of the primary memfd/pagefile mapping_.
+// When an external physical OPAQUE_FD backs offsets >= 0x100000000, the
+// primary mapping only needs the 4 GiB virtual window (0x100000000) instead
+// of 4.5 GiB + granularity, avoiding an unused 512 MiB physical tail.
+inline constexpr uint64_t ComputePrimaryMappingSize(
+    bool has_external_physical_fd, uint64_t allocation_granularity) {
+  const uint64_t gran =
+      allocation_granularity > 0u ? allocation_granularity : uint64_t{0x1000u};
+  const uint64_t raw_size =
+      has_external_physical_fd ? uint64_t{0x100000000ull}
+                               : (uint64_t{0x120000000ull} + gran);
+  return ((raw_size + gran - 1u) / gran) * gran;
+}
+
+// Computes the inclusive guest physical byte span [out_phys_first,
+// out_phys_last] covered by `system_page_number` in a physical alias heap
+// (accounting for `host_address_offset` and `physical_address_offset`, e.g.
+// 0x1000 on vE0000000 for both 4 KiB and 16 KiB host pages). Returns false
+// when the system page does not overlap [0, heap_size).
+inline bool ComputePhysicalSystemPageSpan(
+    uint32_t system_page_number, uint32_t system_page_size,
+    uint32_t system_page_shift, uint32_t host_address_offset,
+    uint32_t heap_size, uint32_t physical_address_offset,
+    uint32_t& out_phys_first, uint32_t& out_phys_last) {
+  if (!system_page_size || !heap_size) {
+    return false;
+  }
+  const uint32_t system_base = system_page_number << system_page_shift;
+  const uint32_t system_last = system_base + (system_page_size - 1u);
+  if (system_last < host_address_offset) {
+    return false;
+  }
+  const uint32_t rel_first = system_base > host_address_offset
+                                 ? (system_base - host_address_offset)
+                                 : 0u;
+  if (rel_first >= heap_size) {
+    return false;
+  }
+  const uint32_t rel_last =
+      std::min(system_last - host_address_offset, heap_size - 1u);
+  out_phys_first = physical_address_offset + rel_first;
+  out_phys_last = physical_address_offset + rel_last;
+  return true;
+}
+
+}  // namespace xe
+
+#if !defined(XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY)
+
 #include "xenia/base/memory.h"
 #include "xenia/base/mutex.h"
 #include "xenia/cpu/mmio_handler.h"
 #include "xenia/guest_pointers.h"
+#include "xenia/guest_ram_opaque_fd.h"
 namespace xe {
 class ByteStream;
 }  // namespace xe
@@ -247,8 +489,44 @@ class BaseHeap {
   xe::memory::PageAccess QueryRangeAccess(uint32_t low_address,
                                           uint32_t high_address);
 
+  // Lock-free / async-signal-safe query returning the most permissive access
+  // across committed pages in [low_address, high_address]. Caller must hold
+  // global_critical_region_.
+  xe::memory::PageAccess QueryRangeMaxAccessLocked(
+      uint32_t low_address, uint32_t high_address) const {
+    if (low_address > high_address || low_address < heap_base_ ||
+        (high_address - heap_base_) >= heap_size_) {
+      return xe::memory::PageAccess::kNoAccess;
+    }
+    const uint32_t low_page = (low_address - heap_base_) >> page_size_shift_;
+    const uint32_t high_page = (high_address - heap_base_) >> page_size_shift_;
+    if (low_page >= page_table_.size()) {
+      return xe::memory::PageAccess::kNoAccess;
+    }
+    const uint32_t clamped_high =
+        std::min(high_page, uint32_t(page_table_.size()) - 1u);
+    xe::memory::PageAccess max_access = xe::memory::PageAccess::kNoAccess;
+    for (uint32_t i = low_page; i <= clamped_high; ++i) {
+      const PageEntry& entry = page_table_[i];
+      if (!(entry.state & kMemoryAllocationCommit)) {
+        continue;
+      }
+      const xe::memory::PageAccess page_access =
+          ToPageAccess(entry.current_protect);
+      if (page_access == xe::memory::PageAccess::kReadWrite) {
+        return xe::memory::PageAccess::kReadWrite;
+      }
+      if (page_access == xe::memory::PageAccess::kReadOnly) {
+        max_access = xe::memory::PageAccess::kReadOnly;
+      }
+    }
+    return max_access;
+  }
+
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
+  bool SavePageTable(ByteStream* stream);
+  bool RestorePageTable(ByteStream* stream, bool reapply_host_protect = true);
 
   void Reset();
 
@@ -261,6 +539,8 @@ class BaseHeap {
 
   // Rebuilds free_blocks_ by scanning page_table_. Used after Restore.
   void RebuildFreeBlocks();
+  void ReapplyHostProtectForGuestRange(uint32_t start_page,
+                                       uint32_t page_count);
 
   // Removes (or splits) the free block covering the given page range.
   void RemoveFreeBlock(uint32_t start_page, uint32_t page_count);
@@ -373,6 +653,16 @@ class PhysicalHeap : public BaseHeap {
   // The 0-512mb heap every physical allocation is recorded in.
   BaseHeap* parent_heap() const { return parent_heap_; }
 
+  // Clears all write/read watch bits and restores host protection on this
+  // physical view to match guest page_table_ permissions.
+  void ResetWriteWatches();
+
+  // Clears notify_on_read for [physical_address, physical_address + length) on
+  // this physical view and restores host protection (kReadOnly if write-watched,
+  // otherwise guest/base POSIX protection). Used on Decommit/Release so freed
+  // physical ranges never leave orphaned PROT_NONE pages on alias views.
+  void DisarmReadWatches(uint32_t physical_address, uint32_t length);
+
   uint32_t SystemPagenumToGuestPagenum(uint32_t num) const {
     uint32_t system_base = num << system_page_shift_;
     uint32_t offset = host_address_offset();
@@ -416,6 +706,33 @@ class PhysicalHeap : public BaseHeap {
         access = xe::memory::PageAccess::kReadOnly;
       }
     }
+    return access;
+  }
+
+  // Effective guest access for physical read-watch arming/downgrading on this
+  // view. Uses this heap's own page_table_ first; on POSIX/Android where all
+  // three physical alias views (vA0000000, vC0000000, vE0000000) are mapped
+  // PROT_READ|PROT_WRITE over the same 512 MiB physical mapping while
+  // allocations only populate one alias page_table_, falls back to
+  // parent_heap_ (lock-free, caller holds global_critical_region_) so
+  // cross-alias CPU reads still fault and downgrade cleanly (#163).
+  xe::memory::PageAccess SystemPageReadWatchGuestAccess(
+      uint32_t system_page_number) const {
+    xe::memory::PageAccess access = SystemPageGuestAccess(system_page_number);
+#if !XE_PLATFORM_WIN32
+    if (access != xe::memory::PageAccess::kNoAccess || !parent_heap_) {
+      return access;
+    }
+    uint32_t phys_first = 0;
+    uint32_t phys_last = 0;
+    if (!ComputePhysicalSystemPageSpan(
+            system_page_number, system_page_size_, system_page_shift_,
+            host_address_offset(), heap_size_, GetPhysicalAddress(heap_base_),
+            phys_first, phys_last)) {
+      return xe::memory::PageAccess::kNoAccess;
+    }
+    access = parent_heap_->QueryRangeMaxAccessLocked(phys_first, phys_last);
+#endif
     return access;
   }
 
@@ -516,6 +833,40 @@ class Memory {
   // colliding with the write-watch protection on the managed views.
   inline xe::memory::FileMappingHandle mapping_handle() const {
     return mapping_;
+  }
+
+  // Optional clean-room OPAQUE_FD backing for the 512 MiB physical RAM views
+  // (>= 0x100000000ull). When inactive, all views share |mapping_|.
+  bool has_external_physical_fd() const {
+    return guest_ram_opaque_fd_ && guest_ram_opaque_fd_->is_valid() &&
+           physical_mapping_ != xe::memory::kFileMappingHandleInvalid;
+  }
+  int external_physical_fd() const {
+    return has_external_physical_fd() ? guest_ram_opaque_fd_->fd() : -1;
+  }
+  size_t external_physical_alloc_size() const {
+    return has_external_physical_fd() ? guest_ram_opaque_fd_->alloc_size() : 0;
+  }
+  uint32_t external_physical_memory_features() const {
+    return has_external_physical_fd()
+               ? guest_ram_opaque_fd_->external_memory_features()
+               : 0u;
+  }
+  bool external_physical_requires_dedicated() const {
+    return has_external_physical_fd() &&
+           guest_ram_opaque_fd_->requires_dedicated_allocation();
+  }
+  const std::array<uint8_t, GuestRamOpaqueFd::kUuidSize>&
+  external_physical_device_uuid() const {
+    static const std::array<uint8_t, GuestRamOpaqueFd::kUuidSize> kEmpty{};
+    return has_external_physical_fd() ? guest_ram_opaque_fd_->device_uuid()
+                                      : kEmpty;
+  }
+  const std::array<uint8_t, GuestRamOpaqueFd::kUuidSize>&
+  external_physical_driver_uuid() const {
+    static const std::array<uint8_t, GuestRamOpaqueFd::kUuidSize> kEmpty{};
+    return has_external_physical_fd() ? guest_ram_opaque_fd_->driver_uuid()
+                                      : kEmpty;
   }
 
   // Translates a guest physical address to a host address that can be accessed
@@ -637,6 +988,20 @@ class Memory {
   void EnablePhysicalMemoryAccessCallbacks(
       uint32_t physical_address, uint32_t length,
       bool enable_invalidation_notifications, bool enable_data_providers);
+
+  // Disarms physical read watches across all three physical alias views
+  // (vA0000000, vC0000000, vE0000000) and clears physical_read_watch_armed_
+  // before a physical range is decommitted or released.
+  void DisarmPhysicalReadWatches(uint32_t physical_address, uint32_t length);
+
+  // Lock-free query: returns true iff every 4 KiB physical page in
+  // [physical_address, physical_address + length) still has its read-watch
+  // armed (not cleared by a CPU write or read fault since last enabled).
+  bool ArePhysicalPagesReadWatched(uint32_t physical_address,
+                                   uint32_t length) const {
+    return physical_read_watch_armed_.AreAllPagesArmed(physical_address,
+                                                       length);
+  }
 
   // Keeps physical_membase_ writable while a GPU import pins it - any mprotect
   // there fails the next submit. Guest protection still applies to the physical
@@ -778,6 +1143,8 @@ class Memory {
 #endif
   int MapViews(uint8_t* mapping_base);
   void UnmapViews();
+  xe::memory::FileMappingHandle ResolveMappingHandleAndOffset(
+      uint64_t raw_file_offset, uint64_t* out_offset) const;
   bool ClaimUserWindow(uint8_t* user_membase);
 
   // The file offset the user mode address space shows at an address.
@@ -924,6 +1291,9 @@ class Memory {
 
   xe::memory::FileMappingHandle mapping_ =
       xe::memory::kFileMappingHandleInvalid;
+  xe::memory::FileMappingHandle physical_mapping_ =
+      xe::memory::kFileMappingHandleInvalid;
+  std::unique_ptr<GuestRamOpaqueFd> guest_ram_opaque_fd_;
   uint8_t* mapping_base_ = nullptr;
   union {
     struct {
@@ -985,14 +1355,21 @@ class Memory {
 
   friend class BaseHeap;
 
+  void ClearPhysicalReadWatchArmed(uint32_t physical_address, uint32_t length) {
+    physical_read_watch_armed_.ClearArmed(physical_address, length);
+  }
+
   friend class PhysicalHeap;
   xe::global_critical_region global_critical_region_;
   std::vector<std::pair<PhysicalMemoryInvalidationCallback, void*>*>
       physical_memory_invalidation_callbacks_;
   std::vector<std::pair<PhysicalMemoryReadCallback, void*>*>
       physical_memory_read_callbacks_;
+  PhysicalReadWatchBitmap physical_read_watch_armed_;
 };
 
 }  // namespace xe
+
+#endif  // !defined(XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY)
 
 #endif  // XENIA_MEMORY_H_

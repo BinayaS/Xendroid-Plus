@@ -99,7 +99,7 @@ bool A64Assembler::Assemble(GuestFunction* function, HIRBuilder* builder,
     function->source_map() = std::move(new_source_map);
     static_cast<A64Function*>(function)->Setup(
         reinterpret_cast<uint8_t*>(machine_code), code_size,
-        emitter_->stack_size());
+        emitter_->stack_size(), emitter_->tail_code_offset());
   }
 
   // Install into indirection table (supports code cache at any 64-bit VA).

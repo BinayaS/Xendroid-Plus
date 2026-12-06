@@ -63,6 +63,9 @@ X_STATUS NullFile::WriteSync(std::span<const uint8_t> buffer,
     device->FormatCachePartition(entry(), sectors);
   }
 
+  if (out_bytes_written) {
+    *out_bytes_written = buffer.size();
+  }
   return X_STATUS_SUCCESS;
 }
 

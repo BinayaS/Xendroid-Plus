@@ -1194,3 +1194,137 @@ TEST_CASE("WAVE4_LOOP_PROMO_FINALIZATION_PRESERVES_FLUSH_BRANCH",
   REQUIRE(opt_r5 == ref_r5);
   REQUIRE(opt_r6 == ref_r6);
 }
+
+TEST_CASE("WAVE4_LOOP_PROMO_EBB_MIDBLOCK_BRANCH_DIRTY_IN",
+          "[wave4][crossblock][loop]") {
+  ScopedCvar<bool> guard_loop(cvars::a64_loop_context_promotion, false);
+  ScopedCvar<bool> guard_defer(
+      cvars::a64_loop_promote_defer_stores_across_memory, false);
+  ScopedCvar<bool> guard_dse(cvars::dse_cross_block_context, true);
+  ScopedCvar<bool> guard_disable(cvars::disable_context_promotion, false);
+  ScopedCvar<bool> guard_debug(cvars::debug, false);
+  ScopedCvar<bool> guard_store_all(cvars::store_all_context_values, false);
+
+  // Exact BioShock (#180) EBB regression:
+  //   header: reads r5, exits to exit_lbl when r5 >= 4, else falls through to body
+  //   body:   StoreContext(r5, r5 + 1) -> BranchTrue(skip_mem, header) ->
+  //           Load(r4, INT32_TYPE) -> Branch(header)
+  // On the final iteration skip_mem is true, taking the mid-block back-edge to
+  // header without executing Load(mem). Header then exits to exit_lbl, so
+  // header's exit_points MUST flush r5!
+  auto run_ebb_dirty_case = [&](bool enable_loop_promo, uint64_t& out_r5,
+                                uint64_t& out_r6) {
+    cvars::a64_loop_context_promotion = enable_loop_promo;
+
+    auto memory = std::make_unique<Memory>();
+    REQUIRE(memory->Initialize());
+    auto backend = CreateBackend();
+    if (!backend) {
+      return;
+    }
+    auto processor = std::make_unique<Processor>(memory.get(), nullptr);
+    REQUIRE(processor->Setup(std::move(backend)));
+
+    auto raw = std::make_unique<RawModule>(processor.get());
+    raw->set_name("Wave4EbbMidBlockDirtyInTest");
+    raw->set_executable(true);
+    raw->SetAddressRange(0x80000000u, 0x10000u);
+    Module* raw_ptr = raw.get();
+    REQUIRE(processor->AddModule(std::move(raw)));
+    processor->backend()->CommitExecutableRange(0x80000000u, 0x80010000u);
+
+    uint32_t buf_va = memory->SystemHeapAlloc(64u, 16u);
+    REQUIRE(buf_va != 0u);
+    *reinterpret_cast<uint32_t*>(memory->TranslateVirtual(buf_va)) = 7u;
+
+    auto assembler = processor->backend()->CreateAssembler();
+    assembler->Initialize();
+    auto fn = std::unique_ptr<GuestFunction>(
+        processor->backend()->CreateGuestFunction(raw_ptr, 0x80001000u));
+
+    HIRBuilder b;
+    auto* hdr_lbl = b.NewLabel();
+    auto* body_lbl = b.NewLabel();
+    auto* exit_lbl = b.NewLabel();
+    b.Branch(hdr_lbl);
+
+    b.MarkLabel(hdr_lbl);
+    auto cur_r5 = LoadGPR(b, 5);
+    auto done = b.CompareUGE(cur_r5, b.LoadConstantUint64(4u));
+    b.BranchTrue(done, exit_lbl);
+    b.Branch(body_lbl);
+
+    b.MarkLabel(body_lbl);
+    auto next_r5 = b.Add(LoadGPR(b, 5), b.LoadConstantUint64(1u));
+    StoreGPR(b, 5, next_r5);
+    // Skip memory load when next_r5 is even (including final iteration next_r5 == 4).
+    auto is_even = b.CompareEQ(
+        b.And(next_r5, b.LoadConstantUint64(1u)), b.LoadConstantUint64(0u));
+    b.BranchTrue(is_even, hdr_lbl);
+    auto mem_val = b.ZeroExtend(b.Load(LoadGPR(b, 4), INT32_TYPE), INT64_TYPE);
+    StoreGPR(b, 6, b.Add(LoadGPR(b, 6), mem_val));
+    b.Branch(hdr_lbl);
+
+    b.MarkLabel(exit_lbl);
+    b.Return();
+    REQUIRE(b.Finalize());
+
+    compiler::Compiler compiler(processor.get());
+    compiler.AddPass(std::make_unique<passes::ControlFlowAnalysisPass>());
+    compiler.AddPass(std::make_unique<passes::DeadContextStoreEliminationPass>());
+    compiler.AddPass(std::make_unique<passes::DeadCodeEliminationPass>());
+    compiler.AddPass(std::make_unique<passes::LoopContextPromotionPass>());
+    compiler.AddPass(std::make_unique<passes::RegisterAllocationPass>(
+        processor->backend()->machine_info()));
+    compiler.AddPass(std::make_unique<passes::FinalizationPass>());
+    REQUIRE(compiler.Compile(&b));
+
+    if (enable_loop_promo) {
+      REQUIRE_FALSE(b.loop_promotion_plan().empty());
+      const auto& reg = b.loop_promotion_plan().regions[0];
+      const uint32_t r5_off = static_cast<uint32_t>(offsetof(PPCContext, r[5]));
+      uint32_t r5_bit = 0u;
+      for (size_t s = 0; s < reg.slots.size(); ++s) {
+        if (reg.slots[s].offset == r5_off) {
+          r5_bit = 1u << s;
+          break;
+        }
+      }
+      REQUIRE(r5_bit != 0u);
+      bool exit_flushes_r5 = false;
+      for (const auto& ep : reg.exit_points) {
+        if ((ep.store_slot_mask & r5_bit) == r5_bit) {
+          exit_flushes_r5 = true;
+        }
+      }
+      REQUIRE(exit_flushes_r5);
+    }
+
+    REQUIRE(assembler->Assemble(fn.get(), &b, 0, nullptr));
+
+    uint32_t stack_addr = memory->SystemHeapAlloc(64u * 1024u);
+    auto ts = std::make_unique<ThreadState>(processor.get(), 0xB00u,
+                                            stack_addr + 64u * 1024u);
+    PPCContext* ctx = ts->context();
+    ctx->lr = 0xBCBCBCBCu;
+    ctx->r[4] = buf_va;
+    ctx->r[5] = 0u;
+    ctx->r[6] = 100u;
+    fn->Call(ts.get(), static_cast<uint32_t>(ctx->lr));
+    out_r5 = ctx->r[5];
+    out_r6 = ctx->r[6];
+
+    ts.reset();
+    memory->SystemHeapFree(stack_addr);
+    memory->SystemHeapFree(buf_va);
+  };
+
+  uint64_t ref_r5 = 0, ref_r6 = 0, opt_r5 = 0, opt_r6 = 0;
+  run_ebb_dirty_case(false, ref_r5, ref_r6);
+  run_ebb_dirty_case(true, opt_r5, opt_r6);
+  // 4 iterations (next_r5 = 1,2,3,4): odd iterations (1,3) load 7 twice -> r6=114, r5=4.
+  REQUIRE(ref_r5 == 4u);
+  REQUIRE(ref_r6 == 114u);
+  REQUIRE(opt_r5 == ref_r5);
+  REQUIRE(opt_r6 == ref_r6);
+}

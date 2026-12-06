@@ -11,8 +11,12 @@
 #define XENIA_GPU_SHARED_MEMORY_H_
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -22,10 +26,48 @@ namespace gpu {
 // Tracks logical 4 KB subpage validity, GPU-written ownership, upload hashes,
 // and submission-local invalidations inside larger host pages (e.g. 16 KB
 // Android kernels: 4 subpages per host page -> 4-bit mask 0x0F).
+//
+// Thread safety (C++20 data-race-free):
+// - All four 8-bit per-host-page bitmasks are packed into a single
+//   std::atomic<uint32_t> word (page_state_[hp]), eliminating torn reads
+//   between (valid_mask, gpu_written_mask) in lockless IsRangeValid() /
+//   IsRangeGpuWritten() and eliminating lost RMW updates across concurrent
+//   subpage mutations.
+// - Per-subpage upload hashes are stored in std::atomic<uint64_t> upload_hash_
+//   with release-before-hash_valid / acquire-after-hash_valid happens-before
+//   ordering.
+// - active_ is std::atomic<bool> with acquire/release ordering; buffers are
+//   pre-allocated once before active_ transitions to true and never reallocated
+//   while active_ is true.
 class SubpageTracker {
  public:
   static constexpr uint32_t kSubpageSizeLog2 = 12;
   static constexpr uint32_t kSubpageSize = uint32_t(1) << kSubpageSizeLog2;
+
+  static constexpr uint32_t kValidShift = 0u;
+  static constexpr uint32_t kGpuWrittenShift = 8u;
+  static constexpr uint32_t kHashValidShift = 16u;
+  static constexpr uint32_t kInvalidatedShift = 24u;
+
+  static constexpr uint8_t UnpackValid(uint32_t state) noexcept {
+    return static_cast<uint8_t>(state & 0xFFu);
+  }
+  static constexpr uint8_t UnpackGpuWritten(uint32_t state) noexcept {
+    return static_cast<uint8_t>((state >> kGpuWrittenShift) & 0xFFu);
+  }
+  static constexpr uint8_t UnpackHashValid(uint32_t state) noexcept {
+    return static_cast<uint8_t>((state >> kHashValidShift) & 0xFFu);
+  }
+  static constexpr uint8_t UnpackInvalidated(uint32_t state) noexcept {
+    return static_cast<uint8_t>((state >> kInvalidatedShift) & 0xFFu);
+  }
+  static constexpr uint32_t PackState(uint8_t valid, uint8_t gpu_written,
+                                      uint8_t hash_valid,
+                                      uint8_t invalidated) noexcept {
+    return uint32_t(valid) | (uint32_t(gpu_written) << kGpuWrittenShift) |
+           (uint32_t(hash_valid) << kHashValidShift) |
+           (uint32_t(invalidated) << kInvalidatedShift);
+  }
 
   bool Initialize(uint32_t buffer_size_log2, uint32_t host_page_size_log2) {
     Reset();
@@ -43,18 +85,22 @@ class SubpageTracker {
     host_page_count_ = uint32_t(1) << (buffer_size_log2 - host_page_size_log2);
     subpage_count_ = uint32_t(1) << (buffer_size_log2 - kSubpageSizeLog2);
 
-    valid_mask_.assign(host_page_count_, 0);
-    gpu_written_mask_.assign(host_page_count_, 0);
-    hash_valid_mask_.assign(host_page_count_, 0);
-    invalidated_in_submission_mask_.assign(host_page_count_,
-                                           full_host_page_mask_);
-    upload_hash_.assign(subpage_count_, 0);
-    active_ = true;
+    page_state_ = std::make_unique<std::atomic<uint32_t>[]>(host_page_count_);
+    upload_hash_ = std::make_unique<std::atomic<uint64_t>[]>(subpage_count_);
+    const uint32_t initial_state =
+        PackState(0u, 0u, 0u, full_host_page_mask_);
+    for (uint32_t hp = 0; hp < host_page_count_; ++hp) {
+      page_state_[hp].store(initial_state, std::memory_order_relaxed);
+    }
+    for (uint32_t sp = 0; sp < subpage_count_; ++sp) {
+      upload_hash_[sp].store(0u, std::memory_order_relaxed);
+    }
+    active_.store(true, std::memory_order_release);
     return true;
   }
 
   void Reset() {
-    active_ = false;
+    active_.store(false, std::memory_order_release);
     buffer_size_ = 0;
     host_page_size_log2_ = 0;
     subpages_per_host_page_log2_ = 0;
@@ -62,14 +108,11 @@ class SubpageTracker {
     full_host_page_mask_ = 0;
     host_page_count_ = 0;
     subpage_count_ = 0;
-    valid_mask_.clear();
-    gpu_written_mask_.clear();
-    hash_valid_mask_.clear();
-    invalidated_in_submission_mask_.clear();
-    upload_hash_.clear();
+    page_state_.reset();
+    upload_hash_.reset();
   }
 
-  bool active() const { return active_; }
+  bool active() const { return active_.load(std::memory_order_acquire); }
   uint32_t host_page_size_log2() const { return host_page_size_log2_; }
   uint32_t subpages_per_host_page_log2() const {
     return subpages_per_host_page_log2_;
@@ -79,37 +122,46 @@ class SubpageTracker {
   uint32_t host_page_count() const { return host_page_count_; }
   uint32_t subpage_count() const { return subpage_count_; }
 
+  uint32_t page_state(uint32_t host_page) const {
+    return (active() && host_page < host_page_count_)
+               ? page_state_[host_page].load(std::memory_order_acquire)
+               : 0u;
+  }
   uint8_t valid_mask(uint32_t host_page) const {
-    return host_page < host_page_count_ ? LoadValidMask(host_page) : 0;
+    return UnpackValid(page_state(host_page));
   }
   uint8_t gpu_written_mask(uint32_t host_page) const {
-    return host_page < host_page_count_ ? LoadGpuWrittenMask(host_page) : 0;
+    return UnpackGpuWritten(page_state(host_page));
   }
   uint8_t hash_valid_mask(uint32_t host_page) const {
-    return host_page < host_page_count_ ? hash_valid_mask_[host_page] : 0;
+    return UnpackHashValid(page_state(host_page));
   }
   bool IsHostPageFullyValid(uint32_t host_page) const {
-    return host_page < host_page_count_ &&
-           LoadValidMask(host_page) == full_host_page_mask_;
+    return active() && host_page < host_page_count_ &&
+           UnpackValid(page_state_[host_page].load(std::memory_order_acquire)) ==
+               full_host_page_mask_;
   }
   bool HasAnyGpuWrittenSubpage(uint32_t host_page) const {
-    return host_page < host_page_count_ && LoadGpuWrittenMask(host_page) != 0;
+    return active() && host_page < host_page_count_ &&
+           UnpackGpuWritten(
+               page_state_[host_page].load(std::memory_order_acquire)) != 0u;
   }
 
   // Filters a 64-host-page block bitmask down to host pages that have at least
   // one valid 4 KB subpage (used by RewatchPages when subpage tracking is on).
   uint64_t FilterBlockMaskWithAnyValidSubpage(uint32_t block,
                                               uint64_t mask) const {
-    if (!active_ || !mask) {
+    if (!active() || !mask) {
       return 0;
     }
     uint64_t out = 0;
     const uint32_t base_hp = block << 6;
     while (mask) {
-      const uint32_t bit = uint32_t(__builtin_ctzll(mask));
+      const uint32_t bit = static_cast<uint32_t>(std::countr_zero(mask));
       mask &= mask - 1;
       const uint32_t hp = base_hp + bit;
-      if (hp < host_page_count_ && LoadValidMask(hp) != 0) {
+      if (hp < host_page_count_ &&
+          UnpackValid(page_state_[hp].load(std::memory_order_acquire)) != 0u) {
         out |= uint64_t(1) << bit;
       }
     }
@@ -135,28 +187,31 @@ class SubpageTracker {
   }
 
   void InvalidateAll() {
-    if (!active_) {
+    if (!active()) {
       return;
     }
+    const uint32_t cleared_state =
+        PackState(0u, 0u, 0u, full_host_page_mask_);
     for (uint32_t hp = 0; hp < host_page_count_; ++hp) {
-      StoreValidMask(hp, 0);
-      StoreGpuWrittenMask(hp, 0);
+      page_state_[hp].store(cleared_state, std::memory_order_release);
     }
-    std::fill(hash_valid_mask_.begin(), hash_valid_mask_.end(), uint8_t(0));
-    std::fill(invalidated_in_submission_mask_.begin(),
-              invalidated_in_submission_mask_.end(), full_host_page_mask_);
   }
 
   void OnGpuSubmissionOpened() {
-    if (!active_) {
+    if (!active()) {
       return;
     }
-    std::fill(invalidated_in_submission_mask_.begin(),
-              invalidated_in_submission_mask_.end(), uint8_t(0));
+    constexpr uint32_t kKeepLower24Mask = 0x00FFFFFFu;
+    for (uint32_t hp = 0; hp < host_page_count_; ++hp) {
+      if (UnpackInvalidated(
+              page_state_[hp].load(std::memory_order_acquire)) != 0u) {
+        page_state_[hp].fetch_and(kKeepLower24Mask, std::memory_order_acq_rel);
+      }
+    }
   }
 
   void MarkRangeValid(uint32_t start, uint32_t length, bool written_by_gpu) {
-    if (!active_ || !length || start >= buffer_size_) {
+    if (!active() || !length || start >= buffer_size_) {
       return;
     }
     length = std::min(length, buffer_size_ - start);
@@ -166,59 +221,76 @@ class SubpageTracker {
     const uint32_t hp_last = sp_last >> subpages_per_host_page_log2_;
     for (uint32_t hp = hp_first; hp <= hp_last; ++hp) {
       const uint8_t mask = SubpageMaskForHostPage(hp, sp_first, sp_last);
-      const uint8_t cur_valid = LoadValidMask(hp);
-      const uint8_t cur_gw = LoadGpuWrittenMask(hp);
-      if (written_by_gpu) {
-        hash_valid_mask_[hp] &= uint8_t(~mask);
-        // Publish gpu_written before valid so lockless IsRangeGpuWritten
-        // readers observing valid also observe gpu_written.
-        StoreGpuWrittenMask(hp, uint8_t(cur_gw | mask));
-        StoreValidMask(hp, uint8_t(cur_valid | mask));
-      } else {
-        StoreGpuWrittenMask(hp, uint8_t(cur_gw & uint8_t(~mask)));
-        StoreValidMask(hp, uint8_t(cur_valid | mask));
+      const uint32_t set_bits =
+          written_by_gpu
+              ? (uint32_t(mask) | (uint32_t(mask) << kGpuWrittenShift))
+              : uint32_t(mask);
+      const uint32_t clear_bits =
+          written_by_gpu ? (uint32_t(mask) << kHashValidShift)
+                         : (uint32_t(mask) << kGpuWrittenShift);
+      uint32_t cur = page_state_[hp].load(std::memory_order_acquire);
+      while (!page_state_[hp].compare_exchange_weak(
+          cur, (cur & ~clear_bits) | set_bits, std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
       }
     }
   }
 
   void SetSubpageUploadHash(uint32_t subpage, uint64_t hash) {
-    if (!active_ || subpage >= subpage_count_) {
+    if (!active() || subpage >= subpage_count_) {
       return;
     }
-    upload_hash_[subpage] = hash;
+    // Publish hash payload BEFORE setting the hash_valid bit with release
+    // ordering so any acquire load observing hash_valid observes this hash.
+    upload_hash_[subpage].store(hash, std::memory_order_release);
     const uint32_t hp = subpage >> subpages_per_host_page_log2_;
     const uint32_t local = subpage & (subpages_per_host_page_ - 1);
-    hash_valid_mask_[hp] |= uint8_t(uint32_t(1) << local);
+    page_state_[hp].fetch_or(uint32_t(uint32_t(1) << local) << kHashValidShift,
+                             std::memory_order_release);
   }
 
   void InvalidateSubpage(uint32_t subpage, bool mark_submission_invalidated) {
-    if (!active_ || subpage >= subpage_count_) {
+    if (!active() || subpage >= subpage_count_) {
       return;
     }
     const uint32_t hp = subpage >> subpages_per_host_page_log2_;
     const uint32_t local = subpage & (subpages_per_host_page_ - 1);
-    const uint8_t bit = uint8_t(uint32_t(1) << local);
-    StoreValidMask(hp, uint8_t(LoadValidMask(hp) & uint8_t(~bit)));
-    StoreGpuWrittenMask(hp, uint8_t(LoadGpuWrittenMask(hp) & uint8_t(~bit)));
-    hash_valid_mask_[hp] &= uint8_t(~bit);
-    if (mark_submission_invalidated) {
-      invalidated_in_submission_mask_[hp] |= bit;
+    const uint32_t bit = uint32_t(1) << local;
+    const uint32_t clear_bits = bit | (bit << kGpuWrittenShift) |
+                                (bit << kHashValidShift);
+    if (!mark_submission_invalidated) {
+      page_state_[hp].fetch_and(~clear_bits, std::memory_order_acq_rel);
+      return;
+    }
+    const uint32_t set_bits = bit << kInvalidatedShift;
+    uint32_t cur = page_state_[hp].load(std::memory_order_acquire);
+    while (!page_state_[hp].compare_exchange_weak(
+        cur, (cur & ~clear_bits) | set_bits, std::memory_order_acq_rel,
+        std::memory_order_acquire)) {
     }
   }
 
   void InvalidateHostPages(uint32_t hp_first, uint32_t hp_last,
                            bool mark_submission_invalidated) {
-    if (!active_ || hp_first >= host_page_count_) {
+    if (!active() || hp_first >= host_page_count_) {
       return;
     }
     hp_last = std::min(hp_last, host_page_count_ - 1);
     for (uint32_t hp = hp_first; hp <= hp_last; ++hp) {
-      const uint8_t gpu_bits = LoadGpuWrittenMask(hp);
-      StoreValidMask(hp, 0);
-      StoreGpuWrittenMask(hp, 0);
-      hash_valid_mask_[hp] &= uint8_t(~gpu_bits);
-      if (mark_submission_invalidated) {
-        invalidated_in_submission_mask_[hp] = full_host_page_mask_;
+      uint32_t cur = page_state_[hp].load(std::memory_order_acquire);
+      for (;;) {
+        const uint8_t gpu_bits = UnpackGpuWritten(cur);
+        const uint8_t next_hash =
+            uint8_t(UnpackHashValid(cur) & uint8_t(~gpu_bits));
+        const uint8_t next_inv = mark_submission_invalidated
+                                     ? full_host_page_mask_
+                                     : UnpackInvalidated(cur);
+        const uint32_t next = PackState(0u, 0u, next_hash, next_inv);
+        if (page_state_[hp].compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+          break;
+        }
       }
     }
   }
@@ -226,7 +298,7 @@ class SubpageTracker {
   void InvalidateExactByteRangeOnUnprotectedHostPages(
       uint32_t start, uint32_t length, uint32_t hp_first, uint32_t hp_last,
       bool mark_submission_invalidated) {
-    if (!active_ || !length || start >= buffer_size_ ||
+    if (!active() || !length || start >= buffer_size_ ||
         hp_first >= host_page_count_) {
       return;
     }
@@ -235,17 +307,25 @@ class SubpageTracker {
     const uint32_t sp_last = (start + length - 1) >> kSubpageSizeLog2;
     hp_last = std::min(hp_last, host_page_count_ - 1);
     for (uint32_t hp = hp_first; hp <= hp_last; ++hp) {
-      const uint8_t gpu_bits = LoadGpuWrittenMask(hp);
       const uint8_t exact_bits =
           (hp >= (sp_first >> subpages_per_host_page_log2_) &&
            hp <= (sp_last >> subpages_per_host_page_log2_))
               ? SubpageMaskForHostPage(hp, sp_first, sp_last)
               : uint8_t(0);
-      StoreValidMask(hp, 0);
-      StoreGpuWrittenMask(hp, 0);
-      hash_valid_mask_[hp] &= uint8_t(~(gpu_bits | exact_bits));
-      if (mark_submission_invalidated) {
-        invalidated_in_submission_mask_[hp] = full_host_page_mask_;
+      uint32_t cur = page_state_[hp].load(std::memory_order_acquire);
+      for (;;) {
+        const uint8_t gpu_bits = UnpackGpuWritten(cur);
+        const uint8_t next_hash =
+            uint8_t(UnpackHashValid(cur) & uint8_t(~(gpu_bits | exact_bits)));
+        const uint8_t next_inv = mark_submission_invalidated
+                                     ? full_host_page_mask_
+                                     : UnpackInvalidated(cur);
+        const uint32_t next = PackState(0u, 0u, next_hash, next_inv);
+        if (page_state_[hp].compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+          break;
+        }
       }
     }
   }
@@ -254,16 +334,25 @@ class SubpageTracker {
   // bitmask of previously CPU-valid subpages that lost validity so callers can
   // fire watches even when `hp` was only partially valid.
   uint8_t SetHostPageValidFromGpuWritten(uint32_t hp) {
-    if (!active_ || hp >= host_page_count_) {
+    if (!active() || hp >= host_page_count_) {
       return 0;
     }
-    const uint8_t prev_valid = LoadValidMask(hp);
-    const uint8_t gpu_mask = LoadGpuWrittenMask(hp);
-    const uint8_t invalidated = uint8_t(prev_valid & uint8_t(~gpu_mask));
-    invalidated_in_submission_mask_[hp] |= invalidated;
-    StoreValidMask(hp, gpu_mask);
-    hash_valid_mask_[hp] &= uint8_t(~gpu_mask);
-    return invalidated;
+    uint32_t cur = page_state_[hp].load(std::memory_order_acquire);
+    for (;;) {
+      const uint8_t prev_valid = UnpackValid(cur);
+      const uint8_t gpu_mask = UnpackGpuWritten(cur);
+      const uint8_t invalidated = uint8_t(prev_valid & uint8_t(~gpu_mask));
+      const uint8_t next_hash =
+          uint8_t(UnpackHashValid(cur) & uint8_t(~gpu_mask));
+      const uint8_t next_inv = uint8_t(UnpackInvalidated(cur) | invalidated);
+      const uint32_t next =
+          PackState(gpu_mask, gpu_mask, next_hash, next_inv);
+      if (page_state_[hp].compare_exchange_weak(
+              cur, next, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        return invalidated;
+      }
+    }
   }
 
   // Verifies all currently valid 4 KB subpages of `hp` against their stored
@@ -274,14 +363,15 @@ class SubpageTracker {
   uint8_t VerifyAndInvalidateHostPageSubpages(uint32_t hp,
                                               bool mark_submission_invalidated,
                                               HashFn&& try_hash_subpage) {
-    if (!active_ || hp >= host_page_count_) {
+    if (!active() || hp >= host_page_count_) {
       return 0;
     }
-    const uint8_t valid_bits = LoadValidMask(hp);
+    const uint32_t state = page_state_[hp].load(std::memory_order_acquire);
+    const uint8_t valid_bits = UnpackValid(state);
     if (!valid_bits) {
       return 0;
     }
-    const uint8_t hash_bits = hash_valid_mask_[hp];
+    const uint8_t hash_bits = UnpackHashValid(state);
     const uint32_t page_sp_base = hp << subpages_per_host_page_log2_;
     uint8_t mismatched = 0;
     for (uint32_t local = 0; local < subpages_per_host_page_; ++local) {
@@ -291,9 +381,9 @@ class SubpageTracker {
       }
       const uint32_t sp = page_sp_base + local;
       uint64_t current_hash = 0;
-      const bool match = (hash_bits & bit) != 0 &&
-                         try_hash_subpage(sp, current_hash) &&
-                         current_hash == upload_hash_[sp];
+      const bool match =
+          (hash_bits & bit) != 0 && try_hash_subpage(sp, current_hash) &&
+          current_hash == upload_hash_[sp].load(std::memory_order_acquire);
       if (!match) {
         mismatched |= bit;
         InvalidateSubpage(sp, mark_submission_invalidated);
@@ -306,7 +396,7 @@ class SubpageTracker {
     if (!length) {
       return true;
     }
-    if (!active_ || start > buffer_size_ || (buffer_size_ - start) < length) {
+    if (!active() || start > buffer_size_ || (buffer_size_ - start) < length) {
       return false;
     }
     const uint32_t sp_first = start >> kSubpageSizeLog2;
@@ -315,7 +405,8 @@ class SubpageTracker {
     const uint32_t hp_last = sp_last >> subpages_per_host_page_log2_;
     for (uint32_t hp = hp_first; hp <= hp_last; ++hp) {
       const uint8_t req_mask = SubpageMaskForHostPage(hp, sp_first, sp_last);
-      if ((LoadValidMask(hp) & req_mask) != req_mask) {
+      const uint32_t state = page_state_[hp].load(std::memory_order_acquire);
+      if ((UnpackValid(state) & req_mask) != req_mask) {
         return false;
       }
     }
@@ -323,7 +414,7 @@ class SubpageTracker {
   }
 
   bool IsRangeGpuWritten(uint32_t start, uint32_t length) const {
-    if (!length || !active_ || start > buffer_size_ ||
+    if (!length || !active() || start > buffer_size_ ||
         (buffer_size_ - start) < length) {
       return false;
     }
@@ -333,9 +424,11 @@ class SubpageTracker {
     const uint32_t hp_last = sp_last >> subpages_per_host_page_log2_;
     for (uint32_t hp = hp_first; hp <= hp_last; ++hp) {
       const uint8_t req_mask = SubpageMaskForHostPage(hp, sp_first, sp_last);
-      const uint8_t valid_bits = LoadValidMask(hp);
-      const uint8_t gw_bits = LoadGpuWrittenMask(hp);
-      if ((valid_bits & gw_bits & req_mask) != req_mask) {
+      // Single atomic acquire load reads valid_mask and gpu_written_mask
+      // indivisibly, eliminating torn reads.
+      const uint32_t state = page_state_[hp].load(std::memory_order_acquire);
+      if ((UnpackValid(state) & UnpackGpuWritten(state) & req_mask) !=
+          req_mask) {
         return false;
       }
     }
@@ -346,7 +439,7 @@ class SubpageTracker {
       uint32_t start, uint32_t length,
       std::vector<std::pair<uint32_t, uint32_t>>& out_ranges) const {
     out_ranges.clear();
-    if (!active_ || !length || start >= buffer_size_) {
+    if (!active() || !length || start >= buffer_size_) {
       return;
     }
     length = std::min(length, buffer_size_ - start);
@@ -358,7 +451,9 @@ class SubpageTracker {
     uint32_t run_start = UINT32_MAX;
     for (uint32_t hp = hp_first; hp <= hp_last; ++hp) {
       const uint8_t req_mask = SubpageMaskForHostPage(hp, sp_first, sp_last);
-      const uint8_t dirty_mask = uint8_t(req_mask & ~LoadValidMask(hp));
+      const uint8_t valid_bits =
+          UnpackValid(page_state_[hp].load(std::memory_order_acquire));
+      const uint8_t dirty_mask = uint8_t(req_mask & uint8_t(~valid_bits));
       if (dirty_mask == 0) {
         if (run_start != UINT32_MAX) {
           const uint32_t run_end = hp << subpages_per_host_page_log2_;
@@ -399,7 +494,7 @@ class SubpageTracker {
       std::vector<uint32_t>& out_newly_full_host_pages) {
     out_upload_ranges.clear();
     out_newly_full_host_pages.clear();
-    if (!active_) {
+    if (!active()) {
       return;
     }
     uint32_t run_start = UINT32_MAX;
@@ -419,21 +514,33 @@ class SubpageTracker {
         const uint32_t local = sp & (subpages_per_host_page_ - 1);
         const uint8_t bit = uint8_t(uint32_t(1) << local);
         bool unchanged = false;
-        if ((hash_valid_mask_[hp] & bit) &&
-            !(LoadGpuWrittenMask(hp) & bit)) {
+        const uint32_t state = page_state_[hp].load(std::memory_order_acquire);
+        if ((UnpackHashValid(state) & bit) &&
+            !(UnpackGpuWritten(state) & bit)) {
           uint64_t current_hash = 0;
           if (try_hash_subpage(sp, current_hash) &&
-              current_hash == upload_hash_[sp]) {
+              current_hash ==
+                  upload_hash_[sp].load(std::memory_order_acquire)) {
             unchanged = true;
           }
         }
         if (unchanged) {
           flush_run();
-          const uint8_t cur_valid = LoadValidMask(hp);
-          const bool was_full = cur_valid == full_host_page_mask_;
-          const uint8_t next_valid = uint8_t(cur_valid | bit);
-          StoreValidMask(hp, next_valid);
-          if (!was_full && next_valid == full_host_page_mask_) {
+          uint32_t cur = page_state_[hp].load(std::memory_order_acquire);
+          bool became_full = false;
+          for (;;) {
+            const uint8_t cur_valid = UnpackValid(cur);
+            const uint8_t next_valid = uint8_t(cur_valid | bit);
+            const uint32_t next = (cur & ~UINT32_C(0xFF)) | uint32_t(next_valid);
+            if (page_state_[hp].compare_exchange_weak(
+                    cur, next, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+              became_full = (cur_valid != full_host_page_mask_) &&
+                            (next_valid == full_host_page_mask_);
+              break;
+            }
+          }
+          if (became_full) {
             out_newly_full_host_pages.push_back(hp);
           }
         } else {
@@ -456,7 +563,7 @@ class SubpageTracker {
   bool AnySubpageRangeInvalidatedSinceSubmissionOpen(
       const std::pair<uint32_t, uint32_t>* subpage_ranges,
       uint32_t count) const {
-    if (!active_) {
+    if (!active()) {
       return false;
     }
     for (uint32_t i = 0; i < count; ++i) {
@@ -470,7 +577,9 @@ class SubpageTracker {
           std::min(sp_last >> subpages_per_host_page_log2_, host_page_count_ - 1);
       for (uint32_t hp = hp_first; hp <= hp_last; ++hp) {
         const uint8_t mask = SubpageMaskForHostPage(hp, sp_first, sp_last);
-        if (invalidated_in_submission_mask_[hp] & mask) {
+        if (UnpackInvalidated(
+                page_state_[hp].load(std::memory_order_acquire)) &
+            mask) {
           return true;
         }
       }
@@ -479,24 +588,13 @@ class SubpageTracker {
   }
 
   uint64_t upload_hash(uint32_t subpage) const {
-    return subpage < subpage_count_ ? upload_hash_[subpage] : 0;
+    return (active() && subpage < subpage_count_)
+               ? upload_hash_[subpage].load(std::memory_order_acquire)
+               : 0u;
   }
 
  private:
-  uint8_t LoadValidMask(uint32_t host_page) const {
-    return __atomic_load_n(&valid_mask_[host_page], __ATOMIC_ACQUIRE);
-  }
-  void StoreValidMask(uint32_t host_page, uint8_t value) {
-    __atomic_store_n(&valid_mask_[host_page], value, __ATOMIC_RELEASE);
-  }
-  uint8_t LoadGpuWrittenMask(uint32_t host_page) const {
-    return __atomic_load_n(&gpu_written_mask_[host_page], __ATOMIC_ACQUIRE);
-  }
-  void StoreGpuWrittenMask(uint32_t host_page, uint8_t value) {
-    __atomic_store_n(&gpu_written_mask_[host_page], value, __ATOMIC_RELEASE);
-  }
-
-  bool active_ = false;
+  std::atomic<bool> active_{false};
   uint32_t buffer_size_ = 0;
   uint32_t host_page_size_log2_ = 0;
   uint32_t subpages_per_host_page_log2_ = 0;
@@ -505,11 +603,8 @@ class SubpageTracker {
   uint32_t host_page_count_ = 0;
   uint32_t subpage_count_ = 0;
 
-  std::vector<uint8_t> valid_mask_;
-  std::vector<uint8_t> gpu_written_mask_;
-  std::vector<uint8_t> hash_valid_mask_;
-  std::vector<uint8_t> invalidated_in_submission_mask_;
-  std::vector<uint64_t> upload_hash_;
+  std::unique_ptr<std::atomic<uint32_t>[]> page_state_;
+  std::unique_ptr<std::atomic<uint64_t>[]> upload_hash_;
 };
 
 }  // namespace gpu
@@ -627,6 +722,7 @@ class SharedMemory {
   // on sub-page tails, and sticky across GPU writes so it cannot order one
   // resolve against another.
   bool IsRangeGpuWritten(uint32_t start, uint32_t length) const;
+  bool IsAnyPageGpuWritten(uint32_t start, uint32_t length) const;
 
   void TryFindUploadRange(const uint32_t& block_first,
                           const uint32_t& block_last,

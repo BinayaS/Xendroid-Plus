@@ -61,6 +61,31 @@ def compute_ssim_numpy(ref_rgb: Any, test_rgb: Any) -> float:
     return float(sum(scores) / len(scores)) if scores else 1.0
 
 
+def compute_crop_region(
+    width: int,
+    height: int,
+    *,
+    y_crop_top: float = 0.10,
+    y_crop_bottom: float = 0.08,
+    x_crop_left: float = 0.0,
+    x_crop_right: float = 0.0,
+    crop_box: tuple[float, float, float, float] | None = None,
+) -> tuple[int, int, int, int]:
+    """Return pixel box (left, top, right, bottom) excluding top/bottom HUD/status bars."""
+    if crop_box is not None:
+        fx0, fy0, fx1, fy1 = crop_box
+    else:
+        fx0 = max(0.0, min(0.45, x_crop_left))
+        fx1 = max(fx0 + 0.1, min(1.0, 1.0 - max(0.0, x_crop_right)))
+        fy0 = max(0.0, min(0.45, y_crop_top))
+        fy1 = max(fy0 + 0.1, min(1.0, 1.0 - max(0.0, y_crop_bottom)))
+    left = max(0, min(width - 1, int(round(width * fx0))))
+    top = max(0, min(height - 1, int(round(height * fy0))))
+    right = max(left + 1, min(width, int(round(width * fx1))))
+    bottom = max(top + 1, min(height, int(round(height * fy1))))
+    return (left, top, right, bottom)
+
+
 def compare_images(
     reference_path: pathlib.Path,
     test_path: pathlib.Path,
@@ -69,8 +94,11 @@ def compare_images(
     metric: str = "flip",
     flip_threshold: float = 0.05,
     ssim_threshold: float = 0.985,
+    y_crop_top: float = 0.10,
+    y_crop_bottom: float = 0.08,
+    crop_box: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
-    """Compare two images using NVIDIA FLIP (if available), SSIM, dHash, and max delta."""
+    """Compare two images using NVIDIA FLIP (if available), SSIM, crop_ssim, dHash, and max delta."""
     from PIL import Image, ImageChops
 
     ref_img = Image.open(reference_path).convert("RGB")
@@ -89,10 +117,19 @@ def compare_images(
     max_channel_delta = max(hi for _, hi in extrema)
 
     ssim_score: float | None = None
+    crop_ssim_score: float | None = None
     flip_mean: float | None = None
     flip_max: float | None = None
     rmse: float | None = None
     flip_available = False
+
+    box = compute_crop_region(
+        ref_img.size[0],
+        ref_img.size[1],
+        y_crop_top=y_crop_top,
+        y_crop_bottom=y_crop_bottom,
+        crop_box=crop_box,
+    )
 
     try:
         import numpy as np
@@ -101,6 +138,8 @@ def compare_images(
         test_arr = np.asarray(test_img, dtype=np.float32) / 255.0
         rmse = float(np.sqrt(np.mean((ref_arr - test_arr) ** 2)))
         ssim_score = compute_ssim_numpy(ref_arr, test_arr)
+        l, t, r, b = box
+        crop_ssim_score = compute_ssim_numpy(ref_arr[t:b, l:r], test_arr[t:b, l:r])
 
         try:
             import flip_evaluator
@@ -132,6 +171,12 @@ def compare_images(
         passed = exact_match
     elif metric == "ssim":
         passed = (ssim_score >= ssim_threshold) if ssim_score is not None else exact_match
+    elif metric == "crop_ssim":
+        passed = (
+            (crop_ssim_score >= ssim_threshold)
+            if crop_ssim_score is not None
+            else exact_match
+        )
     else:  # "flip" (fallback to ssim if flip_evaluator missing)
         if flip_available and flip_mean is not None:
             passed = flip_mean <= flip_threshold
@@ -145,12 +190,14 @@ def compare_images(
         "test": str(test_path),
         "diff_image": str(diff_out_path) if diff_out_path else None,
         "resolution": list(ref_img.size),
+        "crop_box_px": list(box),
         "resized_to_match": resized,
         "exact_match": exact_match,
         "max_channel_delta": int(max_channel_delta),
         "dhash_distance": int(dhash_dist),
         "rmse": rmse,
         "ssim": ssim_score,
+        "crop_ssim": crop_ssim_score,
         "flip_available": flip_available,
         "flip_mean": flip_mean,
         "flip_max": flip_max,
@@ -235,6 +282,10 @@ def compare_directories(
                 else None
             ),
             "min_ssim": min((x["ssim"] for x in items if x["ssim"] is not None), default=None),
+            "min_crop_ssim": min(
+                (x["crop_ssim"] for x in items if x.get("crop_ssim") is not None),
+                default=None,
+            ),
         },
         "items": items,
         "missing_references": missing_refs,

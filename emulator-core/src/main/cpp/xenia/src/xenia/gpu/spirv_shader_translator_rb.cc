@@ -15,6 +15,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/math.h"
 #include "xenia/gpu/draw_util.h"
+#include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/render_target_cache.h"
 #include "xenia/gpu/spirv_compatibility.h"
 
@@ -1269,6 +1270,31 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
         if_rt_write_mask_not_empty.makeEndIf();
         if_fsi_color_written.makeEndIf();
       } else {
+        // 7e3 render targets on the host are 16-bit float, which keeps infinity
+        // and NaN that the Xenos 7e3 export clamps away (Kiwi360 BSD).
+        if (cvars::vulkan_clamp_7e3_render_targets) {
+          spv::Id is_7e3 = builder_->createBinOp(
+              spv::OpINotEqual, type_bool_,
+              builder_->createBinOp(
+                  spv::OpBitwiseAnd, type_uint_, main_system_constant_flags_,
+                  builder_->makeUintConstant(kSysFlag_ClampColor0To7e3
+                                             << color_target_index)),
+              const_uint_0_);
+          SpirvBuilder::IfBuilder if_7e3(
+              is_7e3, spv::SelectionControlDontFlattenMask, *builder_);
+          id_vector_temp_.clear();
+          spv::Id max_7e3 = builder_->makeFloatConstant(31.875f);
+          id_vector_temp_.push_back(max_7e3);
+          id_vector_temp_.push_back(max_7e3);
+          id_vector_temp_.push_back(max_7e3);
+          id_vector_temp_.push_back(const_float_1_);
+          spv::Id color_7e3 = builder_->createTriBuiltinCall(
+              type_float4_, ext_inst_glsl_std_450_, GLSLstd450NClamp, color,
+              const_float4_0_,
+              builder_->makeCompositeConstant(type_float4_, id_vector_temp_));
+          if_7e3.makeEndIf();
+          color = if_7e3.createMergePhi(color_7e3, color);
+        }
         // Convert to gamma space - this is incorrect, since it must be done
         // after blending on the Xbox 360, but this is just one of many blending
         // issues in the host render target path.
@@ -1538,6 +1564,12 @@ void SpirvShaderTranslator::CompleteFragmentShader_DSV_DepthTo24Bit() {
   bool apply_polygon_offset =
       DSV_IsApplyingPolygonOffset() && !shader_writes_depth;
   assert_true(shader_writes_depth || is_float24 || apply_polygon_offset);
+
+  if (input_sample_id_ != spv::NoResult) {
+    // Statically reference BuiltIn::SampleId in main() so Vulkan §15.2 sample
+    // shading activation is guaranteed even under VK_EXT_shader_object.
+    builder_->createLoad(input_sample_id_, spv::NoPrecision);
+  }
 
   // Source depth from guest oDepth, or from raster depth for float24 conversion
   // and the host RT decal path.

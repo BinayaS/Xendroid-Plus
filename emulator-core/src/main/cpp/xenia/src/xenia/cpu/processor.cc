@@ -863,18 +863,24 @@ void Processor::OnModuleReadsVscr() {
 }
 
 void Processor::EnableDynamicCode() {
-  bool need_vscr_invalidation = false;
+  bool need_invalidation = false;
   {
     auto global_lock = global_critical_region_.Acquire();
     if (!dynamic_code_module_) {
       dynamic_code_module_ = std::make_unique<DynamicCodeModule>(this);
     }
-    dynamic_code_enabled_.store(true, std::memory_order_release);
-    need_vscr_invalidation =
-        !vscr_sat_observable_.load(std::memory_order_acquire);
+    const bool was_dynamic_code_enabled =
+        dynamic_code_enabled_.exchange(true, std::memory_order_acq_rel);
+    const bool was_vscr_observable =
+        vscr_sat_observable_.load(std::memory_order_acquire);
     vscr_sat_observable_.store(true, std::memory_order_release);
+    // Invalidate pre-compiled guest functions (e.g. tail-only A64 functions
+    // compiled with uses_stackpoints_=false) on dynamic_code_enabled_:
+    // false -> true regardless of whether vscr_sat_observable_ was already
+    // true (P2-2).
+    need_invalidation = !was_dynamic_code_enabled || !was_vscr_observable;
   }
-  if (need_vscr_invalidation) {
+  if (need_invalidation) {
     InvalidateCompiledFunctionsForVscr();
   }
 }
@@ -1064,28 +1070,70 @@ uint64_t Processor::Execute(ThreadState* thread_state, uint32_t address,
 
 bool Processor::Save(ByteStream* stream) {
   stream->Write(kProcessorSaveSignature);
+  if (backend_ && !backend_->Save(stream)) {
+    return false;
+  }
   return true;
 }
 
 bool Processor::Restore(ByteStream* stream) {
-  if (stream->Read<uint32_t>() != kProcessorSaveSignature) {
+  if (stream->Read<uint32_t>() != kProcessorSaveSignature ||
+      stream->has_error()) {
     XELOGE("Processor::Restore - Invalid magic value!");
     return false;
   }
+  if (backend_ && !backend_->Restore(stream)) {
+    XELOGE("Processor::Restore - Backend restore failed!");
+    return false;
+  }
 
-  // Clear cached thread data for zombie threads.
-  std::vector<uint32_t> to_delete;
-  for (auto& it : thread_debug_infos_) {
-    if (it.second->state == ThreadDebugInfo::State::kZombie) {
-      it.second->thread_handle = 0;
-      to_delete.push_back(it.first);
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    // Invalidate any compiled dynamic-code functions before Memory::Restore
+    // overwrites guest RAM so stale JIT code, indirection slots, and patched
+    // direct-call / PIC sites targeting or owned by dynamic code are never
+    // executed post-restore. Runs in O(|dynamic_code_pieces_|) and leaves
+    // static XEX PIC sites warm when dynamic code is not in use.
+    if (dynamic_code_enabled_.load(std::memory_order_acquire) ||
+        !dynamic_code_pieces_.empty()) {
+      code_sweep_count_.fetch_add(1, std::memory_order_seq_cst);
+      std::vector<uint32_t> dynamic_addrs;
+      dynamic_addrs.reserve(dynamic_code_pieces_.size());
+      for (const auto& kv : dynamic_code_pieces_) {
+        dynamic_addrs.push_back(kv.second.function_address);
+      }
+      dynamic_code_pieces_.clear();
+      swept_code_ranges_.clear();
+      std::sort(dynamic_addrs.begin(), dynamic_addrs.end());
+      dynamic_addrs.erase(std::unique(dynamic_addrs.begin(),
+                                      dynamic_addrs.end()),
+                          dynamic_addrs.end());
+      for (uint32_t addr : dynamic_addrs) {
+        for (Function* function : entry_table_.DeleteRange(addr, addr)) {
+          if (function && function->module()) {
+            function->module()->ForgetSymbol(function->address());
+          }
+        }
+        if (backend_) {
+          backend_->InvalidateDynamicCalls(addr, addr);
+        }
+      }
+    }
+
+    // Clear cached thread data for zombie threads.
+    std::vector<uint32_t> to_delete;
+    for (auto& it : thread_debug_infos_) {
+      if (it.second->state == ThreadDebugInfo::State::kZombie) {
+        it.second->thread_handle = 0;
+        to_delete.push_back(it.first);
+      }
+    }
+    for (uint32_t thread_id : to_delete) {
+      thread_debug_infos_.erase(thread_id);
     }
   }
-  for (uint32_t thread_id : to_delete) {
-    thread_debug_infos_.erase(thread_id);
-  }
 
-  return true;
+  return stream->ok();
 }
 
 uint8_t* Processor::AllocateFunctionTraceData(size_t size) {
@@ -1746,7 +1794,20 @@ uint32_t Processor::StepToGuestSafePoint(uint32_t thread_id, bool ignore_host) {
     return 0;
   }
   auto thread_info = QueryThreadDebugInfo(thread_id);
+  if (!thread_info || !thread_info->thread) {
+    return 0;
+  }
   auto thread = thread_info->thread;
+  if (!thread->thread()) {
+    // Cooperative fiber threads have no underlying OS Thread*;
+    // GuestScheduler::Pause() already parked them at a safepoint or yield.
+    auto* ctx =
+        thread->thread_state() ? thread->thread_state()->context() : nullptr;
+    if (!ctx) {
+      return 0;
+    }
+    return ctx->last_safepoint_pc ? ctx->last_safepoint_pc : uint32_t(ctx->lr);
+  }
 
   // Now the fun part begins: Registers are only guaranteed to be synchronized
   // with the PPC context at a basic block boundary. Unfortunately, we most

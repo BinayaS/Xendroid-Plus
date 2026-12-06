@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -266,11 +265,9 @@ bool LoopContextPromotionPass::Run(HIRBuilder* builder) {
     }
 
     std::unordered_set<Block*> in_loop_blocks;
-    std::unordered_map<Block*, size_t> block_to_span_idx;
     for (size_t i = 0; i < plan.blocks.size(); ++i) {
       Block* b = orig_blocks[plan.blocks[i]];
       in_loop_blocks.insert(b);
-      block_to_span_idx[b] = i;
       Instr* end_instr =
           (plan.loop_end_instr_index[i] < instr_ptrs[plan.blocks[i]].size())
               ? instr_ptrs[plan.blocks[i]][plan.loop_end_instr_index[i]]
@@ -279,71 +276,17 @@ bool LoopContextPromotionPass::Run(HIRBuilder* builder) {
     }
 
     // Fault-exact dirty tracking across [1..4] blocks of L when memory ops exist.
+    // Uses exact per-branch-point EBB propagation (so a mid-block branch taken
+    // before a later OPCODE_FLAG_MEMORY still propagates its dirty mask to the
+    // branch target instead of losing it to the block-end flush).
     const bool fault_exact =
         plan.has_memory_ops && !opts.defer_stores_across_memory &&
         written_mask != 0;
     const size_t kL = region.block_spans.size();
-    std::vector<uint32_t> dirty_in(kL, 0);
-
-    if (fault_exact) {
-      std::vector<std::vector<size_t>> internal_succs(kL);
-      for (size_t u = 0; u < kL; ++u) {
-        Block* b = region.block_spans[u].block;
-        Instr* end_i = region.block_spans[u].loop_end_instr;
-        bool ended_uncond = false;
-        for (Instr* ins = b->instr_head; ins && end_i; ins = ins->next) {
-          if (const Label* tgt = ins->BranchLabel()) {
-            auto it = block_to_span_idx.find(tgt->block);
-            if (it != block_to_span_idx.end()) {
-              internal_succs[u].push_back(it->second);
-            }
-          }
-          if (IsUnconditionalJumpInstr(ins)) {
-            ended_uncond = true;
-          }
-          if (ins == end_i) {
-            break;
-          }
-        }
-        if (!ended_uncond && end_i == b->instr_tail && b->next) {
-          auto it = block_to_span_idx.find(b->next);
-          if (it != block_to_span_idx.end()) {
-            internal_succs[u].push_back(it->second);
-          }
-        }
-      }
-
-      bool changed = true;
-      while (changed) {
-        changed = false;
-        for (size_t u = 0; u < kL; ++u) {
-          uint32_t d = dirty_in[u];
-          Block* b = region.block_spans[u].block;
-          Instr* end_i = region.block_spans[u].loop_end_instr;
-          for (Instr* ins = b->instr_head; ins && end_i; ins = ins->next) {
-            if (ins->GetOpcodeNum() == OPCODE_STORE_CONTEXT) {
-              const int s = FindPromotedSlotIndex(
-                  region.slots, static_cast<uint32_t>(ins->src1.offset),
-                  static_cast<uint32_t>(GetTypeSize(ins->src2.value->type)));
-              if (s >= 0) {
-                d |= (1u << s);
-              }
-            } else if (ins->opcode->flags & OPCODE_FLAG_MEMORY) {
-              d = 0;
-            }
-            if (ins == end_i) {
-              break;
-            }
-          }
-          for (size_t v : internal_succs[u]) {
-            if ((dirty_in[v] | d) != dirty_in[v]) {
-              dirty_in[v] |= d;
-              changed = true;
-            }
-          }
-        }
-      }
-    }
+    const std::vector<uint32_t> dirty_in =
+        fault_exact
+            ? cross_block::ComputeLoopFaultExactDirtyIn(loop_blocks, plan)
+            : std::vector<uint32_t>(kL, 0);
 
     // 1. Preheader / entry setup.
     Label* header_lbl = region.header->label_head;
@@ -421,6 +364,7 @@ bool LoopContextPromotionPass::Run(HIRBuilder* builder) {
         continue;
       }
       uint32_t d = fault_exact ? dirty_in[u] : written_mask;
+      bool ended_uncond = false;
       for (Instr* ins = b->instr_head; ins; ins = ins->next) {
         const Opcode num = ins->GetOpcodeNum();
         if (fault_exact) {
@@ -457,16 +401,20 @@ bool LoopContextPromotionPass::Run(HIRBuilder* builder) {
           }
         }
 
+        if (IsUnconditionalJumpInstr(ins)) {
+          ended_uncond = true;
+          break;
+        }
         if (ins == end_i) {
           break;
         }
       }
 
-      if (d != 0) {
+      if (!ended_uncond && d != 0) {
         if (end_i->next != nullptr) {
           // Extended block fall-through to post-loop code in the same block.
           region.exit_points.push_back({nullptr, end_i, d});
-        } else if (end_i == b->instr_tail && !IsUnconditionalJumpInstr(end_i) &&
+        } else if (end_i == b->instr_tail &&
                    (!b->next || !in_loop_blocks.count(b->next))) {
           // Direct fall-through out of the loop (either to b->next or epilog).
           region.exit_points.push_back({nullptr, end_i, d});

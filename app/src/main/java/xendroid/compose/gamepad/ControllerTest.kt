@@ -29,6 +29,7 @@ data class TestedDevice(
     /** Buttons pressed at least once during this test: the checklist. */
     val seen: Set<String> = emptySet(),
     val axes: PadAxes = PadAxes(),
+    val systemFallbackAvailable: Boolean = false,
 )
 
 /**

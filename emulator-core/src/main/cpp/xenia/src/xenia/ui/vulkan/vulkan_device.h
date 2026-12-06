@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -104,6 +105,9 @@ class VulkanDevice {
     char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
     // Names the driver build a VkPipelineCache blob belongs to.
     uint8_t pipelineCacheUUID[VK_UUID_SIZE] = {};
+    // Vulkan 1.1 VkPhysicalDeviceIDProperties UUIDs (external memory matching).
+    uint8_t deviceUUID[VK_UUID_SIZE] = {};
+    uint8_t driverUUID[VK_UUID_SIZE] = {};
 
     uint32_t maxImageDimension2D = 4096;
     uint32_t maxImageDimension3D = 256;
@@ -223,6 +227,7 @@ class VulkanDevice {
     uint32_t maliDriverMajor = 0;
     uint32_t maliDriverMinor = 0;
     bool isPanvk = false;
+    bool isPanvkV9OrNewer = false;
     bool isMalisx2 = false;
     bool isArmsx2Turnip = false;
 
@@ -352,6 +357,24 @@ class VulkanDevice {
     // VK_KHR_push_descriptor (#81, promoted to 1.4)
     uint32_t maxPushDescriptors = 0;
 
+    // VK_EXT_descriptor_buffer (#317, opt-in Turnip + PanVK v9+)
+    bool descriptorBuffer = false;
+    VkDeviceSize descriptorBufferOffsetAlignment = 0;
+    uint32_t maxDescriptorBufferBindings = 0;
+    uint32_t maxResourceDescriptorBufferBindings = 0;
+    uint32_t maxSamplerDescriptorBufferBindings = 0;
+    size_t uniformBufferDescriptorSize = 0;
+    size_t robustUniformBufferDescriptorSize = 0;
+    size_t storageBufferDescriptorSize = 0;
+    size_t robustStorageBufferDescriptorSize = 0;
+    size_t sampledImageDescriptorSize = 0;
+    size_t samplerDescriptorSize = 0;
+    VkDeviceSize maxResourceDescriptorBufferRange = 0;
+    VkDeviceSize maxSamplerDescriptorBufferRange = 0;
+    VkDeviceSize samplerDescriptorBufferAddressSpaceSize = 0;
+    VkDeviceSize resourceDescriptorBufferAddressSpaceSize = 0;
+    VkDeviceSize descriptorBufferAddressSpaceSize = 0;
+
     // Arm Mali driver version (r<M>p<N>) & errata flags (SDEN-3735689)
     int32_t maliDriverMajorR = 0;
     int32_t maliDriverMinorP = 0;
@@ -435,6 +458,10 @@ class VulkanDevice {
     bool ext_EXT_graphics_pipeline_library = false;
     // VK_KHR_push_descriptor (#81, promoted to 1.4)
     bool ext_KHR_push_descriptor = false;
+    // VK_EXT_descriptor_buffer (#317, opt-in Turnip + PanVK v9+)
+    bool ext_EXT_descriptor_buffer = false;
+    // VK_KHR_external_memory_fd (#75, POSIX/Android OPAQUE_FD memory sharing)
+    bool ext_KHR_external_memory_fd = false;
 #if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
     // ZeroFG independent Android presenter support. These are enabled only
     // when a ZeroFG session requests them and remain optional capability gates.
@@ -565,6 +592,10 @@ class VulkanDevice {
 #include "xenia/ui/vulkan/functions/device_ext_extended_dynamic_state3.inc"
     // VK_KHR_push_descriptor (#81, optional, non-fatal).
 #include "xenia/ui/vulkan/functions/device_khr_push_descriptor.inc"
+    // VK_EXT_descriptor_buffer (#317, optional, non-fatal).
+#include "xenia/ui/vulkan/functions/device_ext_descriptor_buffer.inc"
+    // VK_KHR_external_memory_fd (#75, optional, non-fatal).
+#include "xenia/ui/vulkan/functions/device_khr_external_memory_fd.inc"
 #undef XE_UI_VULKAN_FUNCTION
     // Stage 0 optional extension entry points (loaded by VulkanDevice when enabled).
     PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress = nullptr;
@@ -805,6 +836,10 @@ class VulkanDevice {
   // Set when LogFaultInfo() has already logged - prevents repeat logging from
   // multiple device-loss observers.
   std::atomic_flag fault_info_logged_ = ATOMIC_FLAG_INIT;
+  // One-shot SELinux-safe GPU busy sysfs node discovery cache (Android).
+  mutable std::once_flag gpu_busy_probe_once_;
+  mutable std::string gpu_busy_cached_path_;
+  mutable bool gpu_busy_probe_exhausted_ = false;
 };
 
 }  // namespace vulkan

@@ -25,6 +25,7 @@ class EmulatorSession {
     // quit could let a restore race the guest's final storage writes.
     @Volatile private var contentLease: xendroid.compose.archive.ContentLease? = null
 
+    @Volatile
     var booted: Boolean = false
         private set
 
@@ -286,5 +287,68 @@ fun fpsLimit(): Int {
     /** Before boot: the guest can ask at any point after. */
     fun discSetKnown(labels: List<String>, paths: List<String>) {
         core.disc_set_known(labels.toTypedArray(), paths.toTypedArray())
+    }
+
+    // ---- XSAV v3 save states (blocking I/O & checkpoint pause/restore: MUST run off the main thread, e.g. Dispatchers.IO) ----
+
+    /** Queries whether the active guest session can save or restore a save state (e.g. 1x scale guard). */
+    fun canSaveState(): XsavStatus =
+        if (!booted) XsavStatus.NOT_READY else XsavStatus.fromCode(core.xsav_can_save_state())
+
+    /** Atomically saves the active guest state to [path]. Call off the main thread (Dispatchers.IO). */
+    fun saveState(path: String): XsavStatus {
+        if (!booted) return XsavStatus.NOT_READY
+        if (path.isBlank()) return XsavStatus.INVALID_PATH
+        return XsavStatus.fromCode(core.xsav_save_file(path))
+    }
+
+    /** Restores guest state from [path], capturing an in-memory undo snapshot first. Call off the main thread (Dispatchers.IO). */
+    fun restoreState(path: String): XsavStatus {
+        if (!booted) return XsavStatus.NOT_READY
+        if (path.isBlank()) return XsavStatus.INVALID_PATH
+        return XsavStatus.fromCode(core.xsav_restore_file(path))
+    }
+
+    /** Reverts the last save-state restore if an undo snapshot is available. Call off the main thread (Dispatchers.IO). */
+    fun undoRestore(): XsavStatus =
+        if (!booted) XsavStatus.NOT_READY else XsavStatus.fromCode(core.xsav_undo_restore())
+
+    /** True when an in-memory undo snapshot is available for [undoRestore]. */
+    fun hasUndoState(): Boolean =
+        booted && core.xsav_has_undo()
+
+    /**
+     * Header-only 128-byte XSAV v3 metadata probe; works before [bootOnce] (requires only
+     * `EmulatorRuntime.ensureLoaded()`). Call off the main thread (Dispatchers.IO).
+     */
+    fun readSaveMetadata(path: String): Emulator.XsavInfo? {
+        if (path.isBlank()) return null
+        return EmulatorRuntime.emulator?.xsav_read_metadata(path)
+    }
+
+    /** Convenience boolean aliases preserved for callers that only check success/failure. */
+    fun saveStateToFile(path: String): Boolean = saveState(path).isOk
+    fun restoreStateFromFile(path: String): Boolean = restoreState(path).isOk
+    fun undoLastStateRestore(): Boolean = undoRestore().isOk
+    fun readSaveStateMetadata(path: String): Emulator.XsavInfo? = readSaveMetadata(path)
+}
+
+/** Structured XSAV v3 operation result mirroring native `xe::Emulator::XsavOpStatus` (`0..8`). */
+enum class XsavStatus(val code: Int) {
+    OK(Emulator.XSAV_OK),
+    NOT_READY(Emulator.XSAV_NOT_READY),
+    INVALID_PATH(Emulator.XSAV_INVALID_PATH),
+    UNSUPPORTED_RESOLUTION_SCALE(Emulator.XSAV_UNSUPPORTED_RESOLUTION_SCALE),
+    TITLE_MISMATCH(Emulator.XSAV_TITLE_MISMATCH),
+    CORRUPT_OR_TRUNCATED(Emulator.XSAV_CORRUPT_OR_TRUNCATED),
+    UNRELOCATABLE_COLD_START(Emulator.XSAV_UNRELOCATABLE_COLD_START),
+    AUDIO_PAUSE_TIMEOUT(Emulator.XSAV_AUDIO_PAUSE_TIMEOUT),
+    IO_OR_INTERNAL_ERROR(Emulator.XSAV_IO_OR_INTERNAL_ERROR);
+
+    val isOk: Boolean get() = this == OK
+
+    companion object {
+        fun fromCode(code: Int): XsavStatus =
+            entries.firstOrNull { it.code == code } ?: IO_OR_INTERNAL_ERROR
     }
 }

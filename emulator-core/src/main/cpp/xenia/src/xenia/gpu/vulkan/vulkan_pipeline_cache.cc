@@ -31,6 +31,7 @@
 #include "xenia/memory.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/pipeline_util.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/registers.h"
@@ -382,6 +383,8 @@ void LogPipelineStatistics(const ui::vulkan::VulkanDevice& vulkan_device,
 }  // namespace
 
 struct VulkanPipelineCache::ShaderLoadWatchCacheState {
+  explicit ShaderLoadWatchCacheState(SharedPageWatchRefcount* shared_watch_refs)
+      : cache(shared_watch_refs) {}
   draw_cuts::ShaderLoadWatchCache<VulkanShader> cache;
   void* invalidation_callback_handle = nullptr;
 };
@@ -893,7 +896,8 @@ VulkanShader* VulkanPipelineCache::LoadShaderFromGuestAddress(
     return LoadShader(shader_type, host_address, dword_count);
   }
   if (!shader_load_watch_cache_) {
-    shader_load_watch_cache_ = std::make_unique<ShaderLoadWatchCacheState>();
+    shader_load_watch_cache_ = std::make_unique<ShaderLoadWatchCacheState>(
+        command_processor_.shared_page_watch_refcount());
     shader_load_watch_cache_->invalidation_callback_handle =
         mem->RegisterPhysicalMemoryInvalidationCallback(
             ShaderWatchInvalidationThunk, this);
@@ -921,9 +925,13 @@ VulkanShader* VulkanPipelineCache::LoadShaderFromGuestAddress(
                                              snapshot.byte_length, true, false);
   }
   VulkanShader* shader = LoadShader(shader_type, host_address, dword_count);
-  if (can_watch && shader) {
-    watch_cache.CommitIfUnchanged(type_u32, guest_physical_address, dword_count,
-                                  snapshot, shader);
+  if (can_watch) {
+    if (shader) {
+      watch_cache.CommitIfUnchanged(type_u32, guest_physical_address,
+                                    dword_count, snapshot, shader);
+    } else {
+      watch_cache.AbortArm(snapshot);
+    }
   }
   return shader;
 }
@@ -1086,7 +1094,8 @@ bool VulkanPipelineCache::ConfigurePipeline(
     reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask,
     VulkanRenderTargetCache::RenderPassKey render_pass_key,
-    bool use_interpreter, VulkanPipelineCache::Pipeline** pipeline_out) {
+    bool use_interpreter, VulkanPipelineCache::Pipeline** pipeline_out,
+    bool rasterizer_discard) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -1095,7 +1104,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
   if (!GetCurrentStateDescription(
           vertex_shader, pixel_shader, primitive_processing_result,
           normalized_depth_control, normalized_color_mask, render_pass_key,
-          description)) {
+          description, rasterizer_discard)) {
     return false;
   }
   // Device feature requirements (triangle fans, depth clamp, polygon mode, ...)
@@ -1919,7 +1928,8 @@ VkPipeline VulkanPipelineCache::ResolvePipelineForReplay(
 bool VulkanPipelineCache::CanUseShaderObjects(
     const PrimitiveProcessor::ProcessingResult& primitive_processing_result)
     const {
-  if (!cvars::vulkan_shader_object) {
+  if (!cvars::vulkan_shader_object ||
+      command_processor_.use_descriptor_buffer()) {
     return false;
   }
   const ui::vulkan::VulkanDevice* const vulkan_device =
@@ -2053,7 +2063,7 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
     reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask,
     VulkanRenderTargetCache::RenderPassKey render_pass_key,
-    ShaderObjectDrawConfig& config_out) {
+    ShaderObjectDrawConfig& config_out, bool rasterizer_discard) {
   if (!CanUseShaderObjects(primitive_processing_result)) {
     return false;
   }
@@ -2065,7 +2075,7 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
   if (!GetCurrentStateDescription(
           vertex_shader, pixel_shader, primitive_processing_result,
           normalized_depth_control, normalized_color_mask, render_pass_key,
-          description)) {
+          description, rasterizer_discard)) {
     return false;
   }
   if (!ArePipelineRequirementsMet(description)) {
@@ -2194,6 +2204,8 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
   config_out.depth_bias_enable =
       (description.render_pass_key.depth_and_color_used & 0b1) ? VK_TRUE
                                                                : VK_FALSE;
+  config_out.rasterizer_discard_enable =
+      description.rasterizer_discard ? VK_TRUE : VK_FALSE;
   return true;
 }
 
@@ -2506,8 +2518,9 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
     reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask,
     VulkanRenderTargetCache::RenderPassKey render_pass_key,
-    PipelineDescription& description_out) const {
+    PipelineDescription& description_out, bool rasterizer_discard) const {
   description_out.Reset();
+  description_out.rasterizer_discard = rasterizer_discard ? 1u : 0u;
 
   const ui::vulkan::VulkanDevice::Properties& device_properties =
       command_processor_.GetVulkanDevice()->properties();
@@ -3549,6 +3562,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
   rasterization_state.depthClampEnable =
       description.depth_clamp_enable ? VK_TRUE : VK_FALSE;
+  rasterization_state.rasterizerDiscardEnable =
+      description.rasterizer_discard ? VK_TRUE : VK_FALSE;
   if (!vulkan_device->properties().fillModeNonSolid) {
     rasterization_state.polygonMode = VK_POLYGON_MODE_FILL;
   } else {
@@ -3621,6 +3636,40 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       (description.alpha_to_coverage && cvars::host_alpha_to_coverage)
           ? VK_TRUE
           : VK_FALSE;
+  {
+    using DSM = SpirvShaderTranslator::Modification::DepthStencilMode;
+    bool ps_writes_f24 = false;
+    bool draw_samples_as_pixels = false;
+    bool ps_writes_depth = false;
+    if (creation_arguments.pixel_shader) {
+      SpirvShaderTranslator::Modification ps_mod(
+          description.pixel_shader_modification);
+      const DSM dsm = ps_mod.pixel.depth_stencil_mode;
+      ps_writes_f24 = dsm == DSM::kFloat24Truncating ||
+                      dsm == DSM::kFloat24TruncatingPolygonOffset ||
+                      dsm == DSM::kFloat24Rounding ||
+                      dsm == DSM::kFloat24RoundingPolygonOffset;
+      draw_samples_as_pixels =
+          !render_target_cache_.IsDrawResolutionScaled() &&
+          ps_mod.pixel.resolution_scale_native;
+      ps_writes_depth =
+          creation_arguments.pixel_shader->shader().writes_depth();
+    }
+    const bool is_float24_substitute_fs =
+        shader_stage_fragment.module == float24_truncate_fragment_shader_ ||
+        shader_stage_fragment.module == float24_round_fragment_shader_;
+    if (wave7_spirv::ShouldEnableSampleRateShading(
+            edram_fragment_shader_interlock,
+            host_msaa_samples != xenos::MsaaSamples::k1X,
+            vulkan_device->properties().sampleRateShading,
+            fragment_shader_override != VK_NULL_HANDLE,
+            creation_arguments.pixel_shader != nullptr, ps_writes_f24,
+            draw_samples_as_pixels, ps_writes_depth,
+            is_float24_substitute_fs)) {
+      multisample_state.sampleShadingEnable = VK_TRUE;
+      multisample_state.minSampleShading = 1.0f;
+    }
+  }
 
   VkPipelineDepthStencilStateCreateInfo depth_stencil_state = {};
   depth_stencil_state.sType =
@@ -3914,11 +3963,16 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                           !cvars::vulkan_pipeline_ir_dump.empty() &&
                           !vk_pipeline_cache_path_.empty();
 
+  const VkPipelineCreateFlags descriptor_buffer_flag =
+      command_processor_.use_descriptor_buffer()
+          ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+          : 0;
   VkGraphicsPipelineCreateInfo pipeline_create_info;
   pipeline_create_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
   pipeline_create_info.pNext =
       use_dynamic_rendering ? &pipeline_rendering_create_info : nullptr;
   pipeline_create_info.flags =
+      descriptor_buffer_flag |
       (capture_statistics ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR
                           : 0) |
       (capture_ir ? VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR
@@ -3960,6 +4014,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   bool gpl_fast_linked = false;
   if (use_graphics_pipeline_library_ && !creating_placeholder &&
       !capture_statistics && !capture_ir && !is_tessellated &&
+      !description.rasterizer_discard &&
       creation_arguments.geometry_shader == VK_NULL_HANDLE) {
     // Clean-room VK_EXT_graphics_pipeline_library 4-part decomposition:
     // 1. Vertex Input Interface
@@ -3968,7 +4023,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     // 4. Fragment Output Interface (Color blend + MSAA + attachments)
     const bool retain_lto = !creation_threads_.empty();
     const VkPipelineCreateFlags lib_flags =
-        VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+        descriptor_buffer_flag | VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
         (retain_lto
              ? VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT
              : 0);
@@ -4074,6 +4129,10 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                        sizeof(depth_stencil_state));
     XXH3_64bits_update(&hstate, &multisample_state.rasterizationSamples,
                        sizeof(multisample_state.rasterizationSamples));
+    XXH3_64bits_update(&hstate, &multisample_state.sampleShadingEnable,
+                       sizeof(multisample_state.sampleShadingEnable));
+    XXH3_64bits_update(&hstate, &multisample_state.minSampleShading,
+                       sizeof(multisample_state.minSampleShading));
     XXH3_64bits_update(&hstate, &multisample_state.alphaToCoverageEnable,
                        sizeof(multisample_state.alphaToCoverageEnable));
     XXH3_64bits_update(&hstate, &sample_mask, sizeof(sample_mask));
@@ -4110,6 +4169,10 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                            color_blend_state.attachmentCount);
     XXH3_64bits_update(&hstate, &multisample_state.rasterizationSamples,
                        sizeof(multisample_state.rasterizationSamples));
+    XXH3_64bits_update(&hstate, &multisample_state.sampleShadingEnable,
+                       sizeof(multisample_state.sampleShadingEnable));
+    XXH3_64bits_update(&hstate, &multisample_state.minSampleShading,
+                       sizeof(multisample_state.minSampleShading));
     XXH3_64bits_update(&hstate, &multisample_state.alphaToCoverageEnable,
                        sizeof(multisample_state.alphaToCoverageEnable));
     XXH3_64bits_update(&hstate, &sample_mask, sizeof(sample_mask));
@@ -4143,9 +4206,11 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       VkGraphicsPipelineCreateInfo link_ci = {};
       link_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
       link_ci.pNext = &link_info;
-      link_ci.flags = creation_arguments.lto_link_only
-                          ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT
-                          : 0;
+      link_ci.flags =
+          descriptor_buffer_flag |
+          (creation_arguments.lto_link_only
+               ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT
+               : 0);
       link_ci.layout = pipeline_create_info.layout;
       link_ci.basePipelineIndex = -1;
       result = dfn.vkCreateGraphicsPipelines(device, vk_pipeline_cache_, 1,
@@ -4428,6 +4493,9 @@ void VulkanPipelineCache::InitializeShaderStorage(
       std::clamp(cvars::gpu_texture_lod_bias, -2, 4);
   if (clamped_lod_bias != 0) {
     vk_pipeline_cache_name += fmt::format(".lodbias{}", clamped_lod_bias);
+  }
+  if (command_processor_.use_descriptor_buffer()) {
+    vk_pipeline_cache_name += ".dbuf";
   }
   vk_pipeline_cache_path_ =
       shader_storage_local_root / (vk_pipeline_cache_name + ".vk.bin");

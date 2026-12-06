@@ -11,6 +11,8 @@
 #define XENIA_KERNEL_XTHREAD_H_
 
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -743,6 +745,114 @@ class XThread : public XObject, public cpu::Thread {
   };
   SchedulerLinks& scheduler_links() { return scheduler_links_; }
 
+  enum class CheckpointYieldKind : uint32_t {
+    kNone = 0,
+    kPreemptOrSpinYield = 1,
+    kYieldExecution = 2,
+    kDelay = 3,
+    kSingleWait = 4,
+    kMultiWait = 5,
+    kRtlEnterCriticalSection = 6,
+    kSelfSuspend = 7,
+    kIoCompletionWait = 8,
+    kXamGetOverlappedResult = 9,
+    kNetSelect = 10,
+  };
+
+  enum class CheckpointWaitReturnKind : uint32_t {
+    kNtStatus = 0,
+    kWin32Wait = 1,
+    kVoid = 2,
+    kZero = 3,
+  };
+
+  struct CheckpointYieldDescriptor {
+    CheckpointYieldKind kind = CheckpointYieldKind::kNone;
+    CheckpointWaitReturnKind return_kind = CheckpointWaitReturnKind::kNtStatus;
+    uint32_t object_handle = 0;
+    uint32_t wait_reason = 0;
+    uint32_t wait_mode = 0;
+    bool alertable = false;
+    bool is_rtl_sleep = false;
+    bool has_timeout = false;
+    uint64_t deadline_ms = 0;
+    uint64_t remaining_timeout_ms = UINT64_MAX;
+    uint32_t wait_type = 0;
+    uint32_t wait_count = 0;
+    uint32_t wait_handles[64] = {};
+    uint32_t aux_ptr_1 = 0;
+    uint32_t aux_ptr_2 = 0;
+    uint32_t aux_ptr_3 = 0;
+    uint32_t aux_ptr_4 = 0;
+    uint32_t aux_u32_1 = 0;
+  };
+
+  CheckpointYieldDescriptor& checkpoint_yield() { return checkpoint_yield_; }
+  const CheckpointYieldDescriptor& checkpoint_yield() const {
+    return checkpoint_yield_;
+  }
+  uint32_t uncheckpointable_depth() const {
+    return uncheckpointable_depth_.load(std::memory_order_acquire);
+  }
+  void PushUncheckpointable() {
+    uncheckpointable_depth_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  void PopUncheckpointable() {
+    uncheckpointable_depth_.fetch_sub(1, std::memory_order_release);
+  }
+  bool IsCheckpointable() const;
+
+  class ScopedCheckpointYield {
+   public:
+    ScopedCheckpointYield(XThread* thread, CheckpointYieldKind kind,
+                          CheckpointWaitReturnKind return_kind =
+                              CheckpointWaitReturnKind::kNtStatus)
+        : thread_(thread), active_(false) {
+      if (thread_ && thread_->fiber() &&
+          thread_->checkpoint_yield().kind == CheckpointYieldKind::kNone) {
+        auto& d = thread_->checkpoint_yield();
+        d = CheckpointYieldDescriptor{};
+        d.kind = kind;
+        d.return_kind = return_kind;
+        active_ = true;
+      }
+    }
+    ~ScopedCheckpointYield() {
+      if (active_) {
+        thread_->checkpoint_yield() = CheckpointYieldDescriptor{};
+      }
+    }
+    ScopedCheckpointYield(const ScopedCheckpointYield&) = delete;
+    ScopedCheckpointYield& operator=(const ScopedCheckpointYield&) = delete;
+
+   private:
+    XThread* thread_;
+    bool active_;
+  };
+
+  class ScopedUncheckpointableYield {
+   public:
+    explicit ScopedUncheckpointableYield(XThread* thread) : thread_(thread) {
+      if (thread_) {
+        thread_->PushUncheckpointable();
+      }
+    }
+    ~ScopedUncheckpointableYield() {
+      if (thread_) {
+        thread_->PopUncheckpointable();
+      }
+    }
+    ScopedUncheckpointableYield(const ScopedUncheckpointableYield&) = delete;
+    ScopedUncheckpointableYield& operator=(const ScopedUncheckpointableYield&) =
+        delete;
+
+   private:
+    XThread* thread_;
+  };
+
+  static uint32_t GetNextThreadId();
+  static void SetNextThreadId(uint32_t next_id);
+
   // A handle a host-side caller can block on until this thread exits. Resolves
   // to the host thread, or (for a fiber-backed thread) its exit event.
   xe::threading::WaitHandle* wait_handle() { return GetWaitHandle(); }
@@ -750,6 +860,12 @@ class XThread : public XObject, public cpu::Thread {
   virtual bool Save(ByteStream* stream) override;
   static object_ref<XThread> Restore(KernelState* kernel_state,
                                      ByteStream* stream);
+  bool last_save_jit_stack_relocatable() const {
+    return last_save_jit_stack_relocatable_;
+  }
+  bool has_restored_jit_stack() const { return !restored_jit_stack_.empty(); }
+  bool HasRestoredJitStack() const { return !restored_jit_stack_.empty(); }
+  bool RelocateRestoredJitStack();
 
   // Internal - do not use.
   void AcquireMutantOnStartup(object_ref<XMutant> mutant) {
@@ -769,6 +885,9 @@ class XThread : public XObject, public cpu::Thread {
   void DeliverAPCs();
   void RundownAPCs();
   cpu::ppc::PPCContext* ApcQueueContext();
+  void ExecuteRestored();
+  void ExecuteCheckpointYieldResume();
+  void ExecuteCheckpointResumeImpl();
 
   // Publishes a new effective priority to the guest KTHREAD field, the host
   // thread and the scheduler's ready queue. Every change goes through here.
@@ -833,6 +952,7 @@ class XThread : public XObject, public cpu::Thread {
   }
 
  private:
+  friend class XHostThread;
 
   // When the cooperative scheduler is active, the guest thread runs on this
   // fiber instead of its own host thread (cpu::Thread::thread_).
@@ -850,6 +970,13 @@ class XThread : public XObject, public cpu::Thread {
   // resolve (the host thread handle that normally serves this role is absent).
   std::unique_ptr<xe::threading::Event> fiber_exit_event_;
   Delay0BackoffState delay0_backoff_;
+  CheckpointYieldDescriptor checkpoint_yield_;
+  std::atomic<uint32_t> uncheckpointable_depth_{0};
+  std::vector<uint8_t> restored_jit_stack_;
+  std::vector<uint8_t> restored_jit_reloc_blob_;
+  uint32_t restored_g2h_kind_ = 0;
+  uint64_t restored_old_h2g_sp_ = 0;
+  bool last_save_jit_stack_relocatable_ = true;
 
   std::mutex thread_lock_;
 };
@@ -866,7 +993,13 @@ class XHostThread : public XThread {
 
   void Execute() override;
 
+  bool SaveFiberHostThread(ByteStream* stream);
+  static object_ref<XHostThread> RestoreFiberHostThread(
+      KernelState* kernel_state, ByteStream* stream,
+      std::function<int()> host_fn);
+
  private:
+  XHostThread() : XThread(nullptr), on_fiber_(true) {}
   std::function<int()> host_fn_;
   bool on_fiber_;
 };

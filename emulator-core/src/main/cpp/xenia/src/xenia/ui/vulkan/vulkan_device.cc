@@ -128,6 +128,26 @@ bool IsPresentTimingExtRequested() {
   return cvars::vulkan_present_timing_ext;
 }
 
+// Opt-in local AVD testing mode (adb shell setprop debug.xendroid.emulate_gpu
+// pixel8a_mali_g715): masks host GPU features & driver identity to match a
+// real Pixel 8a Mali-G715 r54p3 so Mali quirks, shader translation, BCn
+// fallback, AFBC 4x-as-1x, and thermal VRS can be tested on a desktop AVD.
+bool IsEmulatingPixel8aMaliG715() {
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  static std::once_flag prop_once;
+  static bool emulate_mali_g715 = false;
+  std::call_once(prop_once, []() {
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.emulate_gpu", prop) > 0) {
+      emulate_mali_g715 = (std::strcmp(prop, "pixel8a_mali_g715") == 0);
+    }
+  });
+  return emulate_mali_g715;
+#else
+  return false;
+#endif
+}
+
 bool ReadBoolCvarOrDefault(const char* name, bool default_value) {
   if (!cvar::ConfigVars) {
     return default_value;
@@ -630,7 +650,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
         properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0) &&
         (cvars::vulkan_fragment_shading_rate ||
          ReadBoolCvarOrDefault("vulkan_auto_vrs_thermal", false) ||
-         properties.vendorID == xe::gpu::vulkan::kVendorIdArm)) {
+         properties.vendorID == xe::gpu::vulkan::kVendorIdArm ||
+         IsEmulatingPixel8aMaliG715())) {
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_fragment_shading_rate)
     }
 #if defined(VK_KHR_external_memory_fd) && \
@@ -1657,6 +1678,41 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
            properties_1_2_KHR_driver_properties.conformanceVersion.minor,
            properties_1_2_KHR_driver_properties.conformanceVersion.subminor,
            properties_1_2_KHR_driver_properties.conformanceVersion.patch);
+  }
+
+  // Local AVD hardware-profile emulation (opt-in via
+  // debug.xendroid.emulate_gpu=pixel8a_mali_g715): constrains Vulkan features
+  // and driver identity to exact real Pixel 8a Mali-G715 r54p3 capabilities so
+  // Mali-specific paths and shader translator guards execute on a desktop AVD.
+  const bool emulate_pixel8a_mali = IsEmulatingPixel8aMaliG715();
+  if (emulate_pixel8a_mali) {
+    XELOGI(
+        "VulkanDevice: Emulating Pixel 8a Mali-G715 r54p3 profile "
+        "(debug.xendroid.emulate_gpu=pixel8a_mali_g715)");
+    properties.vendorID = xe::gpu::vulkan::kVendorIdArm;
+    device->properties_.vendorID = xe::gpu::vulkan::kVendorIdArm;
+    device->properties_.driverID = VK_DRIVER_ID_ARM_PROPRIETARY;
+    std::snprintf(device->properties_.driverName,
+                  sizeof(device->properties_.driverName),
+                  "Mali-G715 (emulated)");
+    std::snprintf(device->properties_.driverInfo,
+                  sizeof(device->properties_.driverInfo),
+                  "v1.r54p3-00eac0-emulated");
+    // Mask features absent on real Pixel 8a Mali-G715 r54p3.
+    supported_features.shaderClipDistance = VK_FALSE;
+    supported_features.shaderCullDistance = VK_FALSE;
+    supported_features.vertexPipelineStoresAndAtomics = VK_FALSE;
+    supported_features.fillModeNonSolid = VK_FALSE;
+    supported_features.textureCompressionBC = VK_FALSE;
+    supported_features.shaderFloat64 = VK_FALSE;
+    supported_features.sparseBinding = VK_FALSE;
+    supported_features.sparseResidencyBuffer = VK_FALSE;
+    features_EXT_fragment_shader_interlock.supported
+        .fragmentShaderPixelInterlock = VK_FALSE;
+    features_EXT_fragment_shader_interlock.supported
+        .fragmentShaderSampleInterlock = VK_FALSE;
+    properties_EXT_graphics_pipeline_library
+        .graphicsPipelineLibraryFastLinking = VK_FALSE;
   }
 
   XE_UI_VULKAN_LIMIT(maxImageDimension2D)

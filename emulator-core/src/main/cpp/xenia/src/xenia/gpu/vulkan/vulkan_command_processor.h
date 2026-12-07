@@ -2667,6 +2667,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   bool dynamic_shading_rate_update_needed_ = true;
   ThermalVrsController thermal_vrs_controller_;
   uint64_t last_thermal_vrs_poll_ms_ = 0;
+  bool mali_auto_vrs_thermal_ = false;
 
   // Currently used samplers.
   std::vector<std::pair<VulkanTextureCache::SamplerParameters, VkSampler>>

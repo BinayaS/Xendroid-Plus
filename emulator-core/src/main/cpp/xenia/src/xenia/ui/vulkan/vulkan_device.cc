@@ -624,10 +624,13 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_pipeline_executable_properties)
     }
     // #227. Only for the coarse shading option or thermal Auto-VRS.
+    // Arm Mali / PanVK GPUs also auto-enable thermal VRS protection to smooth
+    // thermal throttling and allow 2x2 coarse shading on 4x-as-1x AFBC RTs.
     if (get_physical_device_properties2_supported &&
         properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0) &&
         (cvars::vulkan_fragment_shading_rate ||
-         ReadBoolCvarOrDefault("vulkan_auto_vrs_thermal", false))) {
+         ReadBoolCvarOrDefault("vulkan_auto_vrs_thermal", false) ||
+         properties.vendorID == xe::gpu::vulkan::kVendorIdArm)) {
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_fragment_shading_rate)
     }
 #if defined(VK_KHR_external_memory_fd) && \

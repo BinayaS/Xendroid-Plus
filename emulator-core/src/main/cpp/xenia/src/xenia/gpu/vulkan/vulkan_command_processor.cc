@@ -2001,6 +2001,14 @@ bool VulkanCommandProcessor::SetupContext() {
       !device_properties.isPanvk &&
       IsProprietaryMaliDriver(device_properties.vendorID,
                               uint32_t(device_properties.driverID));
+  mali_auto_vrs_thermal_ =
+      (is_proprietary_mali || device_properties.isPanvk) &&
+      device_properties.pipelineFragmentShadingRate;
+  if (mali_auto_vrs_thermal_) {
+    XELOGI(
+        "Vulkan: auto-enabling thermal VRS protection on Mali/Immortalis GPU "
+        "(1x1 -> 2x1 -> 2x2 under Android thermal pressure)");
+  }
   const uint32_t effective_push_descriptor_driver_id =
       (!is_proprietary_mali && device_properties.isPanvk)
           ? kVkDriverIdMesaPanvk
@@ -5085,7 +5093,9 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   PollFrameDump();
   ReassertGpuPowerControlIfDue();
 
-  if (cvars::vulkan_auto_vrs_thermal) {
+  const bool auto_vrs_active =
+      cvars::vulkan_auto_vrs_thermal || mali_auto_vrs_thermal_;
+  if (auto_vrs_active) {
     const uint64_t now_ms = Clock::QueryHostUptimeMillis();
     if (last_thermal_vrs_poll_ms_ == 0 ||
         (now_ms >= last_thermal_vrs_poll_ms_ &&
@@ -9319,7 +9329,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             cvars::vulkan_fable2_float24_depth)))) {
     // Once per 2x2 pixels, the samples of a 4x pixel.
     draw_shading_rate_ = 3;
-  } else if ((cvars::vulkan_shading_rate || cvars::vulkan_auto_vrs_thermal) &&
+  } else if ((cvars::vulkan_shading_rate || cvars::vulkan_auto_vrs_thermal ||
+              mali_auto_vrs_thermal_) &&
              pixel_shader && device_properties.pipelineFragmentShadingRate) {
     const xenos::MsaaSamples guest_msaa_samples =
         regs.Get<reg::RB_SURFACE_INFO>().msaa_samples;
@@ -9337,7 +9348,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
          device_properties.fragmentShadingRateWithShaderSampleMask ||
          (cvars::host_alpha_to_coverage && (normalized_color_mask & 0xF)))) {
       draw_shading_rate_ = SelectDrawShadingRate(
-          cvars::vulkan_shading_rate, cvars::vulkan_auto_vrs_thermal,
+          cvars::vulkan_shading_rate,
+          cvars::vulkan_auto_vrs_thermal || mali_auto_vrs_thermal_,
           thermal_vrs_controller_.current_rate(),
           guest_msaa_samples == xenos::MsaaSamples::k1X,
           pixel_shader->memexport_eM_written() != 0,

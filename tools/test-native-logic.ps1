@@ -124,7 +124,8 @@ foreach ($Pair in @(
   @("fiber_crash_dladdr_test", $Cpp),
   @("gpu_float24_sample_rate_test", $Cpp),
   @("gpu_spirv_const_oob_test", $Cpp),
-  @("gpu_tiling_band_merge_test", $Cpp)
+  @("gpu_tiling_band_merge_test", $Cpp),
+  @("pixel8a_mali_g715_test", $XeniaSrc)
 )) {
   $TName = $Pair[0]
   $TArg = $Pair[1]

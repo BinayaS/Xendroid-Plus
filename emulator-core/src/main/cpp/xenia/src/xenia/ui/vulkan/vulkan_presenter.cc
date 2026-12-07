@@ -312,7 +312,8 @@ bool IsLateSwapPresentEnabledForPresenter() {
   return cvars::vulkan_late_swap_present;
 }
 
-bool IsSwapchainPreTransformEnabledForPresenter() {
+bool IsSwapchainPreTransformEnabledForPresenter(
+    const VulkanDevice* vulkan_device) {
 #if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
   static std::once_flag prop_once;
   static bool has_prop_override = false;
@@ -331,6 +332,14 @@ bool IsSwapchainPreTransformEnabledForPresenter() {
   if (has_prop_override) {
     return prop_override_value;
   }
+  // Auto-enable pre-rotated swapchains on Arm Mali GPUs (vendor 0x13B5) so
+  // Android SurfaceFlinger scans out directly via HWC DEVICE overlay instead of
+  // burning GPU cycles on full-screen CLIENT ROT_90 composition every frame.
+  if (vulkan_device && vulkan_device->properties().vendorID == 0x13B5u) {
+    return true;
+  }
+#else
+  (void)vulkan_device;
 #endif
   return cvars::vulkan_swapchain_pretransform;
 }
@@ -1203,7 +1212,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
   VkFormat new_swapchain_format;
   paint_context_.pretransform_resume_pending = false;
   const bool allow_pre_transform =
-      IsSwapchainPreTransformEnabledForPresenter() && !IsZeroFGRequested() &&
+      IsSwapchainPreTransformEnabledForPresenter(vulkan_device_) &&
+      !IsZeroFGRequested() &&
       !xe::IsZeroFGMainSurfaceActive() &&
       !paint_context_.pretransform_suspended &&
       present_prerotate_pipeline_layout_ != VK_NULL_HANDLE &&
@@ -2940,7 +2950,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
   const bool active_pretransform_rotation =
       IsPreTransformRotation(paint_context_.swapchain_pre_transform);
   if (active_pretransform_rotation) {
-    if (!IsSwapchainPreTransformEnabledForPresenter() ||
+    if (!IsSwapchainPreTransformEnabledForPresenter(vulkan_device_) ||
         IsZeroFGRequested() || xe::IsZeroFGMainSurfaceActive() ||
         execute_ui_drawers || paint_context_.pretransform_suspended) {
       if (execute_ui_drawers) {
@@ -2950,7 +2960,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
     }
   } else if (paint_context_.pretransform_resume_pending) {
     paint_context_.pretransform_resume_pending = false;
-    if (IsSwapchainPreTransformEnabledForPresenter() &&
+    if (IsSwapchainPreTransformEnabledForPresenter(vulkan_device_) &&
         !IsZeroFGRequested() && !xe::IsZeroFGMainSurfaceActive() &&
         !execute_ui_drawers && !paint_context_.pretransform_suspended &&
         IsPreTransformRotation(
@@ -3383,7 +3393,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
         } else {
           if (paint_context_.pretransform_suspended && !execute_ui_drawers &&
               final_effect_supports_prerotate &&
-              IsSwapchainPreTransformEnabledForPresenter() &&
+              IsSwapchainPreTransformEnabledForPresenter(vulkan_device_) &&
               !IsZeroFGRequested() && !xe::IsZeroFGMainSurfaceActive() &&
               IsPreTransformRotation(
                   paint_context_.swapchain_surface_current_transform)) {

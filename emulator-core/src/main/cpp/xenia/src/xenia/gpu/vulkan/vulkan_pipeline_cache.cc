@@ -18,6 +18,7 @@
 #include <string>
 
 #include "third_party/fmt/include/fmt/format.h"
+#include "xenia/base/android_cpu_topology.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/clock.h"
@@ -1641,6 +1642,7 @@ void VulkanPipelineCache::AwaitPipelineCompletion() {
 }
 
 void VulkanPipelineCache::CreationThread() {
+  xe::ApplyAndroidThreadClass(xe::AndroidThreadClass::kBackgroundCompiler);
   // Per-thread worker translator - the shared SpirvShaderTranslator is not
   // thread-safe, so the deferred ucode->SPIR-V build (VS interpreter
   // placeholder) runs here, off the main thread, one translator per creation
@@ -3111,15 +3113,35 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
   }
 
   // When user clip planes are present, the max count is used to reduce
-  // variants.
+  // variants. Gate on actual device ClipDistance/CullDistance support so GPUs
+  // without those features (e.g. Arm Mali-G715) never receive unsupported
+  // BuiltIn ClipDistance/CullDistance in built-in geometry shaders.
+  const auto& device_properties =
+      command_processor_.GetVulkanDevice()->properties();
+  uint32_t gs_user_clip_plane_count = key.user_clip_plane_count > 0 ? 6u : 0u;
+  bool gs_user_clip_plane_cull = bool(key.user_clip_plane_cull);
+  if (gs_user_clip_plane_cull) {
+    if (!device_properties.shaderCullDistance) {
+      if (device_properties.shaderClipDistance) {
+        gs_user_clip_plane_cull = false;
+      } else {
+        gs_user_clip_plane_count = 0u;
+        gs_user_clip_plane_cull = false;
+      }
+    }
+  } else if (!device_properties.shaderClipDistance) {
+    gs_user_clip_plane_count = 0u;
+  }
+  const bool gs_has_vertex_kill_and =
+      bool(key.has_vertex_kill_and) && device_properties.shaderCullDistance;
   std::vector<unsigned int> shader_code =
       BuildGuestPrimitiveGeometryShaderSpirv(
           BuiltinGeometryShaderType(uint32_t(key.type)), key.interpolator_count,
-          key.user_clip_plane_count > 0 ? 6u : 0u,
-          bool(key.user_clip_plane_cull), bool(key.has_vertex_kill_and),
-          bool(key.has_point_size), bool(key.has_point_coordinates),
-          spirv_version_, denorm_flush_to_zero_float32_,
-          signed_zero_inf_nan_preserve_float32_, rounding_mode_rte_float32_);
+          gs_user_clip_plane_count, gs_user_clip_plane_cull,
+          gs_has_vertex_kill_and, bool(key.has_point_size),
+          bool(key.has_point_coordinates), spirv_version_,
+          denorm_flush_to_zero_float32_, signed_zero_inf_nan_preserve_float32_,
+          rounding_mode_rte_float32_);
 
   // With --dump_shaders, write the built-in GS SPIR-V for signature checks.
   if (!cvars::dump_shaders.empty() && !shader_code.empty()) {

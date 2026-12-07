@@ -30,6 +30,7 @@
 #include <sys/system_properties.h>
 #endif
 #include "xenia/gpu/gpu_live_options.h"
+#include "xenia/gpu/texture_cache.h"
 #include "third_party/lsfg/lsfg_dll.h"
 #include "xenia/apu/apu_flags.h"
 #include "audio_runtime.h"
@@ -1347,6 +1348,9 @@ static void j_set_system_headroom(JNIEnv* env, jobject thiz, jfloat cpu_headroom
                                   static_cast<float>(gpu_headroom),
                                   xe::AndroidThermalMonotonicMs());
 }
+static void j_trim_memory(JNIEnv* env, jobject thiz, jint level) {
+    xe::gpu::TextureCache::RequestAndroidMemoryTrim(static_cast<int>(level));
+}
 // The diagnostic build's "Capture frame" (ae::request_frame_trace).
 static jboolean j_frame_trace_available(JNIEnv* env, jobject thiz) { return ae::frame_trace_available(); }
 static jboolean j_request_frame_trace(JNIEnv* env, jobject thiz) { return ae::request_frame_trace(); }
@@ -2647,6 +2651,7 @@ int register_xendroid_Emulator(JNIEnv* env){
             ,{"presenter_work", "()[J", (void *) j_presenter_work}
             ,{"set_presenter_adpf_target", "(J)V", (void *) j_set_presenter_adpf_target}
             ,{"set_system_headroom", "(FF)V", (void *) j_set_system_headroom}
+            ,{"trim_memory", "(I)V", (void *) j_trim_memory}
             ,{"set_frame_generation", "(ZIF)V", (void *) j_set_frame_generation}
             ,{"set_zerofg_mode", "(I)V", (void *) j_set_zerofg_mode}
             ,{"zerofg_mode", "()I", (void *) j_zerofg_mode}

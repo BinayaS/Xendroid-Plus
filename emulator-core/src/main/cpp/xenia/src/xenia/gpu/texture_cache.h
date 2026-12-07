@@ -96,6 +96,10 @@ class TextureCache {
   }
 
   virtual void ClearCache();
+  // Lock-free Android ComponentCallbacks2::onTrimMemory hook; consumed on the
+  // GPU command processor thread in CompletedSubmissionUpdated().
+  static void RequestAndroidMemoryTrim(int level);
+  static int ConsumePendingAndroidMemoryTrim();
   // Clears resolved-range / scaled-resolve history and marks every resident
   // texture outdated after wholesale guest-RAM replacement (e.g. XSAV Restore).
   void InvalidateAllTextureHashesAndData();

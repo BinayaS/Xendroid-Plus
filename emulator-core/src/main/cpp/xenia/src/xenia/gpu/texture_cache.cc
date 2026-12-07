@@ -10,6 +10,7 @@
 #include "xenia/gpu/texture_cache.h"
 
 #include <algorithm>
+#include <atomic>
 
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
@@ -274,6 +275,26 @@ bool TextureCache::ClampDrawResolutionScaleToMaxSupported(
 
 void TextureCache::ClearCache() { DestroyAllTextures(); }
 
+namespace {
+std::atomic<int> g_pending_android_trim_level{0};
+}  // namespace
+
+void TextureCache::RequestAndroidMemoryTrim(int level) {
+  if (level <= 0) {
+    return;
+  }
+  int current = g_pending_android_trim_level.load(std::memory_order_relaxed);
+  while (level > current &&
+         !g_pending_android_trim_level.compare_exchange_weak(
+             current, level, std::memory_order_release,
+             std::memory_order_relaxed)) {
+  }
+}
+
+int TextureCache::ConsumePendingAndroidMemoryTrim() {
+  return g_pending_android_trim_level.exchange(0, std::memory_order_acq_rel);
+}
+
 void TextureCache::CompletedSubmissionUpdated(
     uint64_t completed_submission_index) {
   // If memory usage is too high, destroy unused textures.
@@ -291,17 +312,23 @@ void TextureCache::CompletedSubmissionUpdated(
   if (decompressed_bcn_fallback_active_) {
     static const uint32_t kHostRamMb = QueryHostRamMegabytes();
     if (kHostRamMb > 0) {
+      // Keep 8 GB phones (e.g. Pixel 8a) safely under Android lmkd / Mali OOM
+      // ceilings instead of expanding the decompressed cache past 2 GB.
+      const uint32_t max_soft_cap = (kHostRamMb <= 8500u) ? UINT32_C(512)
+                                                          : UINT32_C(2048);
+      const uint32_t max_hard_cap = (kHostRamMb <= 8500u) ? UINT32_C(1024)
+                                                          : UINT32_C(3072);
       if (cvars::texture_cache_memory_limit_soft <= 384) {
         const uint32_t dynamic_soft_mb =
             std::clamp(uint32_t(uint64_t(kHostRamMb) * 18 / 100),
-                       UINT32_C(768), UINT32_C(2048));
+                       UINT32_C(384), max_soft_cap);
         limit_soft_mb =
             std::max(limit_soft_mb, dynamic_soft_mb + limit_scaled_resolve_add_mb);
       }
       if (cvars::texture_cache_memory_limit_hard <= 768) {
         const uint32_t dynamic_hard_mb =
             std::clamp(uint32_t(uint64_t(kHostRamMb) * 30 / 100),
-                       UINT32_C(1536), UINT32_C(3072));
+                       UINT32_C(768), max_hard_cap);
         limit_hard_mb =
             std::max(limit_hard_mb, dynamic_hard_mb + limit_scaled_resolve_add_mb);
       }
@@ -309,6 +336,36 @@ void TextureCache::CompletedSubmissionUpdated(
   }
   uint32_t limit_soft_lifetime =
       cvars::texture_cache_memory_limit_soft_lifetime * 1000;
+  const int android_trim_level = ConsumePendingAndroidMemoryTrim();
+  const size_t textures_before_trim = textures_.size();
+  const uint64_t bytes_before_trim = textures_total_host_memory_usage_;
+  if (android_trim_level >= 5) {
+    const uint32_t current_mb = uint32_t(
+        (textures_total_host_memory_usage_ + ((UINT64_C(1) << 20) - 1)) >> 20);
+    if (android_trim_level >= 15) {
+      // TRIM_MEMORY_RUNNING_CRITICAL / UI_HIDDEN / COMPLETE: aggressive eviction.
+      const uint32_t target_mb =
+          std::min(std::max(limit_soft_mb / 4, UINT32_C(32)),
+                   std::max(current_mb / 4, UINT32_C(16)));
+      limit_soft_mb = target_mb;
+      limit_hard_mb = target_mb;
+      limit_soft_lifetime = 0;
+    } else if (android_trim_level >= 10) {
+      // TRIM_MEMORY_RUNNING_LOW: trim down to 50%.
+      const uint32_t target_mb =
+          std::min(std::max(limit_soft_mb / 2, UINT32_C(64)),
+                   std::max(current_mb / 2, UINT32_C(32)));
+      limit_soft_mb = target_mb;
+      limit_hard_mb = target_mb;
+      limit_soft_lifetime = 0;
+    } else {
+      // TRIM_MEMORY_RUNNING_MODERATE: gentle trim to 75% for textures idle >= 5s.
+      limit_soft_mb =
+          std::min(std::max(limit_soft_mb * 3 / 4, UINT32_C(96)),
+                   std::max(current_mb * 3 / 4, UINT32_C(64)));
+      limit_soft_lifetime = std::min(limit_soft_lifetime, UINT32_C(5000));
+    }
+  }
   bool destroyed_any = false;
   const uint32_t budget_mb = cvars::vulkan_texture_cache_budget_mb;
   while (texture_used_first_ != nullptr) {
@@ -341,6 +398,18 @@ void TextureCache::CompletedSubmissionUpdated(
   }
   if (destroyed_any) {
     COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
+  }
+  if (android_trim_level >= 5) {
+    const size_t evicted =
+        textures_before_trim > textures_.size()
+            ? (textures_before_trim - textures_.size())
+            : 0;
+    XELOGI(
+        "TextureCache: Android onTrimMemory({}) evicted {} textures ({:.1f} MB "
+        "-> {:.1f} MB)",
+        android_trim_level, evicted,
+        double(bytes_before_trim) / (1024.0 * 1024.0),
+        double(textures_total_host_memory_usage_) / (1024.0 * 1024.0));
   }
 }
 

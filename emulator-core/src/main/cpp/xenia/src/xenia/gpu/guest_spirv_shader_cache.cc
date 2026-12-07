@@ -74,19 +74,42 @@ uint64_t GuestSpirvShaderCache::GetVertexShaderModification(
         regs.Get<reg::VGT_HOS_CNTL>().tess_mode;
   }
 
-  // User clip planes.
+  // User clip planes. Gate on actual device clip/cull distance support so GPUs
+  // without shaderClipDistance/shaderCullDistance (e.g. Arm Mali-G715) never
+  // emit unsupported BuiltIn ClipDistance/CullDistance outputs that crash the
+  // driver's SPIR-V compiler.
   auto pa_cl_clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
   uint32_t user_clip_planes =
       pa_cl_clip_cntl.clip_disable ? 0 : pa_cl_clip_cntl.ucp_ena;
-  modification.vertex.user_clip_plane_count = xe::bit_count(user_clip_planes);
-  modification.vertex.user_clip_plane_cull =
-      uint32_t(user_clip_planes && pa_cl_clip_cntl.ucp_cull_only_ena);
+  const auto& translator_features = translator_->features();
+  if (user_clip_planes && pa_cl_clip_cntl.ucp_cull_only_ena) {
+    if (translator_features.cull_distance) {
+      modification.vertex.user_clip_plane_count =
+          xe::bit_count(user_clip_planes);
+      modification.vertex.user_clip_plane_cull = 1;
+    } else if (translator_features.clip_distance) {
+      modification.vertex.user_clip_plane_count =
+          xe::bit_count(user_clip_planes);
+      modification.vertex.user_clip_plane_cull = 0;
+    } else {
+      modification.vertex.user_clip_plane_count = 0;
+      modification.vertex.user_clip_plane_cull = 0;
+    }
+  } else if (user_clip_planes && translator_features.clip_distance) {
+    modification.vertex.user_clip_plane_count = xe::bit_count(user_clip_planes);
+    modification.vertex.user_clip_plane_cull = 0;
+  } else {
+    modification.vertex.user_clip_plane_count = 0;
+    modification.vertex.user_clip_plane_cull = 0;
+  }
 
   // Vertex kill via the kill flag (oPts.z). The "and" operator (kill only when
-  // all vertices of the primitive request it) is emulated with a cull distance.
-  // The "or" operator sets the position to NaN in the translator.
+  // all vertices of the primitive request it) is emulated with a cull distance
+  // when shaderCullDistance is supported; otherwise fall back to the "or"
+  // operator (setting position W to NaN in the translator).
   modification.vertex.vertex_kill_and =
-      uint32_t((shader.writes_point_size_edge_flag_kill_vertex() & 0b100) &&
+      uint32_t(translator_features.cull_distance &&
+               (shader.writes_point_size_edge_flag_kill_vertex() & 0b100) &&
                !pa_cl_clip_cntl.vtx_kill_or);
 
   // For kPointListAsTriangleStrip the bit means output coordinates (only the

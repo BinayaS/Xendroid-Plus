@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/base/android_cpu_topology.h"
 #include "xenia/base/logging.h"
 
 #include <algorithm>
@@ -297,6 +298,7 @@ class Logger {
   }
 
   void WriteThread() {
+    xe::ApplyAndroidThreadClass(xe::AndroidThreadClass::kBackgroundIo);
     RingBuffer rb(buffer_, kBufferSize);
 
     size_t idle_loops = 0;
@@ -320,7 +322,7 @@ class Logger {
                                 next_range.last(), last_sequence,
                                 std::chrono::steady_clock::now()),
                             next_range.last()) < 0) {
-        xe::threading::Sleep(std::chrono::milliseconds(2));
+        xe::threading::Sleep(std::chrono::milliseconds(10));
       }
 #else
       claim_strategy_.wait_until_published(next_range.last(), last_sequence);

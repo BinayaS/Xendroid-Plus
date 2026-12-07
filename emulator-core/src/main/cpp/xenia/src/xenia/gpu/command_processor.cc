@@ -26,6 +26,7 @@
 #include <unistd.h>
 #endif
 
+#include "xenia/base/android_cpu_topology.h"
 #include "xenia/base/cvar.h"
 
 DECLARE_int32(spin_park_mode);
@@ -1803,6 +1804,7 @@ void CommandProcessor::WorkerThreadMain() {
   }
 
 #if defined(__ANDROID__)
+  xe::ApplyAndroidThreadClass(xe::AndroidThreadClass::kPerformanceCritical);
   int32_t& last_logged_nice = GpuCommandsLastLoggedNiceState();
   last_logged_nice = 0;
   PollGpuThreadNiceProperty();

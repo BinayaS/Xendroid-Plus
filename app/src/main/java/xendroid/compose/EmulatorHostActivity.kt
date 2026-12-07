@@ -1301,6 +1301,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         super.onTrimMemory(level)
         // 10 = TRIM_MEMORY_RUNNING_LOW and above: the kill this may precede loses no events.
         recordEvent("memory", "trim level $level", flush = level >= 10)
+        if (level >= 5) {
+            runCatching { Emulator.get?.trim_memory(level) }
+        }
     }
 
     /** The core gave up before the game ran ([EmulatorSession.bootFailure]). Vulkan not starting

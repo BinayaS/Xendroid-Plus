@@ -2701,19 +2701,24 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
   struct_per_vertex_members.push_back(type_float4_);
 
   // Only allocate ClipDistance/CullDistance arrays when user clip planes are
-  // actually enabled (count > 0).
+  // actually enabled (count > 0) AND the Vulkan device supports the required
+  // shaderClipDistance / shaderCullDistance feature.
   uint32_t user_clip_plane_count =
       shader_modification.vertex.user_clip_plane_count;
   uint32_t clip_distance_count = 0;
   uint32_t cull_distance_count = 0;
   if (shader_modification.vertex.user_clip_plane_cull) {
-    cull_distance_count = user_clip_plane_count;
-  } else {
+    if (features_.cull_distance) {
+      cull_distance_count = user_clip_plane_count;
+    } else if (features_.clip_distance) {
+      clip_distance_count = user_clip_plane_count;
+    }
+  } else if (features_.clip_distance) {
     clip_distance_count = user_clip_plane_count;
   }
   // Vertex kill with the "and" operator writes a dedicated cull distance after
-  // the user clip plane cull distances.
-  if (shader_modification.vertex.vertex_kill_and) {
+  // the user clip plane cull distances when shaderCullDistance is supported.
+  if (shader_modification.vertex.vertex_kill_and && features_.cull_distance) {
     ++cull_distance_count;
   }
   output_per_vertex_clip_distance_member_index_ = 0;
@@ -2758,8 +2763,10 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
                                 kOutputPerVertexMemberPosition,
                                 spv::DecorationInvariant);
 
-  // Decorate clip/cull arrays only if allocated.
+  // Decorate clip/cull arrays only if allocated, and declare the required
+  // SPIR-V capabilities so strict drivers (and spirv-val) accept the module.
   if (clip_distance_count > 0) {
+    builder_->addCapability(spv::CapabilityClipDistance);
     builder_->addMemberName(type_struct_per_vertex,
                             output_per_vertex_clip_distance_member_index_,
                             "gl_ClipDistance");
@@ -2768,6 +2775,7 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
         spv::DecorationBuiltIn, static_cast<int>(spv::BuiltIn::ClipDistance));
   }
   if (cull_distance_count > 0) {
+    builder_->addCapability(spv::CapabilityCullDistance);
     builder_->addMemberName(type_struct_per_vertex,
                             output_per_vertex_cull_distance_member_index_,
                             "gl_CullDistance");
@@ -3738,7 +3746,14 @@ void SpirvShaderTranslator::CompleteVertexOrTessEvalShaderInMain() {
   // Clip planes must operate on the original clip-space position.
   uint32_t user_clip_plane_count =
       shader_modification.vertex.user_clip_plane_count;
-  if (user_clip_plane_count > 0) {
+  bool user_clip_plane_cull = shader_modification.vertex.user_clip_plane_cull;
+  unsigned int clip_cull_distance_member_index =
+      user_clip_plane_cull
+          ? (output_per_vertex_cull_distance_member_index_ != 0
+                 ? output_per_vertex_cull_distance_member_index_
+                 : output_per_vertex_clip_distance_member_index_)
+          : output_per_vertex_clip_distance_member_index_;
+  if (user_clip_plane_count > 0 && clip_cull_distance_member_index != 0) {
     // Reconstruct the original clip-space position (x, y, z, w) for dot
     // product. Use the untransformed position_xyz and corrected position_w.
     spv::Id clip_space_position;
@@ -3752,13 +3767,6 @@ void SpirvShaderTranslator::CompleteVertexOrTessEvalShaderInMain() {
       builder_->getBuildPoint()->addInstruction(
           std::move(composite_construct_op));
     }
-
-    // Determine which member index to use based on whether we're using
-    // ClipDistance or CullDistance.
-    bool user_clip_plane_cull = shader_modification.vertex.user_clip_plane_cull;
-    unsigned int clip_cull_distance_member_index =
-        user_clip_plane_cull ? output_per_vertex_cull_distance_member_index_
-                             : output_per_vertex_clip_distance_member_index_;
 
     // Compute distance to each enabled user clip plane via dot product.
     for (uint32_t i = 0; i < user_clip_plane_count; ++i) {
@@ -3832,7 +3840,8 @@ void SpirvShaderTranslator::CompleteVertexOrTessEvalShaderInMain() {
             builder_->createUnaryOp(spv::OpBitcast, type_uint_, kill_value),
             builder_->makeUintConstant(UINT32_C(0x7FFFFFFF))),
         const_uint_0_);
-    if (shader_modification.vertex.vertex_kill_and) {
+    if (shader_modification.vertex.vertex_kill_and &&
+        output_per_vertex_cull_distance_member_index_ != 0) {
       // "and" operator - write -1 to the dedicated cull distance when killed
       // (the primitive is culled only if it's negative for all the vertices).
       uint32_t vertex_kill_cull_distance_index =

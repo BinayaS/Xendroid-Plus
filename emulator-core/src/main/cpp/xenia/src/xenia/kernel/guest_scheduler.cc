@@ -26,6 +26,7 @@
 #endif
 
 #include "xenia/apu/xma_context_atomic.h"
+#include "xenia/base/android_cpu_topology.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
@@ -2097,6 +2098,9 @@ void GuestScheduler::RereadyBlocked(int cpu_index, bool poked) {
 
 void GuestScheduler::RunLoop(int cpu_index) {
   t_current_cpu = cpu_index;
+  if (cpu_index < 3) {
+    xe::ApplyAndroidThreadClass(xe::AndroidThreadClass::kPerformanceCritical);
+  }
   Cpu& cpu = cpus_[cpu_index];
   const int32_t host_tid =
       static_cast<int32_t>(xe::threading::current_thread_system_id());

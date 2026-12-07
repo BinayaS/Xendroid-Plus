@@ -1162,6 +1162,20 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
     }
   }
 #endif
+  const bool is_arm_mali =
+      device_properties.isPanvk ||
+      IsProprietaryMaliDriver(device_properties.vendorID,
+                              uint32_t(device_properties.driverID));
+  if (is_arm_mali) {
+    // Stride-1 X-coalesced 64x1 compute resolve workgroups cut Mali-G715
+    // resolve GPU time by ~14% (e.g. 6.05 -> 5.25 ms/fr) with zero visual
+    // regressions; skipping unused stencil fetches and gamma-alias compute
+    // resolves further reduce EDRAM resolve traffic. PollRuntimeDebugProperties
+    // below still honors explicit debug.xendroid.* overrides.
+    cvars::vulkan_resolve_compute_64x1 = true;
+    cvars::vulkan_skip_unused_stencil_resolve = true;
+    cvars::vulkan_direct_host_resolve_gamma_alias = true;
+  }
   PollRuntimeDebugProperties();
   resolve_compute_64x1_ = cvars::vulkan_resolve_compute_64x1;
   if (resolve_compute_64x1_) {

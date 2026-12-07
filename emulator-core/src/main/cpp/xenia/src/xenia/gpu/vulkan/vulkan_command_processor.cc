@@ -34,6 +34,7 @@
 
 #include "third_party/lz4/lz4.h"
 #include "xenia/base/assert.h"
+#include "xenia/base/android_cpu_topology.h"
 #include "xenia/base/android_thermal.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/byte_stream.h"
@@ -5114,10 +5115,18 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         (now_ms >= last_thermal_vrs_poll_ms_ &&
          (now_ms - last_thermal_vrs_poll_ms_) >= 2000)) {
       last_thermal_vrs_poll_ms_ = now_ms;
+      const uint32_t prev_rate = thermal_vrs_controller_.current_rate();
+      const xe::ThermalSample sample = xe::ReadAndroidThermalSample(10);
       thermal_vrs_controller_.Update(
-          now_ms, xe::ReadAndroidThermalSample(10),
-          xe::IsAndroidComputeHeadroomEnabled(),
+          now_ms, sample, xe::IsAndroidComputeHeadroomEnabled(),
           /*mali_aggressive_light=*/mali_auto_vrs_thermal_);
+      const uint32_t next_rate = thermal_vrs_controller_.current_rate();
+      if (next_rate != prev_rate) {
+        XELOGI(
+            "ThermalVrs: shading rate {} -> {} (status={}, headroom={:.2f})",
+            prev_rate, next_rate, sample.has_status ? sample.status : -1,
+            sample.has_headroom ? sample.headroom : -1.0f);
+      }
     }
   } else {
     thermal_vrs_controller_.Reset();
@@ -12986,6 +12995,9 @@ void VulkanCommandProcessor::CaptureTimestampSnapshotOnRecorder(
 void VulkanCommandProcessor::SubmitWorkerThreadMain() {
 #if defined(__ANDROID__)
   pthread_setname_np(pthread_self(), "GPU Submit");
+  // Keep DeferredCommandBuffer -> VkCommandBuffer replay off slow LITTLE cores
+  // (e.g. Tensor G3 A510) so worker_replay doesn't stall IssueSwap.
+  xe::ApplyAndroidThreadClass(xe::AndroidThreadClass::kPerformanceCritical);
   draw_cuts::WorkerNiceReapplyTracker nice_tracker;
   auto apply_worker_nice = [&]() {
     const int32_t desired =

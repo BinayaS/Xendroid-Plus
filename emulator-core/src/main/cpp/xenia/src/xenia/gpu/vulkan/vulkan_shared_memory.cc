@@ -254,6 +254,7 @@ bool VulkanSharedMemory::Initialize() {
     buffer_create_info.flags &= ~sparse_flags;
     bool buffer_host_visible = false;
     bool buffer_host_coherent = false;
+    bool buffer_host_cached = false;
     VkDeviceMemory buffer_memory = VK_NULL_HANDLE;
     bool dense_alloc_failed = false;
     for (int bda_attempt = 0; bda_attempt < (device_has_bda ? 2 : 1);
@@ -294,6 +295,7 @@ bool VulkanSharedMemory::Initialize() {
               memory_types.device_local;
       buffer_host_visible = false;
       buffer_host_coherent = false;
+      buffer_host_cached = false;
       if (cvars::vulkan_shared_memory_host_visible) {
         const uint32_t cached_coherent = buffer_memory_type_bits &
                                          memory_types.device_local &
@@ -304,11 +306,29 @@ bool VulkanSharedMemory::Initialize() {
                                 memory_types.device_local &
                                 memory_types.host_visible &
                                 memory_types.host_cached;
+        const uint32_t uncached_coherent = buffer_memory_type_bits &
+                                           memory_types.device_local &
+                                           memory_types.host_visible &
+                                           memory_types.host_coherent;
         if (xe::bit_scan_forward(cached_coherent, &buffer_memory_type_)) {
           buffer_host_visible = true;
           buffer_host_coherent = true;
+          buffer_host_cached = true;
         } else if (xe::bit_scan_forward(cached, &buffer_memory_type_)) {
           buffer_host_visible = true;
+          buffer_host_cached = true;
+        } else if (vulkan_device->properties().vendorID == 0x13B5u &&
+                   cvars::vulkan_shared_memory_zero_copy_upload &&
+                   xe::bit_scan_forward(uncached_coherent,
+                                        &buffer_memory_type_)) {
+          // Arm Mali UMA exposes DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
+          // (write-combined) after non-coherent cached types are masked. Map
+          // it for sequential zero-copy CPU->GPU uploads (eliminating staging
+          // copies and tile render-pass breaks) while keeping IsHostMapped()
+          // false so CPU readbacks never read uncached memory.
+          buffer_host_visible = true;
+          buffer_host_coherent = true;
+          buffer_host_cached = false;
         }
       }
       XELOGI(
@@ -426,16 +446,17 @@ bool VulkanSharedMemory::Initialize() {
         return false;
       }
     } else if (buffer_host_visible && buffer_memory != VK_NULL_HANDLE) {
-      // Persistently map the buffer for direct CPU readback (readback_resolve=uma)
+      // Persistently map the buffer for direct CPU readback (when cached)
       // and zero-copy uploads when it landed on a host-visible type.
       void* mapped_data;
       if (dfn.vkMapMemory(device, buffer_memory, 0, VK_WHOLE_SIZE, 0,
                           &mapped_data) == VK_SUCCESS) {
         host_mapped_data_ = static_cast<uint8_t*>(mapped_data);
         host_mapped_coherent_ = buffer_host_coherent;
+        host_mapped_cached_ = buffer_host_cached;
         XELOGGPU(
-            "Shared memory: buffer is host-mapped for direct readback "
-            "(readback_resolve=uma available), coherent={}",
+            "Shared memory: buffer is host-mapped (readback={}, zero_copy_upload=yes, coherent={})",
+            buffer_host_cached ? "uma" : "disabled-wc",
             buffer_host_coherent ? "yes" : "no");
       } else {
         XELOGW(
@@ -1085,6 +1106,7 @@ void VulkanSharedMemory::Shutdown(bool from_destructor) {
     dfn.vkUnmapMemory(device, buffer_memory_.front());
     host_mapped_data_ = nullptr;
     host_mapped_coherent_ = false;
+    host_mapped_cached_ = false;
   }
 
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, buffer_);

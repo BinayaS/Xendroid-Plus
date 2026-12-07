@@ -2098,7 +2098,7 @@ void GuestScheduler::RereadyBlocked(int cpu_index, bool poked) {
 
 void GuestScheduler::RunLoop(int cpu_index) {
   t_current_cpu = cpu_index;
-  if (cpu_index < 3) {
+  if (cpu_index < 6) {
     xe::ApplyAndroidThreadClass(xe::AndroidThreadClass::kPerformanceCritical);
   }
   Cpu& cpu = cpus_[cpu_index];

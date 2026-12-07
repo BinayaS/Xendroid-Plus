@@ -2001,13 +2001,26 @@ bool VulkanCommandProcessor::SetupContext() {
       !device_properties.isPanvk &&
       IsProprietaryMaliDriver(device_properties.vendorID,
                               uint32_t(device_properties.driverID));
+  const bool is_arm_mali = is_proprietary_mali || device_properties.isPanvk;
   mali_auto_vrs_thermal_ =
-      (is_proprietary_mali || device_properties.isPanvk) &&
-      device_properties.pipelineFragmentShadingRate;
-  if (mali_auto_vrs_thermal_) {
+      is_arm_mali && device_properties.pipelineFragmentShadingRate;
+  if (is_arm_mali) {
+    // Eliminate serialized 300-550 ms IssueDraw shader compile stalls and cut
+    // per-draw GPU Commands CPU overhead on Mali/Tensor SoCs. Leave
+    // vulkan_shader_load_watch_cache off to avoid extra mprotect SIGSEGV faults
+    // on guest RAM pages (which also break Berberis/ndk_translation on AVD).
+    cvars::vulkan_async_pipeline_bind_on_replay = true;
+    cvars::vulkan_hold_guest_time_on_pipeline_wait = true;
+    cvars::vulkan_memoize_system_constants = true;
+    if (cvars::vulkan_async_skip_draws &&
+        cvars::vulkan_async_color_wait_ms > 0) {
+      cvars::vulkan_async_color_wait_ms = 0;
+    }
     XELOGI(
-        "Vulkan: auto-enabling thermal VRS protection on Mali/Immortalis GPU "
-        "(1x1 -> 2x1 -> 2x2 under Android thermal pressure)");
+        "Vulkan: Mali gameplay smoothness profile active "
+        "(bind_on_replay=1, hold_guest_time=1, memoize_sysconst=1, "
+        "color_wait_ms={}, thermal_vrs={})",
+        cvars::vulkan_async_color_wait_ms, mali_auto_vrs_thermal_ ? 1 : 0);
   }
   const uint32_t effective_push_descriptor_driver_id =
       (!is_proprietary_mali && device_properties.isPanvk)
@@ -5101,7 +5114,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         (now_ms >= last_thermal_vrs_poll_ms_ &&
          (now_ms - last_thermal_vrs_poll_ms_) >= 2000)) {
       last_thermal_vrs_poll_ms_ = now_ms;
-      thermal_vrs_controller_.Update(now_ms, xe::ReadAndroidThermalSample(10));
+      thermal_vrs_controller_.Update(
+          now_ms, xe::ReadAndroidThermalSample(10),
+          xe::IsAndroidComputeHeadroomEnabled(),
+          /*mali_aggressive_light=*/mali_auto_vrs_thermal_);
     }
   } else {
     thermal_vrs_controller_.Reset();
@@ -9334,7 +9350,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
              pixel_shader && device_properties.pipelineFragmentShadingRate) {
     const xenos::MsaaSamples guest_msaa_samples =
         regs.Get<reg::RB_SURFACE_INFO>().msaa_samples;
-    if (guest_msaa_samples != xenos::MsaaSamples::k1X &&
+    // On Mali GPUs under thermal load, also allow thermal VRS on 1x MSAA
+    // depth-tested opaque 3D world draws (z_enable != 0, no discard/depth
+    // write, non-small RT) so 2D HUD/menus/text stay native 1x1 while heavy
+    // 1x MSAA 3D games (e.g. Hydro Thunder Hurricane) avoid 419 MHz thermal
+    // throttling.
+    const bool mali_1x_3d_vrs_eligible =
+        mali_auto_vrs_thermal_ &&
+        guest_msaa_samples == xenos::MsaaSamples::k1X &&
+        normalized_depth_control.z_enable != 0 &&
+        !pixel_shader->writes_depth() && !pixel_shader->kills_pixels() &&
+        !render_target_cache_->IsLastUpdateDrawTargetSmall();
+    if ((guest_msaa_samples != xenos::MsaaSamples::k1X ||
+         mali_1x_3d_vrs_eligible) &&
         !pixel_shader->memexport_eM_written() &&
         (uint32_t(1) << uint32_t(render_target_cache_->GetHostMsaaSamples(
              guest_msaa_samples))) <=
@@ -9351,7 +9379,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
           cvars::vulkan_shading_rate,
           cvars::vulkan_auto_vrs_thermal || mali_auto_vrs_thermal_,
           thermal_vrs_controller_.current_rate(),
-          guest_msaa_samples == xenos::MsaaSamples::k1X,
+          guest_msaa_samples == xenos::MsaaSamples::k1X &&
+              !mali_1x_3d_vrs_eligible,
           pixel_shader->memexport_eM_written() != 0,
           device_properties.maxFragmentSize.width,
           device_properties.maxFragmentSize.height);

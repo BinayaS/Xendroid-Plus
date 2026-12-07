@@ -82,7 +82,8 @@ class ThermalVrsController {
 
   void Update(uint64_t now_ms, const xe::ThermalSample& sample,
               bool enable_compute_headroom =
-                  xe::IsAndroidComputeHeadroomEnabled()) {
+                  xe::IsAndroidComputeHeadroomEnabled(),
+              bool mali_aggressive_light = false) {
     const bool use_gpu_headroom =
         enable_compute_headroom && sample.has_gpu_headroom;
     if (!sample.has_status && !sample.has_headroom && !use_gpu_headroom) {
@@ -132,20 +133,28 @@ class ThermalVrsController {
         !use_gpu_headroom || sample.gpu_headroom >= kGpuHeadroomCooldown1x1;
 
     const bool want_2x2 =
-        (sample.has_status && sample.status >= xe::kThermalStatusSevere) ||
+        (sample.has_status &&
+         sample.status >= (mali_aggressive_light ? xe::kThermalStatusModerate
+                                                 : xe::kThermalStatusSevere)) ||
         (sample.has_headroom && sample.headroom >= kHeadroomEscalate2x2) ||
         gpu_headroom_want_2x2;
     const bool want_2x1 =
         want_2x2 ||
-        (sample.has_status && sample.status >= xe::kThermalStatusModerate) ||
+        (sample.has_status &&
+         sample.status >= (mali_aggressive_light ? xe::kThermalStatusLight
+                                                 : xe::kThermalStatusModerate)) ||
         (sample.has_headroom && sample.headroom >= kHeadroomEscalate2x1) ||
         gpu_headroom_want_2x1;
     const bool cool_to_2x1 =
-        (!sample.has_status || sample.status <= xe::kThermalStatusModerate) &&
+        (!sample.has_status ||
+         sample.status <= (mali_aggressive_light ? xe::kThermalStatusLight
+                                                 : xe::kThermalStatusModerate)) &&
         (!sample.has_headroom || sample.headroom <= kHeadroomCooldown2x1) &&
         gpu_headroom_cool_to_2x1;
     const bool cool_to_1x1 =
-        (!sample.has_status || sample.status <= xe::kThermalStatusLight) &&
+        (!sample.has_status ||
+         sample.status <= (mali_aggressive_light ? xe::kThermalStatusNone
+                                                 : xe::kThermalStatusLight)) &&
         (!sample.has_headroom || sample.headroom <= kHeadroomCooldown1x1) &&
         gpu_headroom_cool_to_1x1;
 

@@ -2217,7 +2217,9 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     // (though on Windows with borderless fullscreen, GDI copying is used
     // instead of independent flip, so it's not supported there).
     swapchain_create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-  } else if (cvars::vulkan_allow_present_mode_mailbox &&
+  } else if ((cvars::vulkan_allow_present_mode_mailbox ||
+              (vulkan_device &&
+               vulkan_device->properties().vendorID == 0x13B5u)) &&
              std::find(present_modes.cbegin(), present_modes.cend(),
                        VK_PRESENT_MODE_MAILBOX_KHR) != present_modes.cend()) {
     // Allowing dropping frames to reduce latency, but no tearing.

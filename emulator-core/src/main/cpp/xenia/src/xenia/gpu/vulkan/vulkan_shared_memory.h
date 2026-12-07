@@ -342,8 +342,12 @@ class VulkanSharedMemory : public SharedMemory {
 
   // Whether the shared-memory buffer is persistently host-mapped so guest
   // physical memory can be read directly by the CPU (readback_resolve=uma).
-  // True only for a dense, host-visible allocation.
-  bool IsHostMapped() const { return host_mapped_data_ != nullptr; }
+  // True only for a dense, host-visible cached allocation suitable for fast
+  // CPU readbacks (readback_resolve=uma / memexport). Write-combined uncached
+  // allocations keep host_mapped_data_ for zero-copy CPU uploads only.
+  bool IsHostMapped() const {
+    return host_mapped_data_ != nullptr && host_mapped_cached_;
+  }
   // Copies `length` bytes of guest physical memory at `guest_address` out of
   // the mapped shared-memory buffer into `dest`. Invalidates the CPU cache
   // first when the memory type is not host-coherent. The caller is responsible
@@ -428,6 +432,7 @@ class VulkanSharedMemory : public SharedMemory {
   // allocation.
   uint8_t* host_mapped_data_ = nullptr;
   bool host_mapped_coherent_ = false;
+  bool host_mapped_cached_ = false;
 
   Usage last_usage_;
   std::pair<uint32_t, uint32_t> last_written_range_;
